@@ -46,12 +46,20 @@ static std::tuple<torch::Tensor, torch::Tensor> bf16_mega_gate(
                    "num_experts + num_sink must not exceed the gate columns");
     DJ_HOST_ASSERT(num_topk > 0 and num_topk <= num_selectable and num_topk <= 32 and ep_rank >= 0 and
                    std::isfinite(routed_scaling_factor));
-    DJ_HOST_ASSERT(scoring_func == "sqrtsoftplus" or scoring_func == "identity",
-                   "scoring_func must be 'sqrtsoftplus' or 'identity'");
-    const bool identity_score = scoring_func == "identity";
+    DJ_HOST_ASSERT(scoring_func == "sqrtsoftplus" or scoring_func == "identity" or scoring_func == "softmax",
+                   "scoring_func must be 'sqrtsoftplus', 'identity' or 'softmax'");
+    // 'softmax' keeps the raw logits as the selection score (any monotone score gives the same
+    // top-k) and normalizes the selected slots with exp, so the weights are a softmax restricted
+    // to the top-k experts. This is the formulation used by softmax-routing MoE models, and it is
+    // equivalent to normalizing a full-softmax score by the top-k sum, whose global denominator
+    // cancels out.
+    const bool softmax_score = scoring_func == "softmax";
+    const bool identity_score = scoring_func == "identity" or softmax_score;
     const bool softmax_weights = weight_mode == "softmax" or (weight_mode.empty() and identity_score);
     DJ_HOST_ASSERT(weight_mode.empty() or weight_mode == "normalize" or weight_mode == "softmax",
                    "weight_mode must be '', 'normalize' or 'softmax'");
+    DJ_HOST_ASSERT(not (softmax_score and weight_mode == "normalize"),
+                   "weight_mode='normalize' is meaningless with scoring_func='softmax'; leave it empty");
     if (not use_shared_as_routed) {
         num_shared_experts = 0;
     } else {
@@ -151,6 +159,22 @@ static std::tuple<torch::Tensor, torch::Tensor> bf16_mega_gate(
     return {topk_idx, topk_weights};
 }
 
+// Convenience wrapper for softmax-routed MoE models (for example IQuest-Q1): every gate column is
+// selectable, there is neither a shared expert nor a softmax sink, and the routing weights are a
+// softmax over the selected experts, scaled after normalization.
+static std::tuple<torch::Tensor, torch::Tensor> bf16_q1_moe_gate(
+    const torch::Tensor& x, const torch::Tensor& weight, uint32_t num_topk,
+    float routed_scaling_factor, int ep_rank, const std::optional<torch::Tensor>& mask,
+    const std::optional<torch::Tensor>& to_physical_map, const std::optional<torch::Tensor>& logical_count,
+    const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& out) {
+    return bf16_mega_gate(
+        x, weight, num_topk, /*use_shared_as_routed=*/false, /*num_shared_experts=*/0,
+        routed_scaling_factor, ep_rank, /*scoring_func=*/"softmax",
+        /*num_experts=*/0, /*num_sink=*/0, /*weight_mode=*/"softmax", /*sink_join_softmax=*/true,
+        mask, std::nullopt, std::nullopt, std::nullopt, std::nullopt, to_physical_map, logical_count,
+        std::nullopt, std::nullopt, out);
+}
+
 static void register_apis(py::module_& m) {
     m.def("bf16_mega_gate", &bf16_mega_gate,
           py::arg("x"), py::arg("weight"), py::arg("num_topk"), py::arg("use_shared_as_routed"),
@@ -163,6 +187,11 @@ static void register_apis(py::module_& m) {
           py::arg("fix_routing_mask") = std::nullopt, py::arg("to_physical_map") = std::nullopt,
           py::arg("logical_count") = std::nullopt, py::arg("unmapped_topk_idx") = std::nullopt,
           py::arg("force_random") = std::nullopt, py::arg("out") = std::nullopt);
+    m.def("bf16_q1_moe_gate", &bf16_q1_moe_gate,
+          py::arg("x"), py::arg("weight"), py::arg("num_topk"),
+          py::arg("routed_scaling_factor") = 1.0f, py::arg("ep_rank") = 0,
+          py::arg("mask") = std::nullopt, py::arg("to_physical_map") = std::nullopt,
+          py::arg("logical_count") = std::nullopt, py::arg("out") = std::nullopt);
 }
 
 } // namespace deep_gemm::mega_gate

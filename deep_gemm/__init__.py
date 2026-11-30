@@ -80,6 +80,7 @@ from ._C import (
     fp8_fp4_sparse_mqa_logits,
     # Mega kernels
     bf16_mega_gate,
+    bf16_q1_moe_gate,
     # Layout kernels
     transform_sf_into_required_layout,
     transform_k_grouped_sf_into_required_layout,

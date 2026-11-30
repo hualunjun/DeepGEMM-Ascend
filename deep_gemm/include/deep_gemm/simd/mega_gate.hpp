@@ -269,7 +269,11 @@ __simd_vf__ inline void vf_gate(
         asc_mem_bar(VST_VLD);
     }
     constexpr uint32_t kNumPhysicalTopk = kNumTopk + kNumShared;
-    constexpr uint32_t kNumNorm = kNumPhysicalTopk + kNumSink;
+    // Slots that join the normalization denominator: routed top-k, plus the sink slots when
+    // this configuration has any. Shared slots are emitted with a fixed weight of 1.0 and must
+    // stay out of the denominator, which is why they are only added when no shared expert exists
+    // (the host rejects sink combined with shared experts).
+    constexpr uint32_t kNumNorm = kNumShared == 0 ? kNumPhysicalTopk + kNumSink : kNumTopk;
     constexpr uint32_t kWeightsOffset = aligned(kNumPhysicalTopk * sizeof(int64_t), 32u) / sizeof(float);
     constexpr uint32_t kLogicalOffset = kWeightsOffset + aligned(kNumPhysicalTopk * sizeof(float), 32u) / sizeof(float);
     const auto mask = asc_create_mask_b32(PAT_ALL);
@@ -322,10 +326,9 @@ __simd_vf__ inline void vf_gate(
     asc_loadalign_brc(scale, &args->routed_scaling_factor);
     asc_div(weights, weights, denominator, norm_mask);
     asc_mul(weights, weights, scale, norm_mask);
-    if constexpr (not kSoftmaxWeights) {
-        asc_duplicate_scalar(one, 1.0f);
-        asc_select(weights, weights, one, top_mask);
-    }
+    // Emitted shared slots keep a fixed weight of 1.0 in both normalization modes.
+    asc_duplicate_scalar(one, 1.0f);
+    asc_select(weights, weights, one, top_mask);
     asc_storealign(reinterpret_cast<__ubuf__ float*>(output + kWeightsOffset), weights, physical_mask);
     if constexpr (kHasUnmappedOutput) {
         count = 2 * kNumTopk;
@@ -676,7 +679,6 @@ __simd_callee__ inline void store_gate_part(
     vector_uint32_t logical, vector_float weights, vector_float denominator, vector_uint32_t columns,
     vector_uint32_t rows, vector_uint32_t& errors, vector_uint32_t& missing, uint32_t token_idx, vector_bool mask, uint32_t offset) {
     constexpr uint32_t kNumPhysical = kNumTopk + kNumShared;
-    constexpr uint32_t kNumNorm = kNumPhysical + kNumSink;
     constexpr uint32_t kWeightsOffset = aligned(kNumPhysical * sizeof(int64_t), 32u) / sizeof(float);
     constexpr uint32_t kLogicalOffset = kWeightsOffset + aligned(kNumPhysical * sizeof(float), 32u) / sizeof(float);
     constexpr uint32_t kOutputStride = kLogicalOffset + (kHasUnmappedOutput ? aligned(kNumTopk * sizeof(int64_t), 32u) / sizeof(float) : 0);
@@ -688,15 +690,14 @@ __simd_callee__ inline void store_gate_part(
     asc_duplicate_scalar(zeros, 0u);
     vector_float scale, one;
     asc_loadalign_brc(scale, &args->routed_scaling_factor);
-    // Softmax mode divides every emitted slot (shared slots included); the score-ratio mode
-    // divides the routed ones and pins shared slots to 1.0.
+    // Scores are normalized over the routed slots (plus sink slots when configured); emitted
+    // shared slots are pinned to 1.0 afterwards in both normalization modes.
     const auto weight_mask = kSoftmaxWeights ? physical_mask : top_mask;
     asc_div(weights, weights, denominator, weight_mask);
     asc_mul(weights, weights, scale, weight_mask);
-    if constexpr (not kSoftmaxWeights) {
-        asc_duplicate_scalar(one, 1.0f);
-        asc_select(weights, weights, one, top_mask);
-    }
+    // Emitted shared slots keep a fixed weight of 1.0 in both normalization modes.
+    asc_duplicate_scalar(one, 1.0f);
+    asc_select(weights, weights, one, top_mask);
     asc_mul_scalar(base, rows, kOutputStride, mask);
     asc_add(address, base, slots, mask);
     asc_add_scalar(address, address, kWeightsOffset, mask);
@@ -901,7 +902,10 @@ __simd_callee__ inline void gate_packed(
         asc_gather(weights_hi, scores, address, high_mask);
         asc_select(weights_hi, weights_hi, zero, high_mask);
     }
-    constexpr uint32_t kNumNorm = kNumPhysical + kNumSink;
+    constexpr uint32_t kNumNorm = kNumTopk + kNumSink;
+    // Emit whichever set is larger: sink slots are skipped by the mask, but shared slots must
+    // still be visited even when the denominator excludes them.
+    constexpr uint32_t kNumEmit = kNumNorm > kNumPhysical ? kNumNorm : kNumPhysical;
     if constexpr (kSoftmaxWeights) {
         // The sink joins the 13-way softmax: park its logit in one free high-half slot and
         // poison the other free slots so the row max / sum ignore them.
@@ -941,7 +945,7 @@ __simd_callee__ inline void gate_packed(
         asc_add_scalar(denominator, denominator, 1e-20f, mask);
     }
     #pragma clang loop unroll(disable)
-    for (uint32_t offset = 0; offset < (kSoftmaxWeights ? kNumNorm : kNumPhysical); offset += kWidth) {
+    for (uint32_t offset = 0; offset < kNumEmit; offset += kWidth) {
         const auto logical = offset == 0 ? result : result_hi;
         const auto selected_weights = offset == 0 ? weights : weights_hi;
         store_gate_part<SHAPE_N, kNumTopk, kNumShared, kNumCached, kHasPhysicalMap, kHasUnmappedOutput,

@@ -60,6 +60,11 @@ static std::tuple<torch::Tensor, torch::Tensor> bf16_mega_gate(
                    "weight_mode must be '', 'normalize' or 'softmax'");
     DJ_HOST_ASSERT(not (softmax_score and weight_mode == "normalize"),
                    "weight_mode='normalize' is meaningless with scoring_func='softmax'; leave it empty");
+    // Sink slots are inserted right after the routed slots, which only keeps the normalization
+    // mask contiguous when no shared expert is emitted, and a softmax-renormalized shared slot
+    // has no defined meaning: reject both combinations instead of silently mis-normalizing.
+    DJ_HOST_ASSERT(num_sink == 0 or num_shared_experts == 0 or not use_shared_as_routed,
+                   "num_sink cannot be combined with emitted shared experts");
     if (not use_shared_as_routed) {
         num_shared_experts = 0;
     } else {

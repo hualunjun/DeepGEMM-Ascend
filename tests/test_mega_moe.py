@@ -41,7 +41,7 @@ def make_npu_fp8(shape: tuple[int, ...], seed: int) -> tuple[torch.Tensor, torch
     return data, sf_exponent.view(torch.int16)
 
 
-def make_npu_fp4(shape: tuple[int, int, int], seed: int) -> tuple[torch.Tensor, torch.Tensor]:
+def make_npu_fp4(shape: tuple[int, ...], seed: int) -> tuple[torch.Tensor, torch.Tensor]:
     torch.npu.manual_seed(seed)
     data = torch.randint(-128, 128, (*shape[:-1], shape[-1] // 2),
                          dtype=torch.int8, device='npu')
@@ -91,14 +91,14 @@ class MegaMoECase:
     def __init__(self, group, hidden, intermediate_hidden, num_experts, num_topk,
                  num_max_tokens_per_rank, num_shared_experts=0, activation_clamp=7.0,
                  with_baseline=True, base=None, rms_norm=False,
-                 out_dtype=torch.bfloat16, rms_eps=None, routing='uniform'):
+                 out_dtype=torch.bfloat16, rms_eps=None, routing='uniform', mma_type='fp8xfp4'):
         assert not rms_norm or rms_eps is not None, 'rms_eps is required when rms_norm is enabled'
         self.routing = routing
         rank_idx, num_ranks = group.rank(), group.size()
         num_experts_per_rank = num_experts // num_ranks
         self.buffer = deep_gemm.SymmBuffer(
             group, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
-            num_shared_experts=num_shared_experts, base=base)
+            num_shared_experts=num_shared_experts, base=base, mma_type=mma_type)
         # Match the BF16 clamp consumed by the fused kernel
         self.activation_clamp = torch.tensor(activation_clamp, dtype=torch.bfloat16, device='cpu').item()
         self.rms_eps, self.out_dtype = rms_eps, out_dtype
@@ -107,18 +107,20 @@ class MegaMoECase:
         self.l1_weights = make_npu_fp4((num_experts_per_rank, 2 * intermediate_hidden, hidden), 20000 + rank_idx)
         self.l2_weights = make_npu_fp4((num_experts_per_rank, hidden, intermediate_hidden), 21000 + rank_idx)
         self.transformed_l1_weights, self.transformed_l2_weights = deep_gemm.transform_weights_for_mega_moe(
-            self.l1_weights, self.l2_weights)
+            self.l1_weights, self.l2_weights, mma_type=mma_type)
         self.shared_l1_weights = self.shared_l2_weights = None
         self.transformed_shared_l1_weights = self.transformed_shared_l2_weights = None
         if num_shared_experts:
             shared_intermediate_hidden = num_shared_experts * intermediate_hidden
-            self.shared_l1_weights = make_npu_fp8((2 * shared_intermediate_hidden, hidden), 24000)
-            self.shared_l2_weights = make_npu_fp8((hidden, shared_intermediate_hidden), 25000)
+            make_shared = make_npu_fp4 if self.buffer.linear1_fp4 else make_npu_fp8
+            self.shared_l1_weights = make_shared((2 * shared_intermediate_hidden, hidden), 24000)
+            self.shared_l2_weights = make_shared((hidden, shared_intermediate_hidden), 25000)
             self.transformed_shared_l1_weights, self.transformed_shared_l2_weights = deep_gemm.transform_weights_for_mega_moe(
-                self.shared_l1_weights, self.shared_l2_weights)
+                self.shared_l1_weights, self.shared_l2_weights, mma_type=mma_type)
 
         self.ep_buffer = None
-        if with_baseline:
+        self.use_fp4_reference = with_baseline and self.buffer.linear1_fp4
+        if with_baseline and not self.use_fp4_reference:
             import deep_ep
             import tilelang
 
@@ -142,7 +144,7 @@ class MegaMoECase:
                 self.reference_group, num_max_tokens_per_rank=num_max_tokens_per_rank,
                 hidden=hidden, num_topk=num_topk, use_fp8_dispatch=True,
                 allow_multiple_reduction=True, explicitly_destroy=True)
-        else:
+        elif not with_baseline:
             # Fused-only profiling needs only the transformed weight storage
             self.l1_weights = self.l2_weights = None
             self.shared_l1_weights = self.shared_l2_weights = None
@@ -150,7 +152,8 @@ class MegaMoECase:
     def create_inputs(self, num_tokens, seed_offset=0):
         buffer = self.buffer
         rank_idx = buffer.group.rank()
-        self.x = make_npu_fp8((num_tokens, buffer.hidden), 22000 + seed_offset + rank_idx)
+        make_input = make_npu_fp4 if buffer.linear1_fp4 else make_npu_fp8
+        self.x = make_input((num_tokens, buffer.hidden), 22000 + seed_offset + rank_idx)
         self.topk_idx, self.topk_weights = make_topk(
             num_tokens, buffer.num_topk, buffer.num_experts, 23000 + seed_offset + rank_idx,
             routing=self.routing, routing_seed=seed_offset, num_ranks=buffer.group.size())
@@ -260,6 +263,10 @@ def check_correctness(case, num_runs, low_latency=None):
                         pass
                     else:
                         raise AssertionError('Expected RuntimeError for low_latency=True with num_tokens > 4096')
+            if case.use_fp4_reference:
+                from mega_moe_reference import fp4_reference
+                raw = unnormalized if case.rms_weight is not None else output
+                check_output(raw, fp4_reference(case).to(raw.dtype))
             if case.ep_buffer is not None:
                 check_output(output, case.run_baseline(synchronize_compile=True), case.rms_weight, case.rms_eps)
 
@@ -294,21 +301,23 @@ def benchmark(case, skip_baseline_timing=False, low_latency=None):
     buffer = case.buffer
     hidden, intermediate = buffer.hidden, buffer.intermediate_hidden
     num_tokens, shared = case.y.size(0), buffer.num_shared_experts
-    recv_counts = buffer.expert_recv_count.cpu()
+    recv_counts = buffer.expert_recv_count.clone().cpu()
     num_recv_tokens = int(recv_counts.sum())
     num_touched_experts = int((recv_counts.sum(dim=0) > 0).sum())
     flops = 6 * hidden * intermediate * (num_recv_tokens + num_tokens * shared)
     # CUDA's logical HBM model: weights once per active expert + activation reads/writes + output
     # Excludes SFs, metadata, reduction traffic and cache/reload effects; divide by full kernel time
     num_hbm_bytes = 3 * hidden * intermediate * num_touched_experts / 2
-    num_hbm_bytes += num_recv_tokens * (3 * hidden + 2 * intermediate)
+    input_width = hidden // (2 if buffer.linear1_fp4 else 1)
+    intermediate_width = intermediate // (2 if buffer.linear2_fp4 else 1)
+    num_hbm_bytes += num_recv_tokens * (input_width + 2 * hidden + 2 * intermediate_width)
     if shared and num_tokens:
-        num_hbm_bytes += 3 * hidden * intermediate * shared
-        num_hbm_bytes += num_tokens * (3 * hidden + 2 * intermediate * shared)
+        num_hbm_bytes += 3 * hidden * intermediate * shared / (2 if buffer.linear1_fp4 else 1)
+        num_hbm_bytes += num_tokens * (input_width + 2 * hidden + 2 * intermediate_width * shared)
     num_hbm_bytes += num_tokens * hidden * (case.y.element_size() - 2)
-    # Remote FP8 pulls + BF16 pushes; exclude local routes, SFs, metadata and cache effects
+    # Remote activation pulls + BF16 pushes; exclude local routes, SFs, metadata and cache effects
     num_remote_tokens = num_recv_tokens - int(recv_counts[buffer.group.rank()].sum())
-    num_comm_bytes = num_remote_tokens * hidden * 3
+    num_comm_bytes = num_remote_tokens * (input_width + 2 * hidden)
     local_stats = torch.tensor((prof.dur_us, baseline_us, flops, num_hbm_bytes, num_comm_bytes, on_us),
                                dtype=torch.float32, device='npu')
     rank_stats = [torch.empty_like(local_stats) for _ in range(buffer.group.size())]
@@ -328,18 +337,20 @@ def benchmark(case, skip_baseline_timing=False, low_latency=None):
 
 def test(local_rank, args):
     _, num_ranks, group = init_dist(local_rank, args.num_processes)
+    with_reference = not args.skip_baseline and (num_ranks > 1 or args.mma_type.startswith('fp4'))
+    args.skip_correctness |= args.num_correctness_tests == 0 or (not with_reference and not args.rms_norm)
 
     def buffer_key(config):
         (hidden, intermediate), experts, topk, tokens, shared, capacity, _ = config
         capacity = max(tokens, 1) if capacity is None else capacity
         num_bytes = deep_gemm._C.get_symm_buffer_size_for_mega_moe(
-            num_ranks, experts, capacity, topk, hidden, intermediate, 'fp8xfp4', 'swiglu', shared)[0]
+            num_ranks, experts, capacity, topk, hidden, intermediate, args.mma_type, 'swiglu', shared)[0]
         return num_bytes, capacity, experts, topk, shared
 
     # In the Cartesian test matrix, break aligned-size ties by every progress-capacity dimension
     (hidden, intermediate), experts, topk, tokens, shared, capacity, _ = max(args.configs, key=buffer_key)
     base = deep_gemm.SymmBuffer(group, experts, max(tokens, 1) if capacity is None else capacity,
-                                topk, hidden, intermediate, num_shared_experts=shared)
+                                topk, hidden, intermediate, num_shared_experts=shared, mma_type=args.mma_type)
     case_width = len(str(len(args.configs)))
     case_idx = 0
     for model, configs in groupby(args.configs, key=lambda config: config[:3] + config[4:]):
@@ -348,14 +359,14 @@ def test(local_rank, args):
         num_max_tokens = capacity if capacity is not None else max(1, max(config[3] for config in configs))
         # Reuse weights and the reference communicator; rebuild fused views for each token count
         case = MegaMoECase(group, hidden, intermediate_hidden, num_experts, num_topk, num_max_tokens, shared,
-                           activation_clamp=clamp, with_baseline=not args.skip_baseline and num_ranks > 1,
-                           base=base, routing=args.routing, rms_norm=args.rms_norm, rms_eps=args.rms_eps,
+                           activation_clamp=clamp, with_baseline=with_reference,
+                           mma_type=args.mma_type, base=base, routing=args.routing, rms_norm=args.rms_norm, rms_eps=args.rms_eps,
                            out_dtype=getattr(torch, args.out_dtype))
         def prepare(num_tokens):
             case.buffer.destroy()
             case.buffer = deep_gemm.SymmBuffer(
                 group, num_experts, max(num_tokens, 1) if capacity is None else capacity, num_topk,
-                hidden, intermediate_hidden, num_shared_experts=shared, base=base)
+                hidden, intermediate_hidden, num_shared_experts=shared, base=base, mma_type=args.mma_type)
             case.create_inputs(num_tokens)
 
         try:
@@ -377,7 +388,7 @@ def test(local_rank, args):
                 case_idx += 1
                 routing_tag = f' | routing={args.routing}' if args.routing != 'uniform' else ''
                 config = (f'[{case_idx:>{case_width}}/{len(args.configs)}] H/I={hidden:4}/{intermediate_hidden:4} | E={num_experts:3} | '
-                          f'topk={num_topk:2} | shared={shared} | tokens={num_tokens:5} | RMSNorm={args.rms_norm}{routing_tag}')
+                          f'topk={num_topk:2} | shared={shared} | mma_type={args.mma_type} | tokens={num_tokens:5} | RMSNorm={args.rms_norm}{routing_tag}')
                 if local_rank == 0:
                     print(f'{config} | ', end='', flush=True)
                 prepare(num_tokens)
@@ -418,6 +429,9 @@ if __name__ == '__main__':
     parser.add_argument('--rms-eps', type=float, default=None)
     parser.add_argument('--out-dtype', choices=('bfloat16', 'float32'), default='bfloat16')
 
+    parser.add_argument('--mma-type', default='fp8xfp4',
+                        choices=('fp8xfp4', 'fp8xfp4+fp8xfp4', 'fp4xfp4+fp8xfp4', 'fp4xfp4+fp4xfp4'))
+
     # Test settings
     parser.add_argument('--routing', choices=['uniform', 'skew'], default='uniform',
                         help='routing distribution: uniform (default) or skew')
@@ -433,7 +447,6 @@ if __name__ == '__main__':
     if args.rms_norm and args.rms_eps is None:
         parser.error('--rms-eps is required when --rms-norm=1')
 
-    args.skip_correctness |= args.num_correctness_tests == 0 or ((args.skip_baseline or args.num_processes == 1) and not args.rms_norm)
     hidden, intermediate_hidden = args.hidden, args.intermediate_hidden
     num_shapes = max(len(hidden), len(intermediate_hidden))
     assert len(hidden) in (1, num_shapes) and len(intermediate_hidden) in (1, num_shapes), \

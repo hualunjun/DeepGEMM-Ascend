@@ -36,7 +36,7 @@ __simd_vf__ inline void vf_cast_fp4_to_fp8_scaled(__ubuf__ uint8_t* src, __ubuf_
 }
 
 // Linear1 epilogue: SwiGLU and FP8 quantization
-template <bool kApplyRouteWeight, uint32_t STORE_BLOCK_M>
+template <bool kApplyRouteWeight, uint32_t STORE_BLOCK_M, bool kNativeFP4 = false>
 __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ float8_e4m3_t* output,
                                         __ubuf__ int16_t* output_sf, __ubuf__ float* route_weights,
                                         uint32_t valid_m, float activation_clamp) {
@@ -115,24 +115,36 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
             asc_duplicate(bits[0], bits[0], pair_mask_b32);
             asc_duplicate(bits[1], bits[1], pair_mask_b32);
 
-            // Round max(amax, 1e-4) / 448 up to a power of two
+            // Round max(amax, 1e-4) / (6 for E2M1, 448 for E4M3) up to a power of two
             asc_select(bits[0], bits[0], bits[1], group_mask_b32);
             asc_max_scalar(bits[0], bits[0], 0x38d1b717u, pair_mask_b32);  // FP32 bits of 1e-4
-            asc_add_scalar(bits[0], bits[0], 0x001fffffu, pair_mask_b32);  // Carry when significand > 1.75
+            asc_add_scalar(bits[0], bits[0], kNativeFP4 ? 0x003fffffu : 0x001fffffu, pair_mask_b32);
             asc_and(bits[0], bits[0], exponent_mask, pair_mask_b32);
             asc_add_scalar(reinterpret_cast<vector_int32_t&>(bits[0]),
-                           reinterpret_cast<vector_int32_t&>(bits[0]), -0x04000000, pair_mask_b32);  // Subtract 8 from exponent
+                           reinterpret_cast<vector_int32_t&>(bits[0]), kNativeFP4 ? -0x01000000 : -0x04000000, pair_mask_b32);
             asc_min_scalar(bits[0], bits[0], 0x7f000000u, pair_mask_b32);
             vector_uint32_t inv_scale_bits;
             asc_sub(inv_scale_bits, inv_scale_bias, bits[0], pair_mask_b32);
             asc_mul(value[pair_idx], value[pair_idx], reinterpret_cast<vector_float&>(inv_scale_bits), pair_mask_b32);
 
-            // Store FP8 and UE8M0 scales
-            vector_fp8_e4m3fn_t value_fp8;
-            asc_float2e4m3_rn_sat(value_fp8, value[pair_idx], pair_mask_b32, ASC_DISPERSE_FIRST_QUARTER);
-            asc_storealign_pack_quarter(reinterpret_cast<__ubuf__ uint32_t*>(output_ptr),
-                                        reinterpret_cast<vector_uint32_t&>(value_fp8), pair_mask_b32);
-            output_ptr += MX_SF_DIVISOR;
+            if constexpr (kNativeFP4) {
+                vector_bfloat16_t bf16;
+                vector_uint16_t compact;
+                vector_fp4x2_e2m1_t fp4;
+                asc_float2bfloat16_rn(bf16, value[pair_idx], pair_mask_b32, ASC_POSITION_EVEN);
+                asc_pack_to_low(compact, reinterpret_cast<vector_uint32_t&>(bf16));
+                asc_bfloat162e2m1x2_rn(fp4, reinterpret_cast<vector_bfloat16_t&>(compact),
+                                       pair_mask_b32, ASC_DISPERSE_FIRST_QUARTER);
+                asc_storealign_pack_quarter(reinterpret_cast<__ubuf__ uint32_t*>(output_ptr),
+                                            reinterpret_cast<vector_uint32_t&>(fp4), group_mask_b32);
+                output_ptr += MX_SF_DIVISOR / 2;
+            } else {
+                vector_fp8_e4m3fn_t value_fp8;
+                asc_float2e4m3_rn_sat(value_fp8, value[pair_idx], pair_mask_b32, ASC_DISPERSE_FIRST_QUARTER);
+                asc_storealign_pack_quarter(reinterpret_cast<__ubuf__ uint32_t*>(output_ptr),
+                                            reinterpret_cast<vector_uint32_t&>(value_fp8), pair_mask_b32);
+                output_ptr += MX_SF_DIVISOR;
+            }
 
             // Pack both group scales into int16 entries indexed by SF pair and row
             asc_shiftright_scalar(bits[0], bits[0], 23, pair_mask_b32);

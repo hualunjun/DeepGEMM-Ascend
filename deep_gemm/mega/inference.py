@@ -6,8 +6,22 @@ from .. import _C
 BLOCK_N = _C._mega_moe_block_n
 
 
+def _mma_formats(mma_type: str) -> tuple[bool, bool]:
+    """Native FP4 MMA selection for Linear1 and Linear2, respectively."""
+    if mma_type in ('fp8xfp4', 'fp8xfp4+fp8xfp4'):
+        return False, False
+    if mma_type in ('fp4xfp4+fp8xfp4', 'fp4xfp4+fp4xfp4'):
+        return True, mma_type == 'fp4xfp4+fp4xfp4'
+    raise ValueError(f'Unsupported MegaMoE mma_type: {mma_type}')
+
+
 class SymmBuffer:
     """Shared storage for MegaMoE UBMEM pull/push.
+
+    mma_type selects routed Linear1 + Linear2. The default fp8xfp4 aliases
+    fp8xfp4+fp8xfp4. The fp4xfp4+fp8xfp4 and fp4xfp4+fp4xfp4 modes
+    take packed FP4 x and packed FP4 weights for both routed and shared experts.
+    Use the same mma_type in transform_weights_for_mega_moe.
 
     Routed input, intermediate and output buffers use separate rings with the same block capacity
 
@@ -29,7 +43,7 @@ class SymmBuffer:
                  mma_type: str = 'fp8xfp4',
                  activation: str = 'swiglu',
                  base: 'SymmBuffer | None' = None):
-        assert mma_type == 'fp8xfp4', 'Ascend MegaMoE currently supports only fp8xfp4'
+        self.linear1_fp4, self.linear2_fp4 = _mma_formats(mma_type)
         assert activation == 'swiglu', 'Ascend MegaMoE currently supports only swiglu'
         self.group = group
         self.num_experts = num_experts
@@ -85,10 +99,10 @@ class SymmBuffer:
         return self.buffer.nbytes
 
 
-def _transform_weight_nz(t: torch.Tensor) -> torch.Tensor:
-    # FP4 uses 16 packed bytes per K32 group; FP8 uses 32
+def _transform_weight_nz(t: torch.Tensor, native_fp4: bool) -> torch.Tensor:
+    # Weights expanded on AIV use K32 groups. Native NZ uses 32-byte fragments.
     shape = t.shape
-    num_packed_cols = 16 if t.dtype == torch.int8 else 32
+    num_packed_cols = 16 if t.dtype == torch.int8 and not native_fp4 else 32
     blocks = t.view(torch.uint8).reshape(
         *shape[:-2], shape[-2], shape[-1] // num_packed_cols, num_packed_cols)
     return blocks.transpose(-3, -2).contiguous().view(shape).view(t.dtype)
@@ -133,9 +147,10 @@ def _scale_fp4_weight_sf(sf: torch.Tensor) -> torch.Tensor:
 def transform_weights_for_mega_moe(
     l1_weights: tuple[torch.Tensor, torch.Tensor],
     l2_weights: tuple[torch.Tensor, torch.Tensor],
-    activation: str = 'swiglu'
+    activation: str = 'swiglu',
+    mma_type: str = 'fp8xfp4'
 ) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
-    """Transform routed FP4 or shared FP8 (weight, scale) pairs"""
+    """Pack routed or shared (weight, scale) pairs for the given SymmBuffer MMA mode."""
     assert activation == 'swiglu', f'Only `swiglu` activation is supported, got `{activation}`'
     assert isinstance(l1_weights, tuple) and isinstance(l2_weights, tuple), 'Ascend MegaMoE requires FP4/FP8 weight-scale pairs'
     assert len(l1_weights) == len(l2_weights) == 2
@@ -148,13 +163,15 @@ def transform_weights_for_mega_moe(
     assert l1_sf.dtype == l2_sf.dtype == torch.int16
     assert l1_w.size(-1) * (2 if l1_w.dtype == torch.int8 else 1) == l1_sf.size(-1) * 64
     assert l2_w.size(-1) * (2 if l2_w.dtype == torch.int8 else 1) == l2_sf.size(-1) * 64
+    linear1_fp4, linear2_fp4 = _mma_formats(mma_type)
     l1_w = _interleave_weights(l1_w)
     l1_sf = _interleave_weights(l1_sf).transpose(-1, -2).contiguous()
     l2_w = _reshape_weights(l2_w)
     l2_sf = _reshape_weights(l2_sf).transpose(-1, -2).contiguous()
-    l1_w, l2_w = _transform_weight_nz(l1_w), _transform_weight_nz(l2_w)
-    if l1_w.dtype == torch.int8:
+    l1_w, l2_w = _transform_weight_nz(l1_w, linear1_fp4), _transform_weight_nz(l2_w, linear2_fp4)
+    if l1_w.dtype == torch.int8 and not linear1_fp4:
         l1_sf = _scale_fp4_weight_sf(l1_sf)
+    if l2_w.dtype == torch.int8 and not linear2_fp4:
         l2_sf = _scale_fp4_weight_sf(l2_sf)
     return (l1_w, l1_sf), (l2_w, l2_sf)
 
@@ -192,5 +209,5 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         recipe,
         activation, activation_clamp,
         fast_math,
-        rms_weight, rms_eps, low_latency
+        rms_weight, rms_eps, low_latency, sym_buffer.mma_type
     )

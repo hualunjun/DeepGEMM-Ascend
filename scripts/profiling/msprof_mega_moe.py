@@ -34,11 +34,11 @@ def worker(local_rank, args):
 
     rank, world_size, group = init_dist(local_rank, args.ranks)
     metadata = dict(rank=rank, local_rank=local_rank, world_size=world_size,
-                    node_rank=int(os.getenv('RANK', 0)), pid=os.getpid(), case=args.case)
+                    node_rank=int(os.getenv('RANK', 0)), pid=os.getpid(), case=args.case, mma_type=args.mma_type)
     (args.output / 'workers' / f'{os.getpid()}.json').write_text(json.dumps(metadata))
     case = None
     try:
-        case = MegaMoECase(group, *args.case, with_baseline=False)
+        case = MegaMoECase(group, *args.case, with_baseline=False, mma_type=args.mma_type)
         case.create_inputs(args.case[4])
         for _ in range(args.warmups):
             case.run_fused()
@@ -48,7 +48,7 @@ def worker(local_rank, args):
             dist.barrier(group)
             case.run_fused()
             torch.npu.synchronize()
-        print(json.dumps(dict(rank=rank, case=args.case, captured_launches=args.iters,
+        print(json.dumps(dict(rank=rank, case=args.case, mma_type=args.mma_type, captured_launches=args.iters,
                               instrumented=False, status='CAPTURE_OK')), flush=True)
     finally:
         if case is not None:
@@ -214,6 +214,8 @@ def main():
     parser.add_argument('--capture', type=Path, help='export an existing PROF directory or a complete multi-node capture')
     parser.add_argument('--merge', action='store_true', help='validate and merge completed node summaries without reparsing traces')
     parser.add_argument('--export-ranks', type=int, nargs='+', help='select global ranks for offline export')
+    parser.add_argument('--mma-type', default='fp8xfp4',
+                        choices=('fp8xfp4', 'fp8xfp4+fp8xfp4', 'fp4xfp4+fp8xfp4', 'fp4xfp4+fp4xfp4'))
     parser.add_argument('--ranks', type=int, default=8, help='number of local workers per node; use 8 on each of four nodes for EP32')
     parser.add_argument('--case', type=lambda s: tuple(map(int, s.split(','))),
                         default=(4096, 2048, 64, 6, 8192, 1), metavar='H,I,E,K,T,S')
@@ -246,7 +248,7 @@ def main():
         args.capture.mkdir()
         subprocess.run(['msprof', '--instr-profiling=on', f'--output={args.capture}',
                         sys.executable, str(Path(__file__).resolve()), '--launch-only', '--output', str(node_output),
-                        '--ranks', str(args.ranks), '--case', ','.join(map(str, args.case)),
+                        '--ranks', str(args.ranks), '--mma-type', args.mma_type, '--case', ','.join(map(str, args.case)),
                         '--warmups', str(args.warmups), '--iters', str(args.iters)], cwd=ROOT, check=True)
         output = node_output
     else:

@@ -1204,6 +1204,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             asc_store_dev(layout::SymBuffer::map(kWorkspace.combine_ready_prefix.get_ptr(buffer, rank_idx), (rank_idx + step_idx) % kConfig.num_ranks, ub_offsets.ptr()), published_prefix);
     };
 
+    // In mixed mode AIV0 feeds shared Linear2. Retire its FIX credits before
+    // the push barrier, so AIV0 can finish supplying L1B and reach the barrier.
+    constexpr bool kDeferSharedLinear2 = kLowLatency and (not kConfig.linear1_fp4 or kConfig.linear2_fp4);
     comm::wait_until([&]() __aicore__ {
         const uint32_t prev_pull_blk = pull.pool_block_idx, prev_pull_m = pull.m_idx_in_block;
         const uint32_t prev_epi_done = epi.num_completed_gemms, prev_epi_m = epi.m_idx_in_block;
@@ -1211,10 +1214,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         if (not kLowLatency and metadata_ready)
             advance_combine_completion();
 
-        advance_epilogue(not kLowLatency);
+        advance_epilogue(not kDeferSharedLinear2);
 
         const bool pull_finished = metadata_ready and pull.pool_block_idx == num_routed_m_blocks;
-        if (pull_finished and (epi.phase == sched::BlockPhase::kDone or (kLowLatency and epi.phase == sched::BlockPhase::kSharedLinear2)) and
+        if (pull_finished and (epi.phase == sched::BlockPhase::kDone or
+                               (kDeferSharedLinear2 and epi.phase == sched::BlockPhase::kSharedLinear2)) and
             (kLowLatency or published_prefix == ~uint64_t{0}) and push.pool_block_idx == num_routed_m_blocks)
             return true;
 

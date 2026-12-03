@@ -20,7 +20,10 @@ class SymmBuffer:
 
     mma_type selects routed Linear1 + Linear2. The default fp8xfp4 aliases
     fp8xfp4+fp8xfp4. The fp4xfp4+fp8xfp4 and fp4xfp4+fp4xfp4 modes
-    take packed FP4 x and packed FP4 weights for both routed and shared experts.
+    take packed FP4 x and, by default, packed FP4 weights for all experts.
+    With shared_w8a8=True, supply FP8 weights for both shared layers and write
+    local E4M3 input and packed UE8M0 scales to shared_l1_acts and
+    shared_l1_acts_sf before each call. Routed x and x_sf still take packed FP4.
     Use the same mma_type in transform_weights_for_mega_moe.
 
     Routed input, intermediate and output buffers use separate rings with the same block capacity
@@ -42,7 +45,7 @@ class SymmBuffer:
                  num_shared_experts: int = 0,
                  mma_type: str = 'fp8xfp4',
                  activation: str = 'swiglu',
-                 base: 'SymmBuffer | None' = None):
+                 base: 'SymmBuffer | None' = None, *, shared_w8a8: bool = False):
         self.linear1_fp4, self.linear2_fp4 = _mma_formats(mma_type)
         assert activation == 'swiglu', 'Ascend MegaMoE currently supports only swiglu'
         self.group = group
@@ -53,11 +56,12 @@ class SymmBuffer:
         self.intermediate_hidden = intermediate_hidden
         self.num_shared_experts = num_shared_experts
         self.mma_type = mma_type
+        self.shared_w8a8 = shared_w8a8
         self.activation = activation
 
         num_bytes, slice_input_buffers = _C.get_symm_buffer_size_for_mega_moe(
             group.size(), num_experts, num_max_tokens_per_rank, num_topk,
-            hidden, intermediate_hidden, mma_type, activation, num_shared_experts)
+            hidden, intermediate_hidden, mma_type, activation, num_shared_experts, shared_w8a8)
         if base is None:
             rank_idx = group.rank()
             self.handle = _C.SymmBuffer(rank_idx, group.size(),
@@ -209,5 +213,5 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         recipe,
         activation, activation_clamp,
         fast_math,
-        rms_weight, rms_eps, low_latency, sym_buffer.mma_type
+        rms_weight, rms_eps, low_latency, sym_buffer.mma_type, sym_buffer.shared_w8a8
     )

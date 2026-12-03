@@ -91,14 +91,14 @@ class MegaMoECase:
     def __init__(self, group, hidden, intermediate_hidden, num_experts, num_topk,
                  num_max_tokens_per_rank, num_shared_experts=0, activation_clamp=7.0,
                  with_baseline=True, base=None, rms_norm=False,
-                 out_dtype=torch.bfloat16, rms_eps=None, routing='uniform', mma_type='fp8xfp4'):
+                 out_dtype=torch.bfloat16, rms_eps=None, routing='uniform', mma_type='fp8xfp4', shared_w8a8=False):
         assert not rms_norm or rms_eps is not None, 'rms_eps is required when rms_norm is enabled'
         self.routing = routing
         rank_idx, num_ranks = group.rank(), group.size()
         num_experts_per_rank = num_experts // num_ranks
         self.buffer = deep_gemm.SymmBuffer(
             group, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
-            num_shared_experts=num_shared_experts, base=base, mma_type=mma_type)
+            num_shared_experts=num_shared_experts, base=base, mma_type=mma_type, shared_w8a8=shared_w8a8)
         # Match the BF16 clamp consumed by the fused kernel
         self.activation_clamp = torch.tensor(activation_clamp, dtype=torch.bfloat16, device='cpu').item()
         self.rms_eps, self.out_dtype = rms_eps, out_dtype
@@ -112,7 +112,7 @@ class MegaMoECase:
         self.transformed_shared_l1_weights = self.transformed_shared_l2_weights = None
         if num_shared_experts:
             shared_intermediate_hidden = num_shared_experts * intermediate_hidden
-            make_shared = make_npu_fp4 if self.buffer.linear1_fp4 else make_npu_fp8
+            make_shared = make_npu_fp4 if self.buffer.linear1_fp4 and not shared_w8a8 else make_npu_fp8
             self.shared_l1_weights = make_shared((2 * shared_intermediate_hidden, hidden), 24000)
             self.shared_l2_weights = make_shared((hidden, shared_intermediate_hidden), 25000)
             self.transformed_shared_l1_weights, self.transformed_shared_l2_weights = deep_gemm.transform_weights_for_mega_moe(
@@ -154,6 +154,12 @@ class MegaMoECase:
         rank_idx = buffer.group.rank()
         make_input = make_npu_fp4 if buffer.linear1_fp4 else make_npu_fp8
         self.x = make_input((num_tokens, buffer.hidden), 22000 + seed_offset + rank_idx)
+        self.shared_x = self.x
+        if buffer.num_shared_experts and buffer.shared_w8a8 and buffer.linear1_fp4:
+            # Distinct values exercise both input views and their independent scales.
+            self.shared_x = make_npu_fp8((num_tokens, buffer.hidden), 27000 + seed_offset + rank_idx)
+            buffer.shared_l1_acts[:num_tokens].copy_(self.shared_x[0])
+            buffer.shared_l1_acts_sf[:num_tokens].copy_(self.shared_x[1])
         self.topk_idx, self.topk_weights = make_topk(
             num_tokens, buffer.num_topk, buffer.num_experts, 23000 + seed_offset + rank_idx,
             routing=self.routing, routing_seed=seed_offset, num_ranks=buffer.group.size())
@@ -344,13 +350,13 @@ def test(local_rank, args):
         (hidden, intermediate), experts, topk, tokens, shared, capacity, _ = config
         capacity = max(tokens, 1) if capacity is None else capacity
         num_bytes = deep_gemm._C.get_symm_buffer_size_for_mega_moe(
-            num_ranks, experts, capacity, topk, hidden, intermediate, args.mma_type, 'swiglu', shared)[0]
+            num_ranks, experts, capacity, topk, hidden, intermediate, args.mma_type, 'swiglu', shared, args.shared_w8a8)[0]
         return num_bytes, capacity, experts, topk, shared
 
     # In the Cartesian test matrix, break aligned-size ties by every progress-capacity dimension
     (hidden, intermediate), experts, topk, tokens, shared, capacity, _ = max(args.configs, key=buffer_key)
     base = deep_gemm.SymmBuffer(group, experts, max(tokens, 1) if capacity is None else capacity,
-                                topk, hidden, intermediate, num_shared_experts=shared, mma_type=args.mma_type)
+                                topk, hidden, intermediate, num_shared_experts=shared, mma_type=args.mma_type, shared_w8a8=args.shared_w8a8)
     case_width = len(str(len(args.configs)))
     case_idx = 0
     for model, configs in groupby(args.configs, key=lambda config: config[:3] + config[4:]):
@@ -360,13 +366,13 @@ def test(local_rank, args):
         # Reuse weights and the reference communicator; rebuild fused views for each token count
         case = MegaMoECase(group, hidden, intermediate_hidden, num_experts, num_topk, num_max_tokens, shared,
                            activation_clamp=clamp, with_baseline=with_reference,
-                           mma_type=args.mma_type, base=base, routing=args.routing, rms_norm=args.rms_norm, rms_eps=args.rms_eps,
+                           mma_type=args.mma_type, shared_w8a8=args.shared_w8a8, base=base, routing=args.routing, rms_norm=args.rms_norm, rms_eps=args.rms_eps,
                            out_dtype=getattr(torch, args.out_dtype))
         def prepare(num_tokens):
             case.buffer.destroy()
             case.buffer = deep_gemm.SymmBuffer(
                 group, num_experts, max(num_tokens, 1) if capacity is None else capacity, num_topk,
-                hidden, intermediate_hidden, num_shared_experts=shared, base=base, mma_type=args.mma_type)
+                hidden, intermediate_hidden, num_shared_experts=shared, base=base, mma_type=args.mma_type, shared_w8a8=args.shared_w8a8)
             case.create_inputs(num_tokens)
 
         try:
@@ -429,6 +435,7 @@ if __name__ == '__main__':
     parser.add_argument('--rms-eps', type=float, default=None)
     parser.add_argument('--out-dtype', choices=('bfloat16', 'float32'), default='bfloat16')
 
+    parser.add_argument('--shared-w8a8', action='store_true')
     parser.add_argument('--mma-type', default='fp8xfp4',
                         choices=('fp8xfp4', 'fp8xfp4+fp8xfp4', 'fp4xfp4+fp8xfp4', 'fp4xfp4+fp4xfp4'))
 

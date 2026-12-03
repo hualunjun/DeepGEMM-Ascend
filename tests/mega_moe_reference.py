@@ -1,5 +1,6 @@
 """Unfused reference for the packed FP4 input modes of MegaMoE."""
 
+import deep_gemm
 import torch
 import torch.distributed as dist
 
@@ -8,10 +9,10 @@ from generators import _FP4_VALUES, ceil_to_ue8m0
 
 def _decode(pair):
     data, sf = pair
+    scale = torch.exp2(sf.view(torch.uint8).float() - 127).repeat_interleave(32, dim=-1)
     raw = data.view(torch.uint8).int()
     indices = torch.stack((raw % 16, raw // 16), dim=-1).flatten(-2)
     values = torch.tensor(_FP4_VALUES, device=data.device, dtype=torch.float32)[indices.long()]
-    scale = torch.exp2(sf.view(torch.uint8).float() - 127).repeat_interleave(32, dim=-1)
     return values * scale
 
 
@@ -36,6 +37,21 @@ def _expert(x, l1, l2, route, clamp, fp4):
     else:
         quant = normalized.to(torch.float8_e4m3fn).float()
     return ((quant * scale).flatten(-2) @ _decode(l2).T).bfloat16().float()
+
+
+def shared_fp8_reference(x, l1, l2, clamp):
+    """Unfused shared expert using two standalone MXFP8 GEMMs."""
+    rows, hidden = x[0].shape
+    gate_up = torch.empty((rows, l1[0].size(0)), device=x[0].device, dtype=torch.bfloat16)
+    deep_gemm.fp8_gemm_nt(x, l1, gate_up, recipe=(1, 1, 32))
+    gate, up = gate_up.float().chunk(2, dim=-1)
+    values = (torch.nn.functional.silu(gate.clamp(max=clamp)) * up.clamp(-clamp, clamp)).unflatten(-1, (-1, 32))
+    scales = ceil_to_ue8m0(values.abs().amax(-1).clamp_min(1e-4) / 448)
+    activation = (values / scales.unsqueeze(-1)).flatten(-2).to(torch.float8_e4m3fn)
+    packed_scales = (scales.view(torch.int32) // 2**23).to(torch.uint8).contiguous().view(torch.int16)
+    y = torch.empty((rows, hidden), device=x[0].device, dtype=torch.bfloat16)
+    deep_gemm.fp8_gemm_nt((activation, packed_scales), l2, y, recipe=(1, 1, 32))
+    return y.float()
 
 
 def fp4_reference(case):
@@ -67,6 +83,10 @@ def fp4_reference(case):
         dist.all_reduce(out, group=group)
     out = out.narrow(0, group.rank() * x.size(0), x.size(0))
     if case.buffer.num_shared_experts:
-        out = out + _expert(x, case.shared_l1_weights, case.shared_l2_weights, None,
-                            case.activation_clamp, case.buffer.linear2_fp4)
+        if case.buffer.shared_w8a8:
+            out = out + shared_fp8_reference(case.shared_x, case.shared_l1_weights, case.shared_l2_weights,
+                                            case.activation_clamp)
+        else:
+            out = out + _expert(x, case.shared_l1_weights, case.shared_l2_weights, None,
+                                case.activation_clamp, case.buffer.linear2_fp4)
     return out

@@ -399,7 +399,7 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
 }
 
 // AIV0: FP4 weights -> FP8 NZ -> L1B
-template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, typename rmsnorm_type>
+template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, bool kOverlapSharedDispatch, typename rmsnorm_type>
 __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
                                             uint32_t num_tokens, CombineReduceState<kWorkspace>& reduce, uint32_t num_routed_m_blocks,
                                             const layout::Weights& weights, uint32_t core_idx, __gm__ rmsnorm_type* rms_weight, float rms_eps) {
@@ -442,7 +442,7 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
 
     while (true) {
         sched::BlockPhase block_phase;
-        const auto task_idx = sched::take_linear_task<kWorkspace, kLowLatency>(num_tokens, num_routed_m_blocks, schedule, core_idx, block_phase);
+        const auto task_idx = sched::take_linear_task<kWorkspace, kLowLatency, kOverlapSharedDispatch>(num_tokens, num_routed_m_blocks, schedule, core_idx, block_phase);
         if (block_phase == sched::BlockPhase::kDone)
             break;
 
@@ -523,7 +523,7 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
                 nz_stage_idx = (nz_stage_idx + 1) % kNumNZStages;
             }
             l1b_stage_idx = (l1b_stage_idx + 1) % kNumL1BStages;
-            if constexpr (not kLowLatency)
+            if (not kLowLatency and (not kOverlapSharedDispatch or k_idx + valid_k == num_k))
                 advance_combine_reduce<kWorkspace, kRMSNorm>(buffer, output, num_tokens, reduce, ub_reduce_inputs, rms_eps, rms_weight, 1);
         }
     }
@@ -532,7 +532,7 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
 }
 
 // AIC: shared and routed GEMMs
-template <const auto& kWorkspace, bool kLowLatency, bool kDirectRoutedFP4>
+template <const auto& kWorkspace, bool kLowLatency, bool kDirectRoutedFP4, bool kOverlapSharedDispatch>
 __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx,
                                          const layout::Weights& weights, uint32_t core_idx) {
     constexpr auto& kConfig = kWorkspace.config;
@@ -573,7 +573,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
 
     while (true) {
         sched::BlockPhase block_phase;
-        const auto task_idx = sched::take_linear_task<kWorkspace, kLowLatency>(
+        const auto task_idx = sched::take_linear_task<kWorkspace, kLowLatency, kOverlapSharedDispatch>(
             num_tokens, num_routed_m_blocks, schedule, core_idx, block_phase, metadata_ready);
         if (block_phase == sched::BlockPhase::kDone)
             break;
@@ -812,7 +812,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
 }
 
 // AIV1: epilogue, dispatch, and combine
-template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, typename rmsnorm_type>
+template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, bool kOverlapSharedDispatch, typename rmsnorm_type>
 __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
                                           uint32_t num_tokens, uint32_t rank_idx,
                                           CombineReduceState<kWorkspace>& reduce,
@@ -1031,11 +1031,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     // Process Linear1 rows or wait for Linear2 stores
     const auto advance_epilogue = [&](bool routed_push_submitted) __aicore__ -> void {
         if (epi.phase == sched::BlockPhase::kNone)
-            epi.task_idx = sched::take_linear_task<kWorkspace, kLowLatency>(
+            epi.task_idx = sched::take_linear_task<kWorkspace, kLowLatency, kOverlapSharedDispatch>(
                 num_tokens, num_routed_m_blocks, epi.schedule, core_idx, epi.phase, metadata_ready);
 
-        // A longer shared phase finishes before consuming routed metadata.
-        if (not metadata_ready and (kLowLatency or epi.phase != sched::BlockPhase::kSharedLinear1) and
+        // Start pulling inputs as soon as metadata is complete when overlapping shared Linear1.
+        if (not metadata_ready and (kLowLatency or kOverlapSharedDispatch or epi.phase != sched::BlockPhase::kSharedLinear1) and
             asc_load_dev(kWorkspace.progress.metadata_ready.get_ptr(buffer, core_idx)) == layout::kMetadataComplete) {
             asc_sync_data_barrier(DSB_DDR);
             num_routed_m_blocks = asc_load_dev(routed_m_block_count_ptr) & layout::kCountValueMask;
@@ -1250,7 +1250,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             advance_combine_push();
         // Return epilogue credits and submit sends before spending the remaining turn on reduction
         if (not kLowLatency and pull_finished and epi.m_idx_in_block == 0)
-            advance_combine_reduce<kWorkspace, kRMSNorm>(buffer, output, num_tokens, reduce, ub_reduce_inputs, rms_eps, rms_weight, 2);
+            advance_combine_reduce<kWorkspace, kRMSNorm>(buffer, output, num_tokens, reduce, ub_reduce_inputs, rms_eps, rms_weight, kOverlapSharedDispatch ? 1 : 2);
         if constexpr (kLowLatency) {
             const bool progressed = (pull.pool_block_idx != prev_pull_blk) or (pull.m_idx_in_block != prev_pull_m) or
                 (epi.num_completed_gemms != prev_epi_done) or (epi.m_idx_in_block != prev_epi_m) or
@@ -1282,7 +1282,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
           uint32_t kNumMaxTokensPerRank, uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
           bool kLowLatency, uint32_t kNumMaxProgressBlocks = 0, typename rmsnorm_type = bfloat16_t, bool kRMSNorm = false,
-          bool kLinear1FP4 = false, bool kLinear2FP4 = false, bool kSharedW8A8 = false, bool kDirectRoutedFP4 = false>
+          bool kLinear1FP4 = false, bool kLinear2FP4 = false, bool kSharedW8A8 = false, bool kDirectRoutedFP4 = false,
+          bool kOverlapSharedDispatch = false>
 __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ int32_t* cumulative_local_expert_recv_stats,
                                             const layout::Weights weights, uint32_t num_tokens, float activation_clamp,
                                             layout::SymBuffer sym_buffer,
@@ -1305,6 +1306,8 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
 
     static_assert(kNumExperts <= layout::kNumMaxExperts and kNumExperts / kNumRanks <= layout::kNumMaxLocalExperts);
     static_assert(not kDirectRoutedFP4 or (kLinear1FP4 and kLinear2FP4 and kSharedW8A8));
+    static_assert(not kOverlapSharedDispatch or (not kLowLatency and not kDirectRoutedFP4 and
+                  kLinear1FP4 and kLinear2FP4 and kSharedW8A8 and kNumSharedExperts == 1));
     asc_init();
     const uint32_t core_idx = static_cast<uint32_t>(block_idx);
 
@@ -1314,7 +1317,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
 
     // AIC clears controls while AIV finishes vector computation and output stores.
     if ASCEND_IS_AIC {
-        aic_gemm_pipeline<kWorkspace, kLowLatency, kDirectRoutedFP4>(buffer, num_tokens, rank_idx, weights, core_idx);
+        aic_gemm_pipeline<kWorkspace, kLowLatency, kDirectRoutedFP4, kOverlapSharedDispatch>(buffer, num_tokens, rank_idx, weights, core_idx);
         return;
     }
 
@@ -1354,7 +1357,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
         notify_intra_block<PIPE_S, 0>(kMetadataFull);
 
         if constexpr (not kDirectRoutedFP4)
-            aiv0_weight_pipeline<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, reduce, num_routed_m_blocks, weights, core_idx, rms_weight, rms_eps);
+            aiv0_weight_pipeline<kWorkspace, kLowLatency, kRMSNorm, kOverlapSharedDispatch>(buffer, output, num_tokens, reduce, num_routed_m_blocks, weights, core_idx, rms_weight, rms_eps);
         if constexpr (kLowLatency) {
             if constexpr (not kRMSNorm)
                 notify<PIPE_MTE3, PIPE_MTE2, final_reduce_stages<kWorkspace, rmsnorm_type>()>(kReduceEmpty);
@@ -1365,7 +1368,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
             asc_sync_inter_wait(PIPE_V, kCombinePushRetiredID);
     } else {
         // AIV1: epilogue, communication, and early reduction
-        aiv1_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, reduce, activation_clamp, core_idx, sym_buffer, rms_weight, rms_eps);
+        aiv1_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, kOverlapSharedDispatch>(buffer, output, num_tokens, rank_idx, reduce, activation_clamp, core_idx, sym_buffer, rms_weight, rms_eps);
     }
     // Handoff read retirement without waiting for the final output stores.
     asc_sync_block_arrive(PIPE_MTE2, kCleanupReadyID);

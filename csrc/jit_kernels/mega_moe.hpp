@@ -39,14 +39,19 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
         is_low_latency = num_local_experts <= mega_moe::layout::kNumCompletionMBlocks and
                          num_expected_m_blocks <= mega_moe::layout::kNumCompletionMBlocks;
     }
+    const bool fp4_routed_fp8_shared = config.shared_w8a8 and config.linear2_fp4;
+    const uint64_t routed_assignments = uint64_t{args.num_tokens} * config.num_topk;
+    const uint64_t rows_per_local_expert_wave = uint64_t{num_local_experts} * mega_moe::layout::BLOCK_M;
     // Direct NZ loads save the AIV0 handoff while the expected routed expert fits a half M tile.
-    const bool direct_routed_fp4 = config.shared_w8a8 and config.linear2_fp4 and
-        uint64_t{args.num_tokens} * config.num_topk <= uint64_t{num_local_experts} * (mega_moe::layout::BLOCK_M / 2);
+    const bool direct_routed_fp4 = fp4_routed_fp8_shared and routed_assignments <= rows_per_local_expert_wave / 2;
+    // With up to two routed M tiles per expert, dispatch inputs during shared Linear1.
+    const bool overlap_shared_dispatch = not is_low_latency and fp4_routed_fp8_shared and config.num_shared_experts == 1 and
+        not direct_routed_fp4 and routed_assignments <= 2 * rows_per_local_expert_wave;
     const auto code = std::format(R"(
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
 }}
 
 )",
@@ -54,7 +59,7 @@ static void __instantiate() {{
         config.num_topk, config.hidden, config.intermediate_hidden,
         is_low_latency, workspace.num_max_progress_blocks,
         args.y.scalar_type() == torch::kFloat32 ? "float" : "bfloat16_t",
-        args.rms_weight != nullptr, config.linear1_fp4, config.linear2_fp4, config.shared_w8a8, direct_routed_fp4);
+        args.rms_weight != nullptr, config.linear1_fp4, config.linear2_fp4, config.shared_w8a8, direct_routed_fp4, overlap_shared_dispatch);
     if (runtime->get_dry_run()) {
         jit->compile_without_load("mega_moe", code);
         return;

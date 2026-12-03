@@ -420,10 +420,12 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
         static_assert(ub_reduce_inputs.addr + kConfig.hidden * (2 * sizeof(rmsnorm_type)) + sizeof(vector_float) <= UBSizeBytes);
 
     // A native K512 tile and an expanded K256 tile both occupy a 64 KiB L1B stage.
-    // Split the packed-weight UB only in mixed mode. All four K256 slots remain available for A8W4.
-    constexpr uint32_t kDequantStages = kConfig.linear1_fp4 ? 2 : kNumFP4Stages;
-    constexpr uint32_t kNativeStages = kConfig.linear2_fp4 ? 2 : 1;
-    constexpr ub_ptr<uint8_t> ub_native(1, L0BSizeBytes, kConfig.linear2_fp4 ? 0 : ub_fp4.offset(kDequantStages));
+    // Low-latency mixed tasks reuse the first 128 KiB by layer: two K512
+    // native tiles or four packed K256 tiles. Expanded NZ stays above it.
+    constexpr bool kReusePackedUB = kLowLatency and kConfig.linear1_fp4 and not kConfig.linear2_fp4;
+    constexpr uint32_t kDequantStages = kConfig.linear1_fp4 and not kReusePackedUB ? 2 : kNumFP4Stages;
+    constexpr uint32_t kNativeStages = kConfig.linear2_fp4 or kReusePackedUB ? 2 : 1;
+    constexpr ub_ptr<uint8_t> ub_native(1, L0BSizeBytes, kConfig.linear2_fp4 or kReusePackedUB ? 0 : ub_fp4.offset(kDequantStages));
     constexpr bool kSharedNeedsDequant = kConfig.linear1_fp4 and not kConfig.linear2_fp4;
     if constexpr (kConfig.linear1_fp4)
         notify<PIPE_MTE3, PIPE_MTE2, kNativeStages>(kPackedEmpty);
@@ -434,6 +436,7 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
 
     sched::LinearTaskState schedule{{0, 0, ~0u, kSharedNeedsDequant ? 0u : ~0u}};
     sched::ExpertCursor<kWorkspace, kLowLatency> expert_cursors[2]{};
+    bool previous_native = true;
     uint32_t fp4_stage_idx = 0, nz_stage_idx = 0, native_stage_idx = 0;
     uint32_t l1b_stage_idx = 0;
 
@@ -462,6 +465,20 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
                                  weight_block_idx * BLOCK_N * (num_k / 2);
 
         const bool native_fp4 = is_linear1 ? kConfig.linear1_fp4 : kConfig.linear2_fp4;
+        if constexpr (kReusePackedUB) {
+            if (native_fp4 != previous_native) {
+                // Retire every reader of the previous layout before MTE2
+                // overwrites it, then restore its credits for the next visit.
+                if (previous_native) {
+                    wait<PIPE_MTE3, PIPE_MTE2, kNativeStages>(kPackedEmpty);
+                    notify<PIPE_MTE3, PIPE_MTE2, kNativeStages>(kPackedEmpty);
+                } else {
+                    wait<PIPE_V, PIPE_MTE2, kDequantStages>(kFP4Empty);
+                    notify<PIPE_V, PIPE_MTE2, kDequantStages>(kFP4Empty);
+                }
+                previous_native = native_fp4;
+            }
+        }
         const uint32_t tile_k = BLOCK_K * (native_fp4 ? 2 : 1);
         for (uint32_t k_idx = 0; k_idx < num_k; k_idx += tile_k) {
             // valid_k remains a multiple of MAD_K, including the final K block

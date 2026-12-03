@@ -1304,7 +1304,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
                   (kConfig.intermediate_hidden / (BLOCK_N / 2)) % kNumLocalityDomains == 0);
 
     static_assert(kNumExperts <= layout::kNumMaxExperts and kNumExperts / kNumRanks <= layout::kNumMaxLocalExperts);
-    static_assert(not kDirectRoutedFP4 or (kLowLatency and kLinear1FP4 and kLinear2FP4 and kSharedW8A8));
+    static_assert(not kDirectRoutedFP4 or (kLinear1FP4 and kLinear2FP4 and kSharedW8A8));
     asc_init();
     const uint32_t core_idx = static_cast<uint32_t>(block_idx);
 

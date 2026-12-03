@@ -40,7 +40,7 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
                          num_expected_m_blocks <= mega_moe::layout::kNumCompletionMBlocks;
     }
     // Direct NZ loads save the AIV0 handoff while the expected routed expert fits a half M tile.
-    const bool direct_routed_fp4 = is_low_latency and config.shared_w8a8 and config.linear2_fp4 and
+    const bool direct_routed_fp4 = config.shared_w8a8 and config.linear2_fp4 and
         uint64_t{args.num_tokens} * config.num_topk <= uint64_t{num_local_experts} * (mega_moe::layout::BLOCK_M / 2);
     const auto code = std::format(R"(
 #include <deep_gemm/mega_moe.hpp>

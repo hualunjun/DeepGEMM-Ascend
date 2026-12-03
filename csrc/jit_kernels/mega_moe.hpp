@@ -39,11 +39,14 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
         is_low_latency = num_local_experts <= mega_moe::layout::kNumCompletionMBlocks and
                          num_expected_m_blocks <= mega_moe::layout::kNumCompletionMBlocks;
     }
+    // Direct NZ loads save the AIV0 handoff while the expected routed expert fits a half M tile.
+    const bool direct_routed_fp4 = is_low_latency and config.shared_w8a8 and config.linear2_fp4 and
+        uint64_t{args.num_tokens} * config.num_topk <= uint64_t{num_local_experts} * (mega_moe::layout::BLOCK_M / 2);
     const auto code = std::format(R"(
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
 }}
 
 )",
@@ -51,7 +54,7 @@ static void __instantiate() {{
         config.num_topk, config.hidden, config.intermediate_hidden,
         is_low_latency, workspace.num_max_progress_blocks,
         args.y.scalar_type() == torch::kFloat32 ? "float" : "bfloat16_t",
-        args.rms_weight != nullptr, config.linear1_fp4, config.linear2_fp4, config.shared_w8a8);
+        args.rms_weight != nullptr, config.linear1_fp4, config.linear2_fp4, config.shared_w8a8, direct_routed_fp4);
     if (runtime->get_dry_run()) {
         jit->compile_without_load("mega_moe", code);
         return;

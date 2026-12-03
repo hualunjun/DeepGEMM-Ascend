@@ -532,7 +532,7 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
 }
 
 // AIC: shared and routed GEMMs
-template <const auto& kWorkspace, bool kLowLatency>
+template <const auto& kWorkspace, bool kLowLatency, bool kDirectRoutedFP4>
 __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx,
                                          const layout::Weights& weights, uint32_t core_idx) {
     constexpr auto& kConfig = kWorkspace.config;
@@ -608,8 +608,8 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
         const uint64_t sf_offset = weight_block_idx * num_sf_pairs * BLOCK_N;
         const auto task_weights = is_linear1 ? (is_shared ? weights.shared_l1 : weights.l1) : (is_shared ? weights.shared_l2 : weights.l2);
 
-        // Hand L1B over to AIV0 after shared tasks
-        const bool direct_weights = is_shared and (is_linear1 or not kConfig.shared_l2_needs_dequant());
+        // Hand L1B to AIV0 only for weights supplied by its staging pipeline.
+        const bool direct_weights = kDirectRoutedFP4 or (is_shared and (is_linear1 or not kConfig.shared_l2_needs_dequant()));
         if (not direct_weights and not routed_l1b_initialized) {
             l1_stage_idx = 0;
             notify_intra_block<PIPE_MTE1, 0, kNumL1BStages>(kL1BEmpty);
@@ -634,7 +634,10 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
             // Keep identical byte offsets for all L1 and L0 stage credits across layer switches.
             constexpr l1_ptr<operand_t, Major::K> a_tile(BLOCK_M, tile_k, l1a.addr);
             constexpr l1_ptr<operand_t, Major::K> b_tile(BLOCK_N, tile_k, l1b.addr);
-            constexpr uint32_t MAD_N = MMAConfig<MAD_M>::MAD_N, MAD_K = kNativeFP4 ? 256 : MMAConfig<MAD_M>::MAD_K;
+            constexpr uint32_t MAD_K = kNativeFP4 ? 256 : MMAConfig<MAD_M>::MAD_K;
+            // A packed 256 x 256 FP4 tile fits in one 32 KiB L0B stage.
+            constexpr uint32_t MAD_N = kDirectRoutedFP4 and kNativeFP4 ? BLOCK_N : MMAConfig<MAD_M>::MAD_N;
+            static_assert(MAD_N * MAD_K / pack <= L0BSizeBytes / kNumL0Stages);
             constexpr l0a_ptr<operand_t> l0a(MAD_M, MAD_K);
             constexpr l0c_ptr<float> l0c(MAD_M, MAD_N);
             for (uint32_t k_idx = 0; k_idx < num_k; k_idx += tile_k) {
@@ -643,7 +646,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                 const uint32_t sf_pair_idx = k_idx / MX_SF_DIVISOR;
                 const uint32_t num_chunk_pairs = min(kNumSFPairsPerChunk, num_sf_pairs - sf_pair_idx);
 
-                // Load prepacked shared NZ weights directly on AIC
+                // Prepacked NZ weights can be copied straight to the matching L1B stage.
                 if (direct_weights) {
                     wait<PIPE_MTE1, PIPE_MTE2>(kL1AEmpty, l1_stage_idx);
                     const uint64_t weight_offset = weight_block_idx * BLOCK_N * (num_k / pack);
@@ -651,7 +654,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                     asc_copy_gm2l1_align(b_tile[l1_stage_idx].template ptr<uint8_t>(),
                                          const_cast<__gm__ uint8_t*>(task_weights.data + weight_offset + k_idx * BLOCK_N / pack),
                                          1, BLOCK_N * valid_k / pack, 0, 0, false,
-                                         reuse_shared_weights ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM : asc_load_l2_cache_mode::NOTALLOC_KEEP,
+                                         weight_sf_l2_hint,
                                          BLOCK_N * BLOCK_K, BLOCK_N * BLOCK_K);
                 }
 
@@ -1279,7 +1282,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
           uint32_t kNumMaxTokensPerRank, uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
           bool kLowLatency, uint32_t kNumMaxProgressBlocks = 0, typename rmsnorm_type = bfloat16_t, bool kRMSNorm = false,
-          bool kLinear1FP4 = false, bool kLinear2FP4 = false, bool kSharedW8A8 = false>
+          bool kLinear1FP4 = false, bool kLinear2FP4 = false, bool kSharedW8A8 = false, bool kDirectRoutedFP4 = false>
 __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ int32_t* cumulative_local_expert_recv_stats,
                                             const layout::Weights weights, uint32_t num_tokens, float activation_clamp,
                                             layout::SymBuffer sym_buffer,
@@ -1301,6 +1304,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
                   (kConfig.intermediate_hidden / (BLOCK_N / 2)) % kNumLocalityDomains == 0);
 
     static_assert(kNumExperts <= layout::kNumMaxExperts and kNumExperts / kNumRanks <= layout::kNumMaxLocalExperts);
+    static_assert(not kDirectRoutedFP4 or (kLowLatency and kLinear1FP4 and kLinear2FP4 and kSharedW8A8));
     asc_init();
     const uint32_t core_idx = static_cast<uint32_t>(block_idx);
 
@@ -1310,7 +1314,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
 
     // AIC clears controls while AIV finishes vector computation and output stores.
     if ASCEND_IS_AIC {
-        aic_gemm_pipeline<kWorkspace, kLowLatency>(buffer, num_tokens, rank_idx, weights, core_idx);
+        aic_gemm_pipeline<kWorkspace, kLowLatency, kDirectRoutedFP4>(buffer, num_tokens, rank_idx, weights, core_idx);
         return;
     }
 
@@ -1349,7 +1353,8 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
         asc_store_dev(kWorkspace.progress.metadata_ready.get_ptr(buffer, core_idx), layout::kMetadataComplete);
         notify_intra_block<PIPE_S, 0>(kMetadataFull);
 
-        aiv0_weight_pipeline<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, reduce, num_routed_m_blocks, weights, core_idx, rms_weight, rms_eps);
+        if constexpr (not kDirectRoutedFP4)
+            aiv0_weight_pipeline<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, reduce, num_routed_m_blocks, weights, core_idx, rms_weight, rms_eps);
         if constexpr (kLowLatency) {
             if constexpr (not kRMSNorm)
                 notify<PIPE_MTE3, PIPE_MTE2, final_reduce_stages<kWorkspace, rmsnorm_type>()>(kReduceEmpty);

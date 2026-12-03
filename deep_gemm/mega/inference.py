@@ -24,6 +24,7 @@ class SymmBuffer:
     With shared_w8a8=True, supply FP8 weights for both shared layers and write
     local E4M3 input and packed UE8M0 scales to shared_l1_acts and
     shared_l1_acts_sf before each call. Routed x and x_sf still take packed FP4.
+    prepare_fp4_fp8_inputs can populate both input views from BF16.
     Use the same mma_type in transform_weights_for_mega_moe.
 
     Routed input, intermediate and output buffers use separate rings with the same block capacity
@@ -80,6 +81,27 @@ class SymmBuffer:
          self.shared_l1_acts, self.shared_l1_acts_sf, self.shared_l2_acts, self.shared_l2_acts_sf,
          self.l1_acts, self.l1_acts_sf, self.l2_acts, self.l2_acts_sf,
          self._expert_recv_count) = slice_input_buffers(self.handle)
+
+    def prepare_fp4_fp8_inputs(self, x: torch.Tensor, *, fp4_scale_alg: int = 0, fp8_scale_alg: int = 1) -> None:
+        """Quantize local BF16 tokens into routed FP4 and shared FP8 storage on the current stream.
+
+        Uses CANN DynamicMxQuantV3 with 32-element groups, rint rounding and native
+        scale algorithms. Select the algorithms used by the model's input quantizer.
+        The caller supplies top-k indices and weights before running MegaMoE.
+        """
+        if self.handle is None or not (self.linear1_fp4 and self.shared_w8a8 and self.num_shared_experts):
+            raise ValueError("expected a live FP4-routed buffer with FP8 shared experts")
+        if x.ndim != 2 or x.size(1) != self.hidden or x.size(0) > self.num_max_tokens_per_rank:
+            raise ValueError("expected input [M, hidden] within the registered token capacity")
+        if x.device != self.x.device or x.dtype != torch.bfloat16:
+            raise ValueError("expected BF16 input on the buffer's NPU")
+        if fp4_scale_alg not in (0, 2) or fp8_scale_alg not in (0, 1):
+            raise ValueError("expected FP4 scale algorithm 0 or 2 and FP8 scale algorithm 0 or 1")
+        m = x.size(0)
+        if m:
+            x = x.contiguous()
+            _C._dynamic_mx_quant_into(x, self.x[:m], self.x_sf[:m], fp4_scale_alg)
+            _C._dynamic_mx_quant_into(x, self.shared_l1_acts[:m], self.shared_l1_acts_sf[:m], fp8_scale_alg)
 
     def destroy(self) -> None:
         """Drop this owner's references; views require another live owner of the allocation."""

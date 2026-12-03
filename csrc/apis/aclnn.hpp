@@ -5,6 +5,8 @@
 #include <acl/acl.h>
 #include <aclnn/acl_meta.h>
 #include <aclnnop/aclnn_quant_matmul_v5.h>
+#include <aclnnop/aclnn_dynamic_mx_quant_v3.h>
+#include <c10/core/DeviceGuard.h>
 #include <aclnnop/aclnn_matmul.h>
 #include <aclnnop/aclnn_batch_matmul.h>
 #include <aclnnop/aclnn_addmm.h>
@@ -46,6 +48,34 @@ static aclTensor* make_quant_operand(const torch::Tensor& t) {
     }
     return aclCreateTensor(view_dims.data(), 2, ACL_FLOAT4_E2M1, strides.data(), 0,
                            ACL_FORMAT_ND, storage_dims.data(), 2, t.data_ptr());
+}
+
+// Quantize directly into the token-major data and packed scale views used by MegaMoE.
+static void dynamic_mx_quant_into(const torch::Tensor& input, const torch::Tensor& output,
+                                  const torch::Tensor& packed_sf, int64_t scale_alg) {
+    TORCH_CHECK(input.dim() == 2 && input.scalar_type() == at::kBFloat16 && input.is_contiguous(),
+                "expected contiguous BF16 input [M, H]");
+    TORCH_CHECK(input.device().type() == c10::DeviceType::PrivateUse1 &&
+                output.device() == input.device() && packed_sf.device() == input.device(), "expected tensors on the same NPU");
+    const auto [m, h] = get_shape<2>(input);
+    const bool fp4 = output.scalar_type() == kPackedFP4;
+    TORCH_CHECK((fp4 || output.scalar_type() == at::kFloat8_e4m3fn) && h > 0 && h % 64 == 0 &&
+                output.dim() == 2 && output.size(0) == m && output.size(1) == (fp4 ? h / 2 : h) &&
+                output.is_contiguous(), "invalid MX data buffer");
+    TORCH_CHECK(packed_sf.scalar_type() == at::kShort && packed_sf.dim() == 2 &&
+                packed_sf.size(0) == m && packed_sf.size(1) == h / 64 && packed_sf.is_contiguous(), "invalid MX scale buffer");
+    if (m == 0) return;
+    const c10::DeviceGuard guard(input.device());
+    AclTensor x(input), y(make_quant_operand(output));
+    // Each int16 entry stores two adjacent E8M0 group exponents.
+    AclTensor sf(packed_sf.view(at::kByte).view({m, h / 64, 2}).view(at::kFloat8_e8m0fnu));
+    uint64_t ws_size = 0;
+    aclOpExecutor* executor = nullptr;
+    char round_mode[] = "rint";
+    DJ_ACL_CHECK(aclnnDynamicMxQuantV3GetWorkspaceSize(x, -1, round_mode, fp4 ? ACL_FLOAT4_E2M1 : ACL_FLOAT8_E4M3FN,
+                                                       32, scale_alg, 0., 0., y, sf, &ws_size, &executor));
+    auto workspace = ws_size ? torch::empty({static_cast<int64_t>(ws_size)}, input.options().dtype(at::kByte)) : torch::Tensor();
+    DJ_ACL_CHECK(aclnnDynamicMxQuantV3(ws_size ? workspace.data_ptr() : nullptr, ws_size, executor, get_current_npu_stream()));
 }
 
 // Build the ue8m0 MX scale that aclnnQuantMatmulV5 expects. aclnn aligns the scale's
@@ -333,6 +363,7 @@ static void batched_symm(const torch::Tensor& a, const torch::Tensor& b, const t
 }
 
 static void register_apis(pybind11::module_& m) {
+    m.def("_dynamic_mx_quant_into", dynamic_mx_quant_into);
 
     m.def("aclnn_fp8_fp4_gemm_nt", aclnn_fp8_fp4_gemm_nt,
           py::arg("a"), py::arg("b"), py::arg("d"),

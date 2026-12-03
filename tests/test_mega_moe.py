@@ -241,8 +241,25 @@ def check_rms_api(case):
             raise AssertionError(f'Expected RuntimeError for invalid {name}')
 
 
+def check_fp4_fp8_input_buffers(buffer, m):
+    import torch_npu
+
+    x = torch.randn((m, buffer.hidden), dtype=torch.bfloat16, device=buffer.x.device)
+    buffer.prepare_fp4_fp8_inputs(x)
+    if m:
+        for dtype, alg, data, sf in (
+            (torch_npu.float4_e2m1fn_x2, 0, buffer.x, buffer.x_sf),
+            (torch.float8_e4m3fn, 1, buffer.shared_l1_acts, buffer.shared_l1_acts_sf),
+        ):
+            expected, scale = torch_npu.npu_dynamic_mx_quant(x, dst_type=dtype, scale_alg=alg)
+            assert torch.equal(data[:m].view(torch.uint8), expected.view(torch.uint8))
+            assert torch.equal(sf[:m].view(torch.uint8), scale.reshape(m, -1).view(torch.uint8))
+
+
 def check_correctness(case, num_runs, low_latency=None):
     buffer = case.buffer
+    if buffer.linear1_fp4 and buffer.shared_w8a8 and buffer.num_shared_experts:
+        check_fp4_fp8_input_buffers(buffer, min(case.y.size(0), 17))
     stats = torch.arange(buffer.num_experts // buffer.group.size(), device=case.y.device, dtype=torch.int32) + 17
     expected_stats = stats.clone()
     references = {}

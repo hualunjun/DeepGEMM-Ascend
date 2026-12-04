@@ -45,6 +45,10 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
     // Direct NZ loads save the AIV0 handoff while the expected routed expert fits a half M tile.
     const bool direct_routed_fp4 = config.linear2_fp4 and config.num_shared_experts > 0 and
         routed_assignments <= rows_per_local_expert_wave / 2;
+    // Four 32 KiB source stages improve routed-only FP4 latency for light expert loads.
+    const uint64_t max_rows_for_short_k = config.linear2_fp4 ? 96 : 80;
+    const bool short_routed_k = is_low_latency and config.num_shared_experts == 0 and
+        config.linear1_fp4 and routed_assignments <= num_local_experts * max_rows_for_short_k;
     // With up to two routed M tiles per expert, dispatch inputs during shared Linear1.
     const bool overlap_shared_dispatch = not is_low_latency and fp4_routed_fp8_shared and config.num_shared_experts == 1 and
         not direct_routed_fp4 and routed_assignments <= 2 * rows_per_local_expert_wave;
@@ -52,7 +56,7 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
 }}
 
 )",
@@ -60,7 +64,7 @@ static void __instantiate() {{
         config.num_topk, config.hidden, config.intermediate_hidden,
         is_low_latency, workspace.num_max_progress_blocks,
         args.y.scalar_type() == torch::kFloat32 ? "float" : "bfloat16_t",
-        args.rms_weight != nullptr, config.linear1_fp4, config.linear2_fp4, config.shared_w8a8, direct_routed_fp4, overlap_shared_dispatch);
+        args.rms_weight != nullptr, config.linear1_fp4, config.linear2_fp4, config.shared_w8a8, direct_routed_fp4, overlap_shared_dispatch, short_routed_k);
     if (runtime->get_dry_run()) {
         jit->compile_without_load("mega_moe", code);
         return;

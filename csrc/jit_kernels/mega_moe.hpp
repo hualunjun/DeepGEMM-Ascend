@@ -43,7 +43,8 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
     const uint64_t routed_assignments = uint64_t{args.num_tokens} * config.num_topk;
     const uint64_t rows_per_local_expert_wave = uint64_t{num_local_experts} * mega_moe::layout::BLOCK_M;
     // Direct NZ loads save the AIV0 handoff while the expected routed expert fits a half M tile.
-    const bool direct_routed_fp4 = fp4_routed_fp8_shared and routed_assignments <= rows_per_local_expert_wave / 2;
+    const bool direct_routed_fp4 = config.linear2_fp4 and config.num_shared_experts > 0 and
+        routed_assignments <= rows_per_local_expert_wave / 2;
     // With up to two routed M tiles per expert, dispatch inputs during shared Linear1.
     const bool overlap_shared_dispatch = not is_low_latency and fp4_routed_fp8_shared and config.num_shared_experts == 1 and
         not direct_routed_fp4 and routed_assignments <= 2 * rows_per_local_expert_wave;

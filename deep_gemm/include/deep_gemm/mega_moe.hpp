@@ -626,7 +626,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
         const auto input = input_layout.data.get_ptr(buffer, input_m_idx * (num_k / (native_fp4 ? 2 : 1)));
         const auto input_sf = input_layout.sf.get_ptr(buffer, input_m_idx * num_sf_pairs);
 
-        const auto compute = [&]<uint32_t MAD_M, bool kNativeFP4 = false>() __aicore__ {
+        const auto compute = [&]<uint32_t MAD_M, bool kNativeFP4 = false, bool kWideRoutedN = false>() __aicore__ {
             using operand_t = std::conditional_t<kNativeFP4, float4_e2m1x2_t, float8_e4m3_t>;
             constexpr uint32_t pack = kNativeFP4 ? 2 : 1;
             constexpr uint32_t tile_k = BLOCK_K * pack;
@@ -636,7 +636,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
             constexpr l1_ptr<operand_t, Major::K> b_tile(BLOCK_N, tile_k, l1b.addr);
             constexpr uint32_t MAD_K = kNativeFP4 ? 256 : MMAConfig<MAD_M>::MAD_K;
             // A packed 256 x 256 FP4 tile fits in one 32 KiB L0B stage.
-            constexpr uint32_t MAD_N = kDirectRoutedFP4 and kNativeFP4 ? BLOCK_N : MMAConfig<MAD_M>::MAD_N;
+            constexpr uint32_t MAD_N = kWideRoutedN ? BLOCK_N : MMAConfig<MAD_M>::MAD_N;
             static_assert(MAD_N * MAD_K / pack <= L0BSizeBytes / kNumL0Stages);
             constexpr l0a_ptr<operand_t> l0a(MAD_M, MAD_K);
             constexpr l0c_ptr<float> l0c(MAD_M, MAD_N);
@@ -773,7 +773,12 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                 }
             }
         };
-        if (native_fp4) {
+        if (kDirectRoutedFP4 and not is_shared) {
+            if (valid_m <= 128)
+                compute.template operator()<128, true, true>();
+            else
+                compute.template operator()<BLOCK_M, true, true>();
+        } else if (native_fp4) {
             if (valid_m <= 128)
                 compute.template operator()<128, true>();
             else
@@ -1305,7 +1310,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
                   (kConfig.intermediate_hidden / (BLOCK_N / 2)) % kNumLocalityDomains == 0);
 
     static_assert(kNumExperts <= layout::kNumMaxExperts and kNumExperts / kNumRanks <= layout::kNumMaxLocalExperts);
-    static_assert(not kDirectRoutedFP4 or (kLinear1FP4 and kLinear2FP4 and kSharedW8A8));
+    static_assert(not kDirectRoutedFP4 or (kLinear1FP4 and kLinear2FP4 and kNumSharedExperts > 0));
     static_assert(not kOverlapSharedDispatch or (not kLowLatency and not kDirectRoutedFP4 and
                   kLinear1FP4 and kLinear2FP4 and kSharedW8A8 and kNumSharedExperts == 1));
     asc_init();

@@ -13,7 +13,7 @@ struct LinearTaskState {
 };
 
 // Map logical M-blocks to nonempty local experts
-template <const auto& kWorkspace, bool kLowLatency>
+template <const auto& kWorkspace, bool kLowLatency, bool kSingleBlockFastPath = false>
 struct ExpertCursor {
     uint32_t pool_block_end = 0;  // Exclusive M-block end
     uint32_t local_expert_idx = ~uint32_t{0};  // First increment wraps to expert 0
@@ -37,6 +37,13 @@ struct ExpertCursor {
             num_expert_tokens = asc_load_dev(src_m_end_ptr + kConfig.num_ranks - 1) & layout::kCountValueMask;
             num_expert_m_blocks = kConfig.template get_routed_m_blocks<kLowLatency>(num_expert_tokens);
             pool_block_end += num_expert_m_blocks;
+        }
+        if constexpr (kSingleBlockFastPath) {
+            if (num_expert_m_blocks == 1) {
+                if (expert_m_begin != nullptr)
+                    *expert_m_begin = 0;
+                return num_expert_tokens;
+            }
         }
         const uint32_t expert_m_block_idx = pool_block_idx + num_expert_m_blocks - pool_block_end;
         const uint32_t num_m_fracs = ceil_div(num_expert_tokens, FRAC_MN);

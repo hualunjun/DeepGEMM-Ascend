@@ -57,6 +57,7 @@ struct Config {
     bool linear1_fp4 = false;
     bool linear2_fp4 = false;
     bool shared_w8a8 = false;  // Separate FP8 shared input alongside routed FP4
+    bool routed_w8a8 = false;
     constexpr bool shared_l1_fp4() const { return linear1_fp4 and not shared_w8a8; }
     constexpr bool shared_l2_fp4() const { return linear2_fp4 and not shared_w8a8; }
     constexpr bool shared_l2_needs_dequant() const { return shared_l1_fp4() and not linear2_fp4; }

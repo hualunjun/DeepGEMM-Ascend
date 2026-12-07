@@ -8,7 +8,7 @@ BLOCK_N = _C._mega_moe_block_n
 
 def _mma_formats(mma_type: str) -> tuple[bool, bool]:
     """Native FP4 MMA selection for Linear1 and Linear2, respectively."""
-    if mma_type in ('fp8xfp4', 'fp8xfp4+fp8xfp4'):
+    if mma_type in ('fp8xfp4', 'fp8xfp4+fp8xfp4', 'fp8xfp8+fp8xfp8'):
         return False, False
     if mma_type in ('fp4xfp4+fp8xfp4', 'fp4xfp4+fp4xfp4'):
         return True, mma_type == 'fp4xfp4+fp4xfp4'
@@ -26,6 +26,9 @@ class SymmBuffer:
     shared_l1_acts_sf before each call. Routed x and x_sf still take packed FP4.
     prepare_fp4_fp8_inputs can populate both input views from BF16.
     Use the same mma_type in transform_weights_for_mega_moe.
+
+    fp8xfp8+fp8xfp8 takes routed E4M3 weights and E4M3 inputs for both layers.
+    For M2 use activation='situglu' and omit shared expert weights.
 
     Routed input, intermediate and output buffers use separate rings with the same block capacity
 
@@ -48,7 +51,7 @@ class SymmBuffer:
                  activation: str = 'swiglu',
                  base: 'SymmBuffer | None' = None, *, shared_w8a8: bool = False):
         self.linear1_fp4, self.linear2_fp4 = _mma_formats(mma_type)
-        assert activation == 'swiglu', 'Ascend MegaMoE currently supports only swiglu'
+        assert activation in ('swiglu', 'situglu'), f'Unsupported activation: {activation}'
         self.group = group
         self.num_experts = num_experts
         self.num_max_tokens_per_rank = num_max_tokens_per_rank
@@ -177,7 +180,7 @@ def transform_weights_for_mega_moe(
     mma_type: str = 'fp8xfp4'
 ) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
     """Pack routed or shared (weight, scale) pairs for the given SymmBuffer MMA mode."""
-    assert activation == 'swiglu', f'Only `swiglu` activation is supported, got `{activation}`'
+    assert activation in ('swiglu', 'situglu'), f'Unsupported activation: {activation}'
     assert isinstance(l1_weights, tuple) and isinstance(l2_weights, tuple), 'Ascend MegaMoE requires FP4/FP8 weight-scale pairs'
     assert len(l1_weights) == len(l2_weights) == 2
     l1_w, l1_sf = l1_weights
@@ -190,6 +193,8 @@ def transform_weights_for_mega_moe(
     assert l1_w.size(-1) * (2 if l1_w.dtype == torch.int8 else 1) == l1_sf.size(-1) * 64
     assert l2_w.size(-1) * (2 if l2_w.dtype == torch.int8 else 1) == l2_sf.size(-1) * 64
     linear1_fp4, linear2_fp4 = _mma_formats(mma_type)
+    if mma_type == 'fp8xfp8+fp8xfp8' and l1_w.dtype != torch.float8_e4m3fn:
+        raise ValueError('W8A8 requires float8_e4m3fn weights for both layers')
     l1_w = _interleave_weights(l1_w)
     l1_sf = _interleave_weights(l1_sf).transpose(-1, -2).contiguous()
     l2_w = _reshape_weights(l2_w)
@@ -210,14 +215,17 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      shared_l2_weights: tuple[torch.Tensor, torch.Tensor] | None = None,
                      cumulative_local_expert_recv_stats: torch.Tensor | None = None,
                      recipe: tuple[int, int, int] = (1, 1, 32),
-                     activation: str = 'swiglu',
+                     activation: str | None = None,
                      activation_clamp: float | None = None,
                      fast_math: bool = True,
                      rms_weight: torch.Tensor | None = None,
                      *, rms_eps: float | None = None,
-                     low_latency: bool | None = None) -> None:
+                     low_latency: bool | None = None,
+                     situglu_betas: tuple[float, float] = (10.0, 10.0)) -> None:
     """Combine into BF16/FP32 y, optionally applying FP32 RMSNorm with matching rms_weight.
 
+    Activation defaults to the SymmBuffer configuration. For SiTUGLU the two betas
+    independently bound gate and up with beta * tanh(x / beta) before MX quantization.
     If `low_latency` is specified, all ranks in the group must pass the same value;
     `low_latency=True` requires `y.size(0) <= 4096` with unique experts per token.
     """
@@ -233,7 +241,7 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         sym_buffer.num_experts, sym_buffer.num_topk,
         sym_buffer.hidden, sym_buffer.intermediate_hidden, sym_buffer.num_shared_experts,
         recipe,
-        activation, activation_clamp,
+        sym_buffer.activation if activation is None else activation, activation_clamp,
         fast_math,
-        rms_weight, rms_eps, low_latency, sym_buffer.mma_type, sym_buffer.shared_w8a8
+        rms_weight, rms_eps, low_latency, sym_buffer.mma_type, sym_buffer.shared_w8a8, *situglu_betas
     )

@@ -215,7 +215,7 @@ def main():
     parser.add_argument('--merge', action='store_true', help='validate and merge completed node summaries without reparsing traces')
     parser.add_argument('--export-ranks', type=int, nargs='+', help='select global ranks for offline export')
     parser.add_argument('--mma-type', default='fp8xfp4',
-                        choices=('fp8xfp4', 'fp8xfp4+fp8xfp4', 'fp4xfp4+fp8xfp4', 'fp4xfp4+fp4xfp4'))
+                        choices=('fp8xfp4', 'fp8xfp4+fp8xfp4', 'fp4xfp4+fp8xfp4', 'fp4xfp4+fp4xfp4', 'fp8xfp8+fp8xfp8'))
     parser.add_argument('--ranks', type=int, default=8, help='number of local workers per node; use 8 on each of four nodes for EP32')
     parser.add_argument('--case', type=lambda s: tuple(map(int, s.split(','))),
                         default=(4096, 2048, 64, 6, 8192, 1), metavar='H,I,E,K,T,S')

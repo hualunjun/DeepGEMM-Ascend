@@ -36,7 +36,7 @@ def check_output(output, combined, rms_weight=None, rms_eps=None):
 def make_npu_fp8(shape: tuple[int, ...], seed: int) -> tuple[torch.Tensor, torch.Tensor]:
     torch.npu.manual_seed(seed)
     data = (torch.randn(shape, dtype=torch.bfloat16, device='npu') * 32).to(torch.float8_e4m3fn)
-    sf_exponent = torch.randint(123, 131, (shape[0], shape[1] // 32),
+    sf_exponent = torch.randint(123, 131, (*shape[:-1], shape[-1] // 32),
                                 dtype=torch.uint8, device='npu')
     return data, sf_exponent.view(torch.int16)
 
@@ -104,8 +104,9 @@ class MegaMoECase:
         self.rms_eps, self.out_dtype = rms_eps, out_dtype
         generator = torch.Generator(device='npu').manual_seed(26000)
         self.rms_weight = torch.randn((hidden,), dtype=out_dtype, device='npu', generator=generator) if rms_norm else None
-        self.l1_weights = make_npu_fp4((num_experts_per_rank, 2 * intermediate_hidden, hidden), 20000 + rank_idx)
-        self.l2_weights = make_npu_fp4((num_experts_per_rank, hidden, intermediate_hidden), 21000 + rank_idx)
+        make_routed = make_npu_fp8 if mma_type == 'fp8xfp8+fp8xfp8' else make_npu_fp4
+        self.l1_weights = make_routed((num_experts_per_rank, 2 * intermediate_hidden, hidden), 20000 + rank_idx)
+        self.l2_weights = make_routed((num_experts_per_rank, hidden, intermediate_hidden), 21000 + rank_idx)
         self.transformed_l1_weights, self.transformed_l2_weights = deep_gemm.transform_weights_for_mega_moe(
             self.l1_weights, self.l2_weights, mma_type=mma_type)
         self.shared_l1_weights = self.shared_l2_weights = None
@@ -330,7 +331,8 @@ def benchmark(case, skip_baseline_timing=False, low_latency=None):
     flops = 6 * hidden * intermediate * (num_recv_tokens + num_tokens * shared)
     # CUDA's logical HBM model: weights once per active expert + activation reads/writes + output
     # Excludes SFs, metadata, reduction traffic and cache/reload effects; divide by full kernel time
-    num_hbm_bytes = 3 * hidden * intermediate * num_touched_experts / 2
+    weight_pack = 1 if buffer.mma_type == 'fp8xfp8+fp8xfp8' else 2
+    num_hbm_bytes = 3 * hidden * intermediate * num_touched_experts / weight_pack
     input_width = hidden // (2 if buffer.linear1_fp4 else 1)
     intermediate_width = intermediate // (2 if buffer.linear2_fp4 else 1)
     num_hbm_bytes += num_recv_tokens * (input_width + 2 * hidden + 2 * intermediate_width)
@@ -454,7 +456,7 @@ if __name__ == '__main__':
 
     parser.add_argument('--shared-w8a8', action='store_true')
     parser.add_argument('--mma-type', default='fp8xfp4',
-                        choices=('fp8xfp4', 'fp8xfp4+fp8xfp4', 'fp4xfp4+fp8xfp4', 'fp4xfp4+fp4xfp4'))
+                        choices=('fp8xfp4', 'fp8xfp4+fp8xfp4', 'fp4xfp4+fp8xfp4', 'fp4xfp4+fp4xfp4', 'fp8xfp8+fp8xfp8'))
 
     # Test settings
     parser.add_argument('--routing', choices=['uniform', 'skew'], default='uniform',

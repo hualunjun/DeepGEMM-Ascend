@@ -42,10 +42,11 @@ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
                    layout::kCountArrivalBit);
     const bool linear2_fp4 = mma_type == "fp4xfp4+fp4xfp4";
     const bool linear1_fp4 = linear2_fp4 or mma_type == "fp4xfp4+fp8xfp4";
-    DJ_HOST_ASSERT(linear1_fp4 or mma_type == "fp8xfp4" or mma_type == "fp8xfp4+fp8xfp4",
+    const bool routed_w8a8 = mma_type == "fp8xfp8+fp8xfp8";
+    DJ_HOST_ASSERT(linear1_fp4 or routed_w8a8 or mma_type == "fp8xfp4" or mma_type == "fp8xfp4+fp8xfp4",
                    "Unsupported MegaMoE mma_type: {}", mma_type);
     return layout::Workspace{{num_ranks, num_experts, num_shared_experts, num_max_tokens_per_rank,
-                              num_topk, hidden, intermediate_hidden, linear1_fp4, linear2_fp4, shared_w8a8 and linear1_fp4 and num_shared_experts > 0}};
+                              num_topk, hidden, intermediate_hidden, linear1_fp4, linear2_fp4, shared_w8a8 and linear1_fp4 and num_shared_experts > 0, routed_w8a8}};
 }
 
 // The root Tensor owns the HCCL lease and peer offsets; data views borrow its memory
@@ -93,7 +94,7 @@ static auto get_symm_buffer_size_for_mega_moe(
     uint32_t num_ranks, uint32_t num_experts, uint32_t num_max_tokens_per_rank, uint32_t num_topk,
     uint32_t hidden, uint32_t intermediate_hidden, const std::string& mma_type,
     const std::string& activation, uint32_t num_shared_experts = 0, bool shared_w8a8 = false) {
-    DJ_HOST_ASSERT(activation == "swiglu");
+    DJ_HOST_ASSERT(activation == "swiglu" or activation == "situglu");
     const auto workspace = get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
                                          hidden, intermediate_hidden, num_shared_experts, mma_type, shared_w8a8);
     auto slice_input_buffers = [config = workspace.config](SymmBuffer& handle) {
@@ -171,12 +172,17 @@ static void fp8_fp4_mega_moe(
     const std::optional<torch::Tensor>& rms_weight,
     const std::optional<float>& rms_eps,
     const std::optional<bool>& low_latency,
-    const std::string& mma_type, bool shared_w8a8
+    const std::string& mma_type, bool shared_w8a8, float gate_beta, float up_beta
 ) {
     // Config checks
     const auto [rm, rn, rk] = recipe;
     DJ_HOST_ASSERT(rm == 1 and rn == 1 and rk == 32);
-    DJ_HOST_ASSERT(activation == "swiglu" and fast_math);
+    const bool situglu = activation == "situglu";
+    DJ_HOST_ASSERT((activation == "swiglu" or situglu) and fast_math);
+    if (situglu) {
+        DJ_HOST_ASSERT(std::isfinite(gate_beta) and gate_beta > 0 and std::isfinite(up_beta) and up_beta > 0);
+        DJ_HOST_ASSERT(not activation_clamp_opt.has_value(), "SiTUGLU uses its two beta parameters");
+    }
     DJ_HOST_ASSERT(num_max_tokens_per_rank > 0 and num_experts > 0 and num_topk > 0);
     DJ_HOST_ASSERT(hidden > 0 and intermediate_hidden > 0 and num_shared_experts >= 0);
     const auto num_ranks = static_cast<uint32_t>(sym_buffer_ptrs.size());
@@ -217,8 +223,8 @@ static void fp8_fp4_mega_moe(
     }
 
     // Check transformed weights and scales
-    const auto l1 = check_weights(l1_weights_tuple, intermediate_hidden / (layout::BLOCK_N / 2), hidden, num_experts_per_rank, true);
-    const auto l2 = check_weights(l2_weights_tuple, hidden / layout::BLOCK_N, intermediate_hidden, num_experts_per_rank, true);
+    const auto l1 = check_weights(l1_weights_tuple, intermediate_hidden / (layout::BLOCK_N / 2), hidden, num_experts_per_rank, not workspace.config.routed_w8a8);
+    const auto l2 = check_weights(l2_weights_tuple, hidden / layout::BLOCK_N, intermediate_hidden, num_experts_per_rank, not workspace.config.routed_w8a8);
     layout::LinearWeights shared_l1{}, shared_l2{};
     if (num_shared_experts > 0) {
         shared_l1 = check_weights(shared_l1_weights_tuple_opt.value(),
@@ -238,6 +244,7 @@ static void fp8_fp4_mega_moe(
         .weights = {l1, l2, shared_l1, shared_l2},
         .num_tokens = num_tokens,
         .activation_clamp = static_cast<float>(c10::BFloat16(activation_clamp)),
+        .situglu = situglu, .gate_beta = gate_beta, .up_beta = up_beta,
         .rms_weight = rms_weight.has_value() ? rms_weight->data_ptr() : nullptr,
         .rms_eps = rms_eps.value_or(0.0f),
         .low_latency = low_latency,
@@ -264,7 +271,8 @@ static void register_apis(py::module_& m) {
           py::arg("intermediate_hidden"), py::arg("num_shared_experts"), py::arg("recipe"),
           py::arg("activation"), py::arg("activation_clamp_opt"), py::arg("fast_math"),
           py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none(),
-          py::arg("mma_type") = "fp8xfp4", py::arg("shared_w8a8") = false);
+          py::arg("mma_type") = "fp8xfp4", py::arg("shared_w8a8") = false,
+          py::arg("gate_beta") = 10.0f, py::arg("up_beta") = 10.0f);
 }
 
 } // namespace deep_gemm::mega_moe

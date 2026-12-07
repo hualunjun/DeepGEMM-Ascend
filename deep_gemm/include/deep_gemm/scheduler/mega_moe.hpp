@@ -62,7 +62,7 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
         kConfig.get_num_linear1_n_blocks() / kNumLocalityDomains,
         kConfig.get_num_linear2_n_blocks() / kNumLocalityDomains,
         kConfig.get_num_shared_linear1_n_blocks() / kNumLocalityDomains,
-        kConfig.get_num_linear2_n_blocks() / kNumLocalityDomains};
+        kConfig.get_num_shared_linear2_n_blocks() / kNumLocalityDomains};
     const uint32_t num_shared_m_blocks = kConfig.num_shared_experts > 0 ? ceil_div(num_shared_tokens, layout::BLOCK_M) : 0;
     const uint32_t num_tasks[]{
         num_routed_m_blocks * num_local_n_blocks[0],

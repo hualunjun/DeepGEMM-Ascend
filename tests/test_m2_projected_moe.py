@@ -1,0 +1,165 @@
+"""EP8 regression and device-graph latency for M2 with a local shared expert."""
+import argparse
+import json
+import os
+from pathlib import Path
+
+import torch
+import torch.distributed as dist
+
+import deep_gemm as dg
+from test_m2_routed_moe import (CAPACITY, EXPERTS, HIDDEN, INTERMEDIATE, SIZES, TOPK, W8A8,
+                                align, ceil_to_ue8m0, graph_samples, inputs, linear, quantize, weights)
+
+
+def quantize_activation(act):
+    groups = act.reshape(act.size(0), -1, 32)
+    scale = ceil_to_ue8m0(groups.abs().amax(-1).clamp_min(1e-4) / 448)
+    data = (groups / scale.unsqueeze(-1)).flatten(1).to(torch.float8_e4m3fn)
+    packed = (scale.view(torch.int32) // 2**23).to(torch.uint8).contiguous().view(torch.int16)
+    return data, packed
+
+
+def shared_reference(x, w1, w2):
+    gate, up = linear(quantize(x), w1).float().chunk(2, dim=1)
+    act = (10 * (gate / 10).tanh()) * gate.sigmoid() * (10 * (up / 10).tanh())
+    return linear(quantize_activation(act), w2)
+
+
+def check(actual, ref):
+    a, b = actual.float(), ref.float()
+    sq, norm = (a - b).square(), a.square() + b.square()
+    values = torch.stack((sq.sum() / norm.sum().clamp_min(1e-30),
+                          (sq.sum(1) / norm.sum(1).clamp_min(1e-30)).max() if len(a) else sq.sum()))
+    dist.all_reduce(values, op=dist.ReduceOp.MAX)
+    return values.tolist()
+
+
+def check_shared_sum():
+    # Exercise the gate layouts the projected-path reference with a constant gate cannot distinguish.
+    m = 31
+    gen = torch.Generator(device='npu').manual_seed(839)
+    x = torch.randn(m, 3072, generator=gen, device='npu', dtype=torch.bfloat16)
+    shared = torch.randn_like(x)
+    for dtype in (torch.bfloat16, torch.float32):
+        gates = torch.randn(m, 13, generator=gen, device='npu', dtype=dtype)
+        for gate in (gates[:, 12], gates[:1, 12].expand(m)):
+            actual = x.clone()
+            dg._C._m2_shared_sum_(actual, shared, gate)
+            expected = torch.addcmul(x.float(), shared.float(), gate[:, None].float()).bfloat16()
+            assert torch.equal(actual, expected), (dtype, gate.stride())
+
+
+@torch.no_grad()
+def run(args):
+    rank = int(os.environ['LOCAL_RANK'])
+    torch.npu.set_device(rank)
+    dist.init_process_group('hccl')
+    assert dist.get_world_size() == 8
+    if args.task == 'precision':
+        check_shared_sum()
+    shape = (dist.group.WORLD, EXPERTS, CAPACITY, TOPK, HIDDEN, INTERMEDIATE)
+    fused = dg.SymmBuffer(*shape, num_shared_experts=1, mma_type=W8A8, activation='situglu', m2_projected=True)
+    base = dg.SymmBuffer(*shape, mma_type=W8A8, activation='situglu', base=fused) if args.task == 'precision' else None
+    routed = dg.transform_weights_for_mega_moe(*weights(rank, False), mma_type=W8A8)
+    gen = torch.Generator(device='npu').manual_seed(2293)
+
+    def matrix(n, k, scale):
+        return torch.randn(n, k, generator=gen, dtype=torch.bfloat16, device='npu') * scale
+
+    down, up = matrix(3072, 1536, 0.02), quantize(matrix(3072, 1536, 0.02))
+    if args.prepack_up:
+        up = (up[0], dg.transform_sf_into_required_layout(up[1], 3072, 1536, (1, 1, 32), is_sfa=False))
+    shared_raw = (quantize(matrix(6144, 3072, 0.09)), quantize(matrix(3072, 3072, 0.02)))
+    shared = dg.transform_weights_for_mega_moe(*shared_raw, mma_type=W8A8)
+    records = []
+    for seed in args.seeds:
+        for case_m in (args.sizes if seed % 2 else reversed(args.sizes)):
+            m = (0 if rank == 0 else max(1, case_m - rank)) if args.uneven else case_m
+            _, ids, prob = inputs(rank, m, seed, masked=args.task == 'precision' and seed % 2 == 0)
+            if args.task == 'precision' and args.uneven and seed % 2 == 0:
+                # Concentrate traffic across ranks, including experts with multiple 256-row blocks.
+                hot = torch.arange(TOPK, device=ids.device) * (EXPERTS // TOPK)
+                ids = torch.where(ids < 0, ids, hot)
+            token_gen = torch.Generator().manual_seed(17 * seed + rank + m)
+            x = torch.randn(m, 3072, generator=token_gen, dtype=torch.bfloat16).npu()
+            if args.task == 'precision':
+                # Switch between mixed, shared-only and routed-only on one live allocation.
+                variants = ['both', 'shared_only', 'routed_only'] if case_m <= 64 else ['both']
+            else:
+                variants = ['both']
+            for variant in variants:
+                routes = torch.full_like(ids, -1) if variant == 'shared_only' else ids
+                weight = {'both': 0.125, 'routed_only': 0.0, 'shared_only': 0.375}[variant]
+                gates = torch.cat((prob, torch.full_like(prob[:, :1], weight)), dim=1)
+                if args.task == 'precision':
+                    latent = x @ down
+                    base.topk_idx[:m].copy_(routes)
+                    base.topk_weights[:m].copy_(prob)
+                    if m:
+                        values, scales = quantize(latent)
+                        base.x[:m].copy_(values)
+                        base.x_sf[:m].copy_(scales)
+                    routed_gold = torch.empty_like(latent)
+                    dg.fp8_fp4_mega_moe(routed_gold, *routed, base, low_latency=False)
+                    ref = x
+                    if m:
+                        ref = (linear(quantize(routed_gold), up).float() +
+                               shared_reference(x, *shared_raw).float() * weight).bfloat16()
+                    expected = routes.cpu().flatten()
+                    counts = expected[expected >= 0].bincount(minlength=EXPERTS).int().npu()
+                    dist.all_reduce(counts)
+                    first = None
+                for low in ((False, True) if seed % 2 else (True, False)):
+                    def op(stats=None):
+                        return dg.m2_mega_moe(x, routes, gates, down, up, *routed, *shared, fused,
+                                              low_latency=low, cumulative_local_expert_recv_stats=stats)
+                    row = dict(m=m, low=low, seed=seed, variant=variant)
+                    if args.task == 'precision':
+                        stats = torch.zeros_like(counts.chunk(8)[rank])
+                        output = op(stats)
+                        align()
+                        assert torch.equal(stats, counts.chunk(8)[rank]) and output.isfinite().all().item()
+                        if first is not None:
+                            assert torch.equal(first, output), (rank, m, 'template mismatch')
+                        first = output
+                        row['errors'] = check(output, ref)
+                    else:
+                        row['us'] = graph_samples(op, args.repeats, args.samples)
+                    if rank == 0:
+                        records.append(row)
+                        print('M2_PROJECTED', json.dumps(row), flush=True)
+                    if args.task == 'precision':
+                        assert max(row['errors']) < 5e-6, row
+                if args.task == 'precision' and seed == 127 and case_m == 64 and not args.uneven and variant == 'both':
+                    # Gate values are runtime graph inputs; a replay must observe column 13.
+                    graph = torch.npu.NPUGraph()
+                    with torch.npu.graph(graph):
+                        captured = op()
+                    gates[:, 12].fill_(0.375)
+                    graph.replay()
+                    align()
+                    eager = op()
+                    align()
+                    assert torch.equal(captured, eager) and not torch.equal(eager, first)
+                    graph.reset()
+    if rank == 0:
+        Path(args.output).write_text(json.dumps(records))
+    align()
+    if base is not None:
+        base.destroy()
+    fused.destroy()
+    dist.destroy_process_group()
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--task', choices=('precision', 'perf'), required=True)
+    parser.add_argument('--sizes', type=int, nargs='+', default=SIZES)
+    parser.add_argument('--seeds', type=int, nargs='+', default=[127, 542])
+    parser.add_argument('--prepack-up', action='store_true', help='prepare fixed up-projection scales before capture')
+    parser.add_argument('--samples', type=int, default=9)
+    parser.add_argument('--uneven', action='store_true', help='zero local tokens on rank 0, unequal batches on the other ranks')
+    parser.add_argument('--repeats', type=int, default=8)
+    parser.add_argument('--output', default='m2-projected.json')
+    run(parser.parse_args())

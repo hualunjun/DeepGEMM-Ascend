@@ -28,7 +28,7 @@ class SymmBuffer:
     Use the same mma_type in transform_weights_for_mega_moe.
 
     fp8xfp8+fp8xfp8 takes routed E4M3 weights and E4M3 inputs for both layers.
-    For M2 use activation='situglu' and omit shared expert weights.
+    For the M2 projected layer use activation='situglu', one shared expert and m2_projected=True.
 
     Routed input, intermediate and output buffers use separate rings with the same block capacity
 
@@ -49,7 +49,7 @@ class SymmBuffer:
                  num_shared_experts: int = 0,
                  mma_type: str = 'fp8xfp4',
                  activation: str = 'swiglu',
-                 base: 'SymmBuffer | None' = None, *, shared_w8a8: bool = False):
+                 base: 'SymmBuffer | None' = None, *, shared_w8a8: bool = False, m2_projected: bool = False):
         self.linear1_fp4, self.linear2_fp4 = _mma_formats(mma_type)
         assert activation in ('swiglu', 'situglu'), f'Unsupported activation: {activation}'
         self.group = group
@@ -61,11 +61,14 @@ class SymmBuffer:
         self.num_shared_experts = num_shared_experts
         self.mma_type = mma_type
         self.shared_w8a8 = shared_w8a8
+        if m2_projected and activation != 'situglu':
+            raise ValueError("the projected M2 layer requires SiTUGLU")
+        self.m2_projected = m2_projected
         self.activation = activation
 
         num_bytes, slice_input_buffers = _C.get_symm_buffer_size_for_mega_moe(
             group.size(), num_experts, num_max_tokens_per_rank, num_topk,
-            hidden, intermediate_hidden, mma_type, activation, num_shared_experts, shared_w8a8)
+            hidden, intermediate_hidden, mma_type, activation, num_shared_experts, shared_w8a8, m2_projected)
         if base is None:
             rank_idx = group.rank()
             self.handle = _C.SymmBuffer(rank_idx, group.size(),
@@ -221,16 +224,18 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      rms_weight: torch.Tensor | None = None,
                      *, rms_eps: float | None = None,
                      low_latency: bool | None = None,
-                     situglu_betas: tuple[float, float] = (10.0, 10.0)) -> None:
+                     situglu_betas: tuple[float, float] = (10.0, 10.0)) -> torch.Tensor | None:
     """Combine into BF16/FP32 y, optionally applying FP32 RMSNorm with matching rms_weight.
 
     Activation defaults to the SymmBuffer configuration. For SiTUGLU the two betas
     independently bound gate and up with beta * tanh(x / beta) before MX quantization.
+    With a projected M2 buffer, y holds the latent routed result and the return
+    value is the separate BF16 shared result, valid until the next buffer use.
     If `low_latency` is specified, all ranks in the group must pass the same value;
     `low_latency=True` requires `y.size(0) <= 4096` with unique experts per token.
     """
     assert sym_buffer.buffer is not None and sym_buffer.handle is not None
-    _C.fp8_fp4_mega_moe(
+    return _C.fp8_fp4_mega_moe(
         y,
         l1_weights, l2_weights,
         shared_l1_weights, shared_l2_weights,
@@ -243,5 +248,66 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         recipe,
         sym_buffer.activation if activation is None else activation, activation_clamp,
         fast_math,
-        rms_weight, rms_eps, low_latency, sym_buffer.mma_type, sym_buffer.shared_w8a8, *situglu_betas
+        rms_weight, rms_eps, low_latency, sym_buffer.mma_type, sym_buffer.shared_w8a8, *situglu_betas, sym_buffer.m2_projected
     )
+
+
+def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
+                down_projection: torch.Tensor, up_projection: tuple[torch.Tensor, torch.Tensor],
+                l1_weights, l2_weights, shared_l1_weights, shared_l2_weights, sym_buffer: SymmBuffer,
+                *, low_latency: bool | None = None,
+                cumulative_local_expert_recv_stats: torch.Tensor | None = None) -> torch.Tensor:
+    """Project BF16 tokens, run routed and shared W8A8 experts together, and return BF16 [M,3072].
+
+    down_projection is BF16 [3072,1536] in matmul order. up_projection is
+    (MXFP8 [3072,1536], packed MX32 scales [3072,24]) in output-channel order.
+    With fixed up-projection weights, prepare the scales once when loading the model
+    to skip their layout conversion on each inference call::
+
+        w, sf = up_projection
+        up_projection = (w, deep_gemm.transform_sf_into_required_layout(
+            sf, 3072, 1536, (1, 1, 32), is_sfa=False))
+
+    Transform both expert weight pairs with transform_weights_for_mega_moe before
+    calling. gates[:, :12] contain routed probabilities and gates[:, 12] weights
+    the local shared output after its second GEMM.
+    """
+    if not sym_buffer.m2_projected or sym_buffer.handle is None:
+        raise ValueError("expected a live projected M2 symmetric buffer")
+    if x.ndim != 2 or x.size(1) != 3072 or x.dtype != torch.bfloat16:
+        raise ValueError("expected BF16 x [M,3072]")
+    m = x.size(0)
+    if m > sym_buffer.num_max_tokens_per_rank:
+        raise ValueError("token count exceeds registered capacity")
+    if topk_ids.shape != (m, 12) or topk_ids.dtype not in (torch.int32, torch.int64):
+        raise ValueError("expected integer topk_ids [M,12]")
+    if gates.shape != (m, 13) or gates.dtype not in (torch.bfloat16, torch.float32):
+        raise ValueError("expected BF16 or FP32 gates [M,13]")
+    if down_projection.shape != (3072, 1536) or down_projection.dtype != torch.bfloat16:
+        raise ValueError("expected BF16 down_projection [3072,1536]")
+    up, sf = up_projection
+    if up.shape != (3072, 1536) or up.dtype != torch.float8_e4m3fn or sf.shape != (3072, 24) or sf.dtype != torch.int16:
+        raise ValueError("expected MXFP8 up projection [3072,1536] and packed int16 scales [3072,24]")
+    tensors = (x, topk_ids, gates, down_projection, up, sf,
+               *l1_weights, *l2_weights, *shared_l1_weights, *shared_l2_weights)
+    if any(t.device != sym_buffer.x.device for t in tensors):
+        raise ValueError("M2 inputs and projections must be on the symmetric buffer device")
+
+    sym_buffer.topk_idx[:m].copy_(topk_ids)
+    sym_buffer.topk_weights[:m].copy_(gates[:, :12])
+    latent = x @ down_projection
+    _C._dynamic_mx_quant_into(latent, sym_buffer.x[:m], sym_buffer.x_sf[:m], 1)
+    _C._dynamic_mx_quant_into(x.contiguous(), sym_buffer.shared_l1_acts[:m], sym_buffer.shared_l1_acts_sf[:m], 1)
+    routed = torch.empty_like(latent)
+    shared = fp8_fp4_mega_moe(routed, l1_weights, l2_weights, sym_buffer,
+                              shared_l1_weights, shared_l2_weights, cumulative_local_expert_recv_stats,
+                              low_latency=low_latency)
+    # Dispatch and combine have retired. Reuse the routed input storage for up projection.
+    _C._dynamic_mx_quant_into(routed, sym_buffer.x[:m], sym_buffer.x_sf[:m], 1)
+    projected = torch.empty_like(x, memory_format=torch.contiguous_format)
+    if m:
+        _C.fp8_gemm_nt((sym_buffer.x[:m], sym_buffer.x_sf[:m]), up_projection, projected, recipe=(1, 1, 32))
+    if m <= 64:
+        _C._m2_shared_sum_(projected, shared, gates[:, 12])
+        return projected
+    return torch.addcmul(projected.float(), shared.float(), gates[:, 12:13].float()).bfloat16()

@@ -37,17 +37,60 @@ def check(actual, ref):
 
 def check_shared_sum():
     # Exercise the gate layouts the projected-path reference with a constant gate cannot distinguish.
-    m = 31
     gen = torch.Generator(device='npu').manual_seed(839)
-    x = torch.randn(m, 3072, generator=gen, device='npu', dtype=torch.bfloat16)
-    shared = torch.randn_like(x)
-    for dtype in (torch.bfloat16, torch.float32):
-        gates = torch.randn(m, 13, generator=gen, device='npu', dtype=dtype)
-        for gate in (gates[:, 12], gates[:1, 12].expand(m)):
-            actual = x.clone()
-            dg._C._m2_shared_sum_(actual, shared, gate)
-            expected = torch.addcmul(x.float(), shared.float(), gate[:, None].float()).bfloat16()
-            assert torch.equal(actual, expected), (dtype, gate.stride())
+    for m in (31, 65, 128):
+        x = torch.randn(m, 3072, generator=gen, device='npu', dtype=torch.bfloat16)
+        shared = torch.randn_like(x)
+        for dtype in (torch.bfloat16, torch.float32):
+            gates = torch.randn(m, 13, generator=gen, device='npu', dtype=dtype)
+            for gate in (gates[:, 12], gates[:1, 12].expand(m)):
+                actual = x.clone()
+                dg._C._m2_shared_sum_(actual, shared, gate)
+                expected = torch.addcmul(x.float(), shared.float(), gate[:, None].float()).bfloat16()
+                assert torch.equal(actual, expected), (m, dtype, gate.stride())
+
+
+def check_bf16_output_projection():
+    # The first projection lands exactly halfway between two BF16 values.
+    # The shared add must consume the rounded projection, even with a broadcast gate.
+    w = torch.zeros(3072, 1536, device='npu', dtype=torch.bfloat16)
+    w[:, :2] = 1
+    x = w.new_zeros((17, 1536))
+    x[:, 0], x[:, 1] = 1, 2.**-8
+    shared = w.new_full((17, 3072), 2.**-8)
+    projected = torch.nn.functional.linear(x, w)
+    for dtype in (torch.float32, torch.bfloat16):
+        gates = torch.ones(17, 13, device=x.device, dtype=dtype)
+        gates[1::2, 12] = -1
+        for gate in (gates[:, 12], gates[:1, 12].expand(17)):
+            actual = dg._C._m2_project_and_add_shared(x, w, shared, gate)
+            expected = torch.addcmul(projected.float(), shared.float(), gate[:, None].float()).bfloat16()
+            assert actual is not None and torch.equal(actual, expected), (dtype, gate.stride())
+    transposed = w.T.contiguous().T
+    assert dg._C._m2_project_and_add_shared(x, transposed, shared, gates[:, 12]) is None
+
+
+def check_fused_input_quantization():
+    # An identity submatrix isolates quantization from GEMM accumulation order.
+    w = torch.zeros(3072, 1536, dtype=torch.bfloat16, device='npu')
+    diagonal = torch.arange(1536, device='npu')
+    w[diagonal, diagonal] = 1.
+    groups = torch.tensor([0., -0., 2.**-125, 2.**-100, 1e-4, 1., 1.75, 1.875,
+                           448., 450., 2.**40, -2.**40], dtype=torch.bfloat16, device='npu')
+    x = groups.repeat_interleave(32).repeat(2, 8)
+    x[1, 0] = float('inf')
+    x[1, 32] = float('nan')
+    latent = x @ w
+    expected = (*quantize(latent), *quantize(x))
+    actual = [torch.empty_like(t) for t in expected]
+    scratch = torch.full_like(latent, float('nan'))
+    for extra in ((), (scratch,)):
+        for a in actual:
+            a.view(torch.uint8).fill_(0x7f)
+        dg._C._m2_prepare_inputs(x, w, *actual, *extra)
+        for a, b in zip(actual, expected):
+            assert torch.equal(a.view(torch.uint8), b.view(torch.uint8)), 'fused MXFP8 data/scale mismatch'
+    assert torch.equal(scratch[0], latent[0]), 'caller-provided BF16 scratch was not populated'
 
 
 @torch.no_grad()
@@ -56,8 +99,13 @@ def run(args):
     torch.npu.set_device(rank)
     dist.init_process_group('hccl')
     assert dist.get_world_size() == 8
+    shared_stream = torch.npu.Stream(device=rank) if args.overlap_inputs else None
     if args.task == 'precision':
         check_shared_sum()
+        if args.bf16_up and dg.get_num_sms() == 32:
+            check_bf16_output_projection()
+        if args.fused_inputs:
+            check_fused_input_quantization()
     shape = (dist.group.WORLD, EXPERTS, CAPACITY, TOPK, HIDDEN, INTERMEDIATE)
     fused = dg.SymmBuffer(*shape, num_shared_experts=1, mma_type=W8A8, activation='situglu', m2_projected=True)
     base = dg.SymmBuffer(*shape, mma_type=W8A8, activation='situglu', base=fused) if args.task == 'precision' else None
@@ -117,9 +165,10 @@ def run(args):
                     dist.all_reduce(counts)
                     first = None
                 for low in ((False, True) if seed % 2 else (True, False)):
-                    def op(stats=None):
+                    def op(stats=None, input_stream=shared_stream):
                         return dg.m2_mega_moe(x, routes, gates, down, up, *routed, *shared, fused,
-                                              low_latency=low, cumulative_local_expert_recv_stats=stats)
+                                              low_latency=low, cumulative_local_expert_recv_stats=stats,
+                                              shared_input_stream=input_stream, fused_input_prepare=args.fused_inputs)
                     row = dict(m=m, low=low, seed=seed, variant=variant,
                                up_dtype='bf16' if args.bf16_up else 'mxfp8')
                     if args.task == 'precision':
@@ -127,6 +176,8 @@ def run(args):
                         output = op(stats)
                         align()
                         assert torch.equal(stats, counts.chunk(8)[rank]) and output.isfinite().all().item()
+                        if shared_stream is not None:
+                            assert torch.equal(output, op(input_stream=None)), (rank, m, 'stream mismatch')
                         if first is not None:
                             assert torch.equal(first, output), (rank, m, 'template mismatch')
                         first = output
@@ -144,9 +195,11 @@ def run(args):
                     with torch.npu.graph(graph):
                         captured = op()
                     gates[:, 12].fill_(0.375)
+                    if shared_stream is not None or args.fused_inputs:
+                        x.neg_()
                     graph.replay()
                     align()
-                    eager = op()
+                    eager = op(input_stream=None)
                     align()
                     assert torch.equal(captured, eager) and not torch.equal(eager, first)
                     graph.reset()
@@ -167,6 +220,9 @@ if __name__ == '__main__':
     up_options = parser.add_mutually_exclusive_group()
     up_options.add_argument('--bf16-up', action='store_true', help='project the BF16 combine output directly')
     up_options.add_argument('--prepack-up', action='store_true', help='prepare fixed MXFP8 up-projection scales before capture')
+    prep_options = parser.add_mutually_exclusive_group()
+    prep_options.add_argument('--overlap-inputs', action='store_true', help='quantize the shared input on a second stream')
+    prep_options.add_argument('--fused-inputs', action='store_true', help='prepare routed and shared MXFP8 inputs in one kernel')
     parser.add_argument('--samples', type=int, default=9)
     parser.add_argument('--uneven', action='store_true', help='zero local tokens on rank 0, unequal batches on the other ranks')
     parser.add_argument('--repeats', type=int, default=8)

@@ -4,11 +4,8 @@
 
 namespace deep_gemm::mega_moe {
 
-template <typename gate_t, uint32_t kFixedCols>
-__simd_vf__ inline void vf_m2_shared_sum(__ubuf__ bfloat16_t* routed, __ubuf__ bfloat16_t* shared,
-                                         __ubuf__ gate_t* gate, uint32_t cols) {
-    const auto mask = asc_create_mask_b32(PAT_ALL);
-    vector_float weight;
+template <typename gate_t>
+__simd_callee__ inline void load_shared_gate(vector_float& weight, __ubuf__ gate_t* gate) {
     if constexpr (std::is_same_v<gate_t, float>) {
         asc_loadalign_brc(weight, gate);
     } else {
@@ -16,16 +13,28 @@ __simd_vf__ inline void vf_m2_shared_sum(__ubuf__ bfloat16_t* routed, __ubuf__ b
         asc_loadalign_brc(packed, gate);
         asc_bfloat162float(weight, packed, asc_create_mask_b16(PAT_ALL), ASC_POSITION_EVEN);
     }
-    for (uint32_t i = 0; i < (kFixedCols ? kFixedCols : cols); i += sizeof(vector_float) / sizeof(float)) {
-        vector_float value, contribution;
-        load_as_float(value, routed + i);
-        load_as_float(contribution, shared + i);
-        asc_mul(contribution, contribution, weight, mask);
-        asc_add(value, value, contribution, mask);
-        vector_bfloat16_t packed;
-        asc_float2bfloat16_rn(packed, value, mask, ASC_POSITION_EVEN);
-        asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(routed + i), reinterpret_cast<vector_float&>(packed), mask);
-    }
+}
+
+__simd_callee__ inline void add_weighted_shared(__ubuf__ bfloat16_t* routed, __ubuf__ bfloat16_t* shared,
+                                               vector_float weight, vector_bool mask) {
+    vector_float value, contribution;
+    load_as_float(value, routed);
+    load_as_float(contribution, shared);
+    asc_mul(contribution, contribution, weight, mask);
+    asc_add(value, value, contribution, mask);
+    vector_bfloat16_t packed;
+    asc_float2bfloat16_rn(packed, value, mask, ASC_POSITION_EVEN);
+    asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(routed), reinterpret_cast<vector_float&>(packed), mask);
+}
+
+template <typename gate_t, uint32_t kFixedCols>
+__simd_vf__ inline void vf_m2_shared_sum(__ubuf__ bfloat16_t* routed, __ubuf__ bfloat16_t* shared,
+                                         __ubuf__ gate_t* gate, uint32_t cols) {
+    const auto mask = asc_create_mask_b32(PAT_ALL);
+    vector_float weight;
+    load_shared_gate(weight, gate);
+    for (uint32_t i = 0; i < (kFixedCols ? kFixedCols : cols); i += sizeof(vector_float) / sizeof(float))
+        add_weighted_shared(routed + i, shared + i, weight, mask);
 }
 
 template <typename gate_t, uint32_t kFixedCols>

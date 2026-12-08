@@ -1,3 +1,5 @@
+from contextlib import nullcontext
+
 import torch
 import torch.distributed as dist
 
@@ -255,13 +257,16 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
 def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
                 down_projection: torch.Tensor, up_projection: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
                 l1_weights, l2_weights, shared_l1_weights, shared_l2_weights, sym_buffer: SymmBuffer,
-                *, low_latency: bool | None = None,
+                *, low_latency: bool | None = None, shared_input_stream: torch.npu.Stream | None = None,
+                fused_input_prepare: bool = False,
                 cumulative_local_expert_recv_stats: torch.Tensor | None = None) -> torch.Tensor:
     """Project BF16 tokens, run routed and shared W8A8 experts together, and return BF16 [M,3072].
 
     down_projection is BF16 [3072,1536] in matmul order. Pass up_projection as
     a BF16 [3072,1536] weight in output-channel order to project the BF16
-    combine result directly. For an MXFP8 projection, pass (weight, scales)
+    combine result directly. In decode, the BF16 path fuses this projection
+    with the shared add for 2 to 64 local tokens and a contiguous ND weight
+    on 32 AI cores. For an MXFP8 projection, pass (weight, scales)
     with shapes [3072,1536] and [3072,24]. For fixed MXFP8 weights, prepare
     the scales once when loading the model::
 
@@ -272,6 +277,11 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
     Transform both expert weight pairs with transform_weights_for_mega_moe before
     calling. gates[:, :12] contain routed probabilities and gates[:, 12] weights
     the local shared output after its second GEMM.
+
+    To overlap shared input quantization with routed input preparation, pass a
+    dedicated NPU stream on x.device created before graph capture. The current
+    stream waits for the shared input before dispatch. Alternatively, set
+    fused_input_prepare=True to run both branches in one mixed Cube/Vector kernel.
     """
     if not sym_buffer.m2_projected or sym_buffer.handle is None:
         raise ValueError("expected a live projected M2 symmetric buffer")
@@ -301,18 +311,39 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
     if any(t.device != sym_buffer.x.device for t in tensors):
         raise ValueError("M2 inputs and projections must be on the symmetric buffer device")
 
+    if fused_input_prepare and shared_input_stream is not None:
+        raise ValueError("choose either fused_input_prepare or shared_input_stream")
+    caller_stream = None
+    if shared_input_stream is not None and m:
+        if shared_input_stream.device != x.device:
+            raise ValueError("shared_input_stream must be on the M2 input device")
+        caller_stream = torch.npu.current_stream(x.device)
+        # Fork before down projection; the side stream also observes the previous buffer use.
+        shared_input_stream.wait_stream(caller_stream)
     sym_buffer.topk_idx[:m].copy_(topk_ids)
     sym_buffer.topk_weights[:m].copy_(gates[:, :12])
-    latent = x @ down_projection
-    _C._dynamic_mx_quant_into(latent, sym_buffer.x[:m], sym_buffer.x_sf[:m], 1)
-    _C._dynamic_mx_quant_into(x.contiguous(), sym_buffer.shared_l1_acts[:m], sym_buffer.shared_l1_acts_sf[:m], 1)
-    routed = torch.empty_like(latent)
+    routed = x.new_empty((m, 1536))
+    if fused_input_prepare:
+        # Combine can reuse the BF16 down-projection storage once its quantization has finished.
+        _C._m2_prepare_inputs(x.contiguous(), down_projection.contiguous(), sym_buffer.x[:m], sym_buffer.x_sf[:m],
+                              sym_buffer.shared_l1_acts[:m], sym_buffer.shared_l1_acts_sf[:m], routed)
+    else:
+        latent = x @ down_projection
+        _C._dynamic_mx_quant_into(latent, sym_buffer.x[:m], sym_buffer.x_sf[:m], 1)
+        with torch.npu.stream(shared_input_stream) if caller_stream is not None else nullcontext():
+            _C._dynamic_mx_quant_into(x.contiguous(), sym_buffer.shared_l1_acts[:m], sym_buffer.shared_l1_acts_sf[:m], 1)
+        if caller_stream is not None:
+            caller_stream.wait_stream(shared_input_stream)
     shared = fp8_fp4_mega_moe(routed, l1_weights, l2_weights, sym_buffer,
                               shared_l1_weights, shared_l2_weights, cumulative_local_expert_recv_stats,
                               low_latency=low_latency)
     if m == 0:
         # Empty ranks still participate in dispatch and combine above.
         return torch.empty_like(x, memory_format=torch.contiguous_format)
+    if bf16_up and 2 <= m <= 64 and low_latency is not False:
+        output = _C._m2_project_and_add_shared(routed, up_projection, shared, gates[:, 12])
+        if output is not None:
+            return output
     if bf16_up:
         projected = torch.nn.functional.linear(routed, up_projection)
     else:
@@ -320,7 +351,7 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
         _C._dynamic_mx_quant_into(routed, sym_buffer.x[:m], sym_buffer.x_sf[:m], 1)
         projected = torch.empty_like(x, memory_format=torch.contiguous_format)
         _C.fp8_gemm_nt((sym_buffer.x[:m], sym_buffer.x_sf[:m]), up_projection, projected, recipe=(1, 1, 32))
-    if m <= 64:
+    if m <= 64 or (bf16_up and m <= 128):
         _C._m2_shared_sum_(projected, shared, gates[:, 12])
         return projected
     return torch.addcmul(projected.float(), shared.float(), gates[:, 12:13].float()).bfloat16()

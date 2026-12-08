@@ -835,7 +835,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
 }
 
 // AIV1: epilogue, dispatch, and combine
-template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, bool kOverlapSharedDispatch, bool kSiTUGLU, bool kBalanceDecodeRows, typename rmsnorm_type>
+template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, bool kOverlapSharedDispatch, bool kSiTUGLU, bool kBalanceDecodeRows, bool kPeerReturn, typename rmsnorm_type>
 __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
                                           uint32_t num_tokens, uint32_t rank_idx,
                                           CombineReduceState<kWorkspace>& reduce,
@@ -1186,6 +1186,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         uint32_t pool_block_idx = 0;
         uint32_t m_idx_in_block;
         uint32_t valid_m;
+        uint32_t assigned_block = ~0u;
+        bool output_ready = false;
     };
     CombinePushState push{.m_idx_in_block = core_idx};
 
@@ -1194,7 +1196,36 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         if (push.pool_block_idx == num_routed_m_blocks)
             return;
         const uint32_t pool_block_idx = push.pool_block_idx;
-        if (push.m_idx_in_block == first_comm_row(pool_block_idx)) {
+        if constexpr (kPeerReturn) {
+            // Each communication lane serves one destination and a disjoint set of experts.
+            // With source stride 1, that destination's rows form a single interval per expert.
+            static_assert(kNumAICores % kConfig.num_ranks == 0);
+            const uint32_t dst = core_idx % kConfig.num_ranks;
+            const uint32_t lane = core_idx / kConfig.num_ranks;
+            if (push.assigned_block != pool_block_idx) {
+                uint32_t block_begin;
+                const uint32_t rows = push.expert.advance_to(buffer, pool_block_idx, &block_begin);
+                const uint32_t expert = push.expert.local_expert_idx;
+                push.m_idx_in_block = push.valid_m = 0;
+                if (expert % (kNumAICores / kConfig.num_ranks) == lane) {
+                    const auto ends = kWorkspace.expert_src_m_end.get_ptr(buffer, expert * kConfig.src_m_end_gm_stride);
+                    const uint32_t begin = max(block_begin, dst == 0 ? 0u : asc_load_dev(ends + dst - 1));
+                    const uint32_t end = min(block_begin + rows, asc_load_dev(ends + dst));
+                    if (begin < end) {
+                        push.m_idx_in_block = begin - block_begin;
+                        push.valid_m = end - block_begin;
+                    }
+                }
+                push.assigned_block = pool_block_idx;
+                push.output_ready = false;
+            }
+            if (push.m_idx_in_block < push.valid_m and not push.output_ready) {
+                if (not comm::is_block_ready<kWorkspace, kProgressShards>(buffer, layout::kLinear2Ready,
+                        num_shared_m_blocks + pool_block_idx, kConfig.get_num_linear2_n_blocks()))
+                    return;
+                push.output_ready = true;
+            }
+        } else if (push.m_idx_in_block == first_comm_row(pool_block_idx)) {
             // An empty row owner can advance while the owning AIVs wait for Linear2.
             const bool skip_unowned = kBalanceDecodeRows and num_tokens >= 4;
             if (skip_unowned)
@@ -1211,7 +1242,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
         for (uint32_t step_idx = 0; step_idx < (kLowLatency ? 1u : kNumCommRowsPerStep) and push.m_idx_in_block < push.valid_m; ++ step_idx) {
             const uint32_t m_idx_in_block = push.m_idx_in_block;
-            push.m_idx_in_block += kNumAICores;
+            push.m_idx_in_block += kPeerReturn ? 1u : kNumAICores;
             const uint32_t stage_idx = push.stage_idx;
             if (++ push.stage_idx == num_push_stages)
                 push.stage_idx = 0;
@@ -1326,7 +1357,7 @@ template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
           bool kLowLatency, uint32_t kNumMaxProgressBlocks = 0, typename rmsnorm_type = bfloat16_t, bool kRMSNorm = false,
           bool kLinear1FP4 = false, bool kLinear2FP4 = false, bool kSharedW8A8 = false, bool kDirectRoutedFP4 = false,
           bool kOverlapSharedDispatch = false, bool kShortRoutedK = false, bool kRoutedW8A8 = false, bool kSiTUGLU = false, bool kM2Projected = false,
-          bool kBalanceDecodeRows = false>
+          bool kBalanceDecodeRows = false, bool kPeerReturn = false>
 __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ int32_t* cumulative_local_expert_recv_stats,
                                             const layout::Weights weights, uint32_t num_tokens, float activation_clamp, float gate_beta, float up_beta,
                                             layout::SymBuffer sym_buffer,
@@ -1376,7 +1407,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
         copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(ub_offsets), reinterpret_cast<__gm__ uint8_t*>(sym_buffer.offsets), 1, sizeof(ub_offsets), sizeof(ub_offsets));
         notify<PIPE_MTE2, PIPE_V>(kOffsetsFull);
         wait<PIPE_MTE2, PIPE_V>(kOffsetsFull);
-        asc_vf_call<comm::build_metadata<kWorkspace, kLowLatency>>(
+        asc_vf_call<comm::build_metadata<kWorkspace, kLowLatency, kPeerReturn>>(
             dim3(layout::kNumDispatchThreads, 1, 1), buffer, num_tokens, rank_idx,
             core_idx, ub_offsets, cumulative_local_expert_recv_stats);
     }
@@ -1413,7 +1444,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
             asc_sync_inter_wait(PIPE_V, kCombinePushRetiredID);
     } else {
         // AIV1: epilogue, communication, and early reduction
-        aiv1_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, kOverlapSharedDispatch, kSiTUGLU, kBalanceDecodeRows>(buffer, output, num_tokens, rank_idx, reduce, activation_clamp, gate_beta, up_beta, core_idx, sym_buffer, rms_weight, rms_eps);
+        aiv1_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, kOverlapSharedDispatch, kSiTUGLU, kBalanceDecodeRows, kPeerReturn>(buffer, output, num_tokens, rank_idx, reduce, activation_clamp, gate_beta, up_beta, core_idx, sym_buffer, rms_weight, rms_eps);
     }
     // Handoff read retirement without waiting for the final output stores.
     asc_sync_block_arrive(PIPE_MTE2, kCleanupReadyID);

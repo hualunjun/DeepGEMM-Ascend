@@ -98,7 +98,7 @@ __aicore__ inline void wait_for_block(__gm__ uint8_t* buffer, uint32_t rank_idx,
 } while (false)
 
 // Dispatch, source prefixes, and optional reverse mapping share one VF lifetime
-template <const auto& kWorkspace, bool kLowLatency>
+template <const auto& kWorkspace, bool kLowLatency, bool kPeerReturn = false>
 __simt_vf__ __aicore__ __launch_bounds__(layout::kNumDispatchThreads)
 void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx, uint32_t core_idx,
                      __ubuf__ const int64_t* ub_offsets, __gm__ int32_t* cumulative_local_expert_recv_stats) {
@@ -234,7 +234,8 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                 src_m_end_ptr[src_rank_idx] = prefix;
         }
         if (thread_idx == 0) {
-            *kWorkspace.expert_src_m_stride.get_ptr(buffer, local_expert_idx) = get_src_m_stride(carry, num_src_ranks);
+            *kWorkspace.expert_src_m_stride.get_ptr(buffer, local_expert_idx) =
+                kPeerReturn ? 1u : get_src_m_stride(carry, num_src_ranks);
             if (cumulative_local_expert_recv_stats != nullptr)
                 asc_atomic_add(cumulative_local_expert_recv_stats + local_expert_idx, static_cast<int32_t>(carry));
             num_contributed_m_blocks += kConfig.template get_routed_m_blocks<kLowLatency>(carry);

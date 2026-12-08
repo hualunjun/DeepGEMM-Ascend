@@ -56,11 +56,15 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
         not direct_routed_fp4 and routed_assignments <= 2 * rows_per_local_expert_wave;
     // Row ownership and the dispatch-ready count are local to each rank.
     const bool balance_decode_rows = config.m2_projected and is_low_latency and args.num_tokens <= 64;
+    // Keep rows for a destination contiguous on the rank that computes the expert.
+    const bool peer_return = config.m2_projected and is_low_latency and config.num_ranks == 8 and
+        config.num_experts == 512 and config.num_topk == 12 and config.num_shared_experts == 1 and
+        args.num_tokens > 64 and args.num_tokens <= 128;
     const auto code = std::format(R"(
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
 }}
 
 )",
@@ -68,7 +72,7 @@ static void __instantiate() {{
         config.num_topk, config.hidden, config.intermediate_hidden,
         is_low_latency, workspace.num_max_progress_blocks,
         args.y.scalar_type() == torch::kFloat32 ? "float" : "bfloat16_t",
-        args.rms_weight != nullptr, config.linear1_fp4, config.linear2_fp4, config.shared_w8a8, direct_routed_fp4, overlap_shared_dispatch, short_routed_k, config.routed_w8a8, args.situglu, config.m2_projected, balance_decode_rows);
+        args.rms_weight != nullptr, config.linear1_fp4, config.linear2_fp4, config.shared_w8a8, direct_routed_fp4, overlap_shared_dispatch, short_routed_k, config.routed_w8a8, args.situglu, config.m2_projected, balance_decode_rows, peer_return);
     if (runtime->get_dry_run()) {
         jit->compile_without_load("mega_moe", code);
         return;

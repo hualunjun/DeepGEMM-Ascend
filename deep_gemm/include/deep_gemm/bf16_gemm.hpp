@@ -22,18 +22,20 @@ template <
     typename cd_dtype_t,
     template <typename> class epilogue_operator_t,
     uint32_t kAlignment,
-    bool kDirectStore = false, bool kResidentA = false, bool kResidentB = false
+    bool kDirectStore = false, bool kResidentA = false, bool kResidentB = false,
+    typename... DirectStoreTasks
 >
-__global__ __mix__(1, kDirectStore ? 0 : 2) void bf16_gemm_impl(
+__global__ __mix__(1, kDirectStore && sizeof...(DirectStoreTasks) == 0 ? 0 : 2) void bf16_gemm_impl(
     gm_ptr<bfloat16_t, kMajorA> gm_a,
     gm_ptr<bfloat16_t, kMajorB> gm_b,
     gm_ptr<cd_dtype_t> gm_d,
     uint32_t shape_m_runtime, uint32_t shape_n_runtime, uint32_t shape_k_runtime,
     __gm__ int32_t* grouped_layout, uint32_t num_groups,
-    epilogue::Args epilogue_args
+    epilogue::Args epilogue_args, DirectStoreTasks... tasks
 ) {
     asc_init();
 
+    static_assert(kDirectStore || sizeof...(DirectStoreTasks) == 0);
     if constexpr (kDirectStore) {
         static_assert(!kWithAccumulation || std::is_same_v<cd_dtype_t, float>);
     }
@@ -171,8 +173,12 @@ __global__ __mix__(1, kDirectStore ? 0 : 2) void bf16_gemm_impl(
             last_m_idx = m_idx;
             last_n_idx = n_idx;
         }
+        if constexpr (kDirectStore) (tasks.publish_cube_output(), ...);
     } else {
-        if constexpr (kDirectStore) return;
+        if constexpr (kDirectStore) {
+            (tasks.prepare_inputs(gm_a, gm_d, shape_m, block_idx, kNumCores), ...);
+            return;
+        }
         if constexpr (is_k_grouped && !kWithAccumulation)
             epilogue.template aiv_zero_empty_groups<kNumCores, kAlignment>(gm_d, shape_m, shape_n, grouped_layout, num_groups);
         epilogue.aiv_initialize();

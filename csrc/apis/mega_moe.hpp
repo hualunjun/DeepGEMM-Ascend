@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <functional>
 #include <limits>
@@ -11,6 +12,7 @@
 #include <vector>
 
 #include <c10/core/DeviceGuard.h>
+#include <torch_npu/csrc/core/npu/NPUFormat.h>
 #include <pybind11/functional.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -273,7 +275,7 @@ static void m2_shared_sum_(const torch::Tensor& projected, const torch::Tensor& 
                    projected.is_contiguous() and shared.is_contiguous());
     DJ_HOST_ASSERT(gate.dim() == 1 and gate.size(0) == projected.size(0) and
                    (gate.scalar_type() == at::kFloat or gate.scalar_type() == at::kBFloat16));
-    DJ_HOST_ASSERT(projected.size(0) <= 64);
+    DJ_HOST_ASSERT(projected.size(0) <= 128);
     const uint32_t rows = projected.size(0);
     if (rows == 0)
         return;
@@ -296,8 +298,103 @@ static void __instantiate() {{
                 gate.data_ptr(), static_cast<uint64_t>(gate.stride(0)), rows, cores);
 }
 
+// Return an empty optional for weights or devices that need the framework matmul.
+static std::optional<torch::Tensor> m2_project_and_add_shared(const torch::Tensor& routed, const torch::Tensor& weight,
+                                                             const torch::Tensor& shared, const torch::Tensor& gate) {
+    const auto rows = routed.size(0);
+    DJ_HOST_ASSERT(routed.dim() == 2 and rows > 0 and rows <= 64 and routed.size(1) == 1536);
+    DJ_HOST_ASSERT(weight.dim() == 2 and weight.size(0) == 3072 and weight.size(1) == 1536);
+    DJ_HOST_ASSERT(shared.dim() == 2 and shared.size(0) == rows and shared.size(1) == 3072);
+    DJ_HOST_ASSERT(gate.dim() == 1 and gate.size(0) == rows and
+                   (gate.scalar_type() == at::kFloat or gate.scalar_type() == at::kBFloat16));
+    DJ_HOST_ASSERT(routed.scalar_type() == at::kBFloat16 and weight.scalar_type() == at::kBFloat16 and shared.scalar_type() == at::kBFloat16);
+    DJ_HOST_ASSERT(routed.device().type() == c10::DeviceType::PrivateUse1 and weight.device() == routed.device() and
+                   shared.device() == routed.device() and gate.device() == routed.device());
+    const c10::DeviceGuard guard(routed.device());
+    if (runtime->get_num_sms() != 32 or not routed.is_contiguous() or not weight.is_contiguous() or not shared.is_contiguous())
+        return std::nullopt;
+    // The main kernel writes routed and shared in ND order. Its symmetric
+    // shared view is backed by from_blob and has no torch_npu format metadata.
+    try {
+        for (const auto* tensor : {&weight, &gate}) {
+            const auto format = at_npu::native::get_npu_format(*tensor);
+            if (format != ACL_FORMAT_ND and format != ACL_FORMAT_NCHW)
+                return std::nullopt;
+        }
+    } catch (const c10::Error&) {
+        return std::nullopt;
+    }
+
+    const auto result = torch::empty_like(shared);
+    const auto code = std::format(R"(
+#include <deep_gemm/m2_project_output.hpp>
+namespace deep_gemm::mega_moe {{
+static void __instantiate() {{
+    auto p = reinterpret_cast<void*>(&m2_project_output<{}>);
+}}
+}}
+)", gate.scalar_type() == at::kFloat ? "float" : "bfloat16_t");
+    if (runtime->get_dry_run()) {
+        jit->compile_without_load("m2_project_output", code);
+        return result;
+    }
+    auto kernel = jit->compile("m2_project_output", code);
+    jit->launch(kernel, {.num_blocks = 32}, routed.data_ptr(), weight.data_ptr(), shared.data_ptr(), gate.data_ptr(),
+                result.data_ptr(), static_cast<uint64_t>(gate.stride(0)), static_cast<uint32_t>(rows));
+    return result;
+}
+
+static void m2_prepare_inputs(const torch::Tensor& x, const torch::Tensor& down, const torch::Tensor& routed,
+                              const torch::Tensor& routed_sf, const torch::Tensor& shared, const torch::Tensor& shared_sf,
+                              const std::optional<torch::Tensor>& scratch) {
+    DJ_HOST_ASSERT(x.dim() == 2 and x.size(1) == 3072 and x.device().type() == c10::DeviceType::PrivateUse1);
+    const auto rows = x.size(0);
+    const auto check = [&](const torch::Tensor& t, at::ScalarType dtype, int64_t m, int64_t n) {
+        DJ_HOST_ASSERT(t.device() == x.device() and t.scalar_type() == dtype and t.is_contiguous() and
+                       t.dim() == 2 and t.size(0) == m and t.size(1) == n);
+    };
+    check(x, at::kBFloat16, rows, 3072);
+    check(down, at::kBFloat16, 3072, 1536);
+    check(routed, at::kFloat8_e4m3fn, rows, 1536);
+    check(routed_sf, at::kShort, rows, 24);
+    check(shared, at::kFloat8_e4m3fn, rows, 3072);
+    check(shared_sf, at::kShort, rows, 48);
+    if (scratch) check(*scratch, at::kBFloat16, rows, 1536);
+    if (rows == 0) return;
+    const c10::DeviceGuard guard(x.device());
+    const auto projected = scratch ? *scratch : torch::empty({rows, 1536}, x.options());
+    const auto cores = runtime->get_num_sms();
+    const auto code = std::format(R"(
+#include <deep_gemm/m2_prepare.hpp>
+namespace deep_gemm {{
+static void __instantiate() {{
+    auto p = reinterpret_cast<void*>(&bf16_gemm_impl<Major::K, Major::MN, 0, 1536, 3072,
+        128, 64, 512, 128, 64, 128, 2, 2, 2, {},
+        asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+        false, GemmType::Normal, bfloat16_t, epilogue::operators::Identity, 16,
+        true, false, false, m2_prepare::PrepareInputs<{}>>);
+}}
+}}
+)", cores, rows >= 32);
+    // Allow the vector quantizer's scalar spills without changing other JIT kernels.
+    const deep_jit::Ascend::CompilerOptions options{.extra_bisheng_flags = {"-mllvm", "-cce-vf-stack-size=1024"}};
+    if (runtime->get_dry_run()) {
+        jit->compile_without_load("m2_prepare", code, options);
+        return;
+    }
+    const auto ptr = [](const torch::Tensor& t) { return reinterpret_cast<uintptr_t>(t.data_ptr()); };
+    const std::array<uintptr_t, 4> outputs{ptr(shared), ptr(shared_sf), ptr(routed), ptr(routed_sf)};
+    auto kernel = jit->compile("m2_prepare", code, options);
+    jit->launch(kernel, {.num_blocks = cores}, gm_ptr<uint8_t>{3072, ptr(x)}, gm_ptr<uint8_t>{1536, ptr(down)},
+                gm_ptr<uint8_t>{1536, ptr(projected)}, static_cast<uint32_t>(rows), 1536u, 3072u,
+                static_cast<int32_t*>(nullptr), 1u, epilogue::Args{}, outputs);
+}
+
 static void register_apis(py::module_& m) {
+    m.def("_m2_prepare_inputs", &m2_prepare_inputs, py::arg("x"), py::arg("down"), py::arg("routed"),
+          py::arg("routed_sf"), py::arg("shared"), py::arg("shared_sf"), py::arg("scratch") = py::none());
     m.def("_m2_shared_sum_", &m2_shared_sum_);
+    m.def("_m2_project_and_add_shared", &m2_project_and_add_shared);
     m.attr("_mega_moe_block_n") = layout::BLOCK_N;
     py::class_<SymmBuffer>(m, "SymmBuffer")
         .def(py::init<uint32_t, uint32_t, const std::string&, int64_t>(),

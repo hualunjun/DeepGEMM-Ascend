@@ -60,7 +60,7 @@ struct ExpertCursor {
 
 // Replay the same routed task order on AIC and AIVs
 // Set block_phase to kNone when routed metadata is pending, or kDone when all tasks are exhausted
-template <const auto& kWorkspace, bool kLowLatency, bool kOverlapSharedDispatch = false>
+template <const auto& kWorkspace, bool kLowLatency, bool kOverlapSharedDispatch = false, bool kBalanceDecodeRows = false>
 __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t num_routed_m_blocks,
                                             LinearTaskState& state, uint32_t core_idx,
                                             BlockPhase& block_phase, bool metadata_ready = true) {
@@ -97,7 +97,10 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
             if (not is_linear1 and l1_base < num_l1_tasks) {
                 const uint32_t required_linear1_task_end = ceil_div(min(l2_base + kNumAICoresPerDomain, num_l2_tasks),
                     num_local_n_blocks[1]) * num_local_n_blocks[0];
-                constexpr uint32_t lookahead = kLowLatency or kOverlapSharedDispatch ? 2 * num_local_n_blocks[0] : kNumAICoresPerDomain;
+                constexpr uint32_t kDefaultLookahead = kLowLatency or kOverlapSharedDispatch ? 2 * num_local_n_blocks[0] : kNumAICoresPerDomain;
+                // A longer Linear1 lead feeds routed Linear2 when more decode tokens are in flight.
+                const uint32_t lookahead = kBalanceDecodeRows and num_shared_tokens >= 8 ?
+                    6 * num_local_n_blocks[0] : kDefaultLookahead;
                 is_linear1 = l1_base < required_linear1_task_end + lookahead;
             }
             phase = is_linear1 ? BlockPhase::kLinear1 : BlockPhase::kLinear2;

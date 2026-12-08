@@ -554,7 +554,13 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
 
     const auto num_issued_gemms_ptr = kWorkspace.progress.num_issued_gemms.get_ptr(buffer, core_idx);
     const uint32_t num_shared_m_blocks = kHasSharedExperts ? ceil_div(num_tokens, BLOCK_M) : 0;
-    const bool reuse_shared_weights = num_shared_m_blocks > 1;
+    // The last layer on this buffer predicts shared-weight reuse across decode steps.
+    // The tag selects an L2 hint only. All loads use the current weight pointers.
+    const bool check_shared_reuse = kBalanceDecodeRows and num_tokens == 1;
+    const uint64_t shared_weights_tag = check_shared_reuse ?
+        reinterpret_cast<uintptr_t>(weights.shared_l1.data) ^ (reinterpret_cast<uintptr_t>(weights.shared_l2.data) >> 7) : 0;
+    const bool reuse_shared_weights = num_shared_m_blocks > 1 or
+        (check_shared_reuse and asc_load_dev(&kWorkspace.retired.get_ptr(buffer)->shared_weights_tag) == shared_weights_tag);
     const auto routed_output = kWorkspace.routed.output.get_ptr(buffer);
     const auto combine_input = kWorkspace.combine_input.get_ptr(buffer);
 
@@ -578,7 +584,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
 
     while (true) {
         sched::BlockPhase block_phase;
-        const auto task_idx = sched::take_linear_task<kWorkspace, kLowLatency, kOverlapSharedDispatch>(
+        const auto task_idx = sched::take_linear_task<kWorkspace, kLowLatency, kOverlapSharedDispatch, kBalanceDecodeRows>(
             num_tokens, num_routed_m_blocks, schedule, core_idx, block_phase, metadata_ready);
         if (block_phase == sched::BlockPhase::kDone)
             break;
@@ -822,6 +828,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
         // Publish the epoch after recording the preceding metadata extent.
         asc_store_dev(&retired->num_experts, uint64_t{kConfig.num_experts});
         asc_store_dev(&retired->metadata_end, kWorkspace.src_token_metadata.offset + kConfig.num_src_indices * sizeof(uint64_t));
+        asc_store_dev(&retired->shared_weights_tag, shared_weights_tag);
         asc_store_dev(&retired->epoch, epoch);
     }
     asc_sync_data_barrier(DSB_DDR);
@@ -1059,7 +1066,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     // Process Linear1 rows or wait for Linear2 stores
     const auto advance_epilogue = [&](bool routed_push_submitted) __aicore__ -> void {
         if (epi.phase == sched::BlockPhase::kNone)
-            epi.task_idx = sched::take_linear_task<kWorkspace, kLowLatency, kOverlapSharedDispatch>(
+            epi.task_idx = sched::take_linear_task<kWorkspace, kLowLatency, kOverlapSharedDispatch, kBalanceDecodeRows>(
                 num_tokens, num_routed_m_blocks, epi.schedule, core_idx, epi.phase, metadata_ready);
 
         // Start pulling inputs as soon as metadata is complete when overlapping shared Linear1.
@@ -1184,15 +1191,21 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
     // Send BF16 rows
     const auto advance_combine_push = [&]() __aicore__ {
-        if (push.pool_block_idx == num_routed_m_blocks or (push.m_idx_in_block == first_comm_row(push.pool_block_idx) and
-                not comm::is_block_ready<kWorkspace, kProgressShards>(buffer, layout::kLinear2Ready,
-                                                    num_shared_m_blocks + push.pool_block_idx,
-                                                    kConfig.get_num_linear2_n_blocks())))
+        if (push.pool_block_idx == num_routed_m_blocks)
             return;
-
         const uint32_t pool_block_idx = push.pool_block_idx;
-        if (push.m_idx_in_block == first_comm_row(push.pool_block_idx))
-            push.valid_m = push.expert.advance_to(buffer, pool_block_idx);
+        if (push.m_idx_in_block == first_comm_row(pool_block_idx)) {
+            // An empty row owner can advance while the owning AIVs wait for Linear2.
+            const bool skip_unowned = kBalanceDecodeRows and num_tokens >= 4;
+            if (skip_unowned)
+                push.valid_m = push.expert.advance_to(buffer, pool_block_idx);
+            if ((not skip_unowned or push.m_idx_in_block < push.valid_m) and
+                not comm::is_block_ready<kWorkspace, kProgressShards>(buffer, layout::kLinear2Ready,
+                    num_shared_m_blocks + pool_block_idx, kConfig.get_num_linear2_n_blocks()))
+                return;
+            if (not skip_unowned)
+                push.valid_m = push.expert.advance_to(buffer, pool_block_idx);
+        }
         const auto src_metadata_base = kWorkspace.routed.src_metadata.get_ptr(buffer, static_cast<uint64_t>(pool_block_idx) * BLOCK_M);
         const auto src_block = routed_output + kConfig.get_ring_m_idx(pool_block_idx) * kConfig.hidden;
 

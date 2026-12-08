@@ -181,7 +181,7 @@ struct Weights {
 };
 
 struct RetiredState {
-    uint64_t epoch, num_experts, metadata_end, reserved;
+    uint64_t epoch, num_experts, metadata_end, shared_weights_tag;
 };
 
 // GM workspace layout; all offsets are relative to the allocation base

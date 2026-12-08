@@ -67,7 +67,11 @@ def run(args):
     def matrix(n, k, scale):
         return torch.randn(n, k, generator=gen, dtype=torch.bfloat16, device='npu') * scale
 
-    down, up = matrix(3072, 1536, 0.02), quantize(matrix(3072, 1536, 0.02))
+    down = matrix(3072, 1536, 0.02)
+    up = matrix(3072, 1536, 0.02)
+    if not args.bf16_up:
+        up = quantize(up)
+    reference_up = up
     if args.prepack_up:
         up = (up[0], dg.transform_sf_into_required_layout(up[1], 3072, 1536, (1, 1, 32), is_sfa=False))
     shared_raw = (quantize(matrix(6144, 3072, 0.09)), quantize(matrix(3072, 3072, 0.02)))
@@ -104,7 +108,9 @@ def run(args):
                     dg.fp8_fp4_mega_moe(routed_gold, *routed, base, low_latency=False)
                     ref = x
                     if m:
-                        ref = (linear(quantize(routed_gold), up).float() +
+                        projected_gold = (routed_gold @ reference_up.T if args.bf16_up else
+                                          linear(quantize(routed_gold), reference_up))
+                        ref = (projected_gold.float() +
                                shared_reference(x, *shared_raw).float() * weight).bfloat16()
                     expected = routes.cpu().flatten()
                     counts = expected[expected >= 0].bincount(minlength=EXPERTS).int().npu()
@@ -114,7 +120,8 @@ def run(args):
                     def op(stats=None):
                         return dg.m2_mega_moe(x, routes, gates, down, up, *routed, *shared, fused,
                                               low_latency=low, cumulative_local_expert_recv_stats=stats)
-                    row = dict(m=m, low=low, seed=seed, variant=variant)
+                    row = dict(m=m, low=low, seed=seed, variant=variant,
+                               up_dtype='bf16' if args.bf16_up else 'mxfp8')
                     if args.task == 'precision':
                         stats = torch.zeros_like(counts.chunk(8)[rank])
                         output = op(stats)
@@ -157,7 +164,9 @@ if __name__ == '__main__':
     parser.add_argument('--task', choices=('precision', 'perf'), required=True)
     parser.add_argument('--sizes', type=int, nargs='+', default=SIZES)
     parser.add_argument('--seeds', type=int, nargs='+', default=[127, 542])
-    parser.add_argument('--prepack-up', action='store_true', help='prepare fixed up-projection scales before capture')
+    up_options = parser.add_mutually_exclusive_group()
+    up_options.add_argument('--bf16-up', action='store_true', help='project the BF16 combine output directly')
+    up_options.add_argument('--prepack-up', action='store_true', help='prepare fixed MXFP8 up-projection scales before capture')
     parser.add_argument('--samples', type=int, default=9)
     parser.add_argument('--uneven', action='store_true', help='zero local tokens on rank 0, unequal batches on the other ranks')
     parser.add_argument('--repeats', type=int, default=8)

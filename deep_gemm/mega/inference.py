@@ -253,16 +253,17 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
 
 
 def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
-                down_projection: torch.Tensor, up_projection: tuple[torch.Tensor, torch.Tensor],
+                down_projection: torch.Tensor, up_projection: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
                 l1_weights, l2_weights, shared_l1_weights, shared_l2_weights, sym_buffer: SymmBuffer,
                 *, low_latency: bool | None = None,
                 cumulative_local_expert_recv_stats: torch.Tensor | None = None) -> torch.Tensor:
     """Project BF16 tokens, run routed and shared W8A8 experts together, and return BF16 [M,3072].
 
-    down_projection is BF16 [3072,1536] in matmul order. up_projection is
-    (MXFP8 [3072,1536], packed MX32 scales [3072,24]) in output-channel order.
-    With fixed up-projection weights, prepare the scales once when loading the model
-    to skip their layout conversion on each inference call::
+    down_projection is BF16 [3072,1536] in matmul order. Pass up_projection as
+    a BF16 [3072,1536] weight in output-channel order to project the BF16
+    combine result directly. For an MXFP8 projection, pass (weight, scales)
+    with shapes [3072,1536] and [3072,24]. For fixed MXFP8 weights, prepare
+    the scales once when loading the model::
 
         w, sf = up_projection
         up_projection = (w, deep_gemm.transform_sf_into_required_layout(
@@ -285,10 +286,17 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
         raise ValueError("expected BF16 or FP32 gates [M,13]")
     if down_projection.shape != (3072, 1536) or down_projection.dtype != torch.bfloat16:
         raise ValueError("expected BF16 down_projection [3072,1536]")
-    up, sf = up_projection
-    if up.shape != (3072, 1536) or up.dtype != torch.float8_e4m3fn or sf.shape != (3072, 24) or sf.dtype != torch.int16:
-        raise ValueError("expected MXFP8 up projection [3072,1536] and packed int16 scales [3072,24]")
-    tensors = (x, topk_ids, gates, down_projection, up, sf,
+    bf16_up = isinstance(up_projection, torch.Tensor)
+    if bf16_up:
+        if up_projection.shape != (3072, 1536) or up_projection.dtype != torch.bfloat16:
+            raise ValueError("expected BF16 up_projection [3072,1536]")
+        up_tensors = (up_projection,)
+    else:
+        up, sf = up_projection
+        if up.shape != (3072, 1536) or up.dtype != torch.float8_e4m3fn or sf.shape != (3072, 24) or sf.dtype != torch.int16:
+            raise ValueError("expected MXFP8 up projection [3072,1536] and packed int16 scales [3072,24]")
+        up_tensors = (up, sf)
+    tensors = (x, topk_ids, gates, down_projection, *up_tensors,
                *l1_weights, *l2_weights, *shared_l1_weights, *shared_l2_weights)
     if any(t.device != sym_buffer.x.device for t in tensors):
         raise ValueError("M2 inputs and projections must be on the symmetric buffer device")
@@ -302,10 +310,15 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
     shared = fp8_fp4_mega_moe(routed, l1_weights, l2_weights, sym_buffer,
                               shared_l1_weights, shared_l2_weights, cumulative_local_expert_recv_stats,
                               low_latency=low_latency)
-    # Dispatch and combine have retired. Reuse the routed input storage for up projection.
-    _C._dynamic_mx_quant_into(routed, sym_buffer.x[:m], sym_buffer.x_sf[:m], 1)
-    projected = torch.empty_like(x, memory_format=torch.contiguous_format)
-    if m:
+    if m == 0:
+        # Empty ranks still participate in dispatch and combine above.
+        return torch.empty_like(x, memory_format=torch.contiguous_format)
+    if bf16_up:
+        projected = torch.nn.functional.linear(routed, up_projection)
+    else:
+        # Dispatch has retired, so its input storage can hold the quantized combine result.
+        _C._dynamic_mx_quant_into(routed, sym_buffer.x[:m], sym_buffer.x_sf[:m], 1)
+        projected = torch.empty_like(x, memory_format=torch.contiguous_format)
         _C.fp8_gemm_nt((sym_buffer.x[:m], sym_buffer.x_sf[:m]), up_projection, projected, recipe=(1, 1, 32))
     if m <= 64:
         _C._m2_shared_sum_(projected, shared, gates[:, 12])

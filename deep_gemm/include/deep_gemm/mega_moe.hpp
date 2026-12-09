@@ -945,6 +945,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     };
     DispatchPullState pull{.m_idx_in_block = core_idx};
 
+    // Dispatch and combine use the same row owners. Remember sparse assignments
+    // locally so the return path can skip both empty blocks and their ready polls.
+    const bool track_rows = kBalanceDecodeRows and num_tokens <= 3;
+    uint64_t pending_blocks = 0, multi_row_blocks = 0;
+
     // Burst the initial routed pull in low-latency mode
     const auto advance_dispatch_pull = [&]() __aicore__ {
         if (pull.m_idx_in_block == first_comm_row(pull.pool_block_idx)) {
@@ -1044,6 +1049,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         }
 
         if (pull.m_idx_in_block >= pull.valid_m) {
+            if (track_rows and pull.pool_block_idx < 64 and first_comm_row(pull.pool_block_idx) < pull.valid_m) {
+                const uint64_t bit = uint64_t{1} << pull.pool_block_idx;
+                pending_blocks |= bit;
+                if (first_comm_row(pull.pool_block_idx) + kNumAICores < pull.valid_m)
+                    multi_row_blocks |= bit;
+            }
             // Only lanes owning rows contribute to the sparse block's ready count.
             if (not kBalanceDecodeRows or first_comm_row(pull.pool_block_idx) < pull.valid_m)
                 publish_block_progress(layout::kDispatched, num_shared_m_blocks + pull.pool_block_idx);
@@ -1195,6 +1206,16 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     const auto advance_combine_push = [&]() __aicore__ {
         if (push.pool_block_idx == num_routed_m_blocks)
             return;
+        // A wrapped ring requires a completion from every lane at each batch boundary.
+        // Only skip blocks already visited by this lane's dispatch cursor.
+        const bool sparse_return = track_rows and num_routed_m_blocks <= 64 and
+                                   num_routed_m_blocks <= kConfig.get_num_ring_blocks();
+        if (sparse_return and push.m_idx_in_block == first_comm_row(push.pool_block_idx)) {
+            push.pool_block_idx = pending_blocks ? asc_ffz(~pending_blocks) : pull.pool_block_idx;
+            push.m_idx_in_block = first_comm_row(push.pool_block_idx);
+            if (pending_blocks == 0)
+                return;
+        }
         const uint32_t pool_block_idx = push.pool_block_idx;
         if constexpr (kPeerReturn) {
             // Each communication lane serves one destination and a disjoint set of experts.
@@ -1234,8 +1255,14 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 not comm::is_block_ready<kWorkspace, kProgressShards>(buffer, layout::kLinear2Ready,
                     num_shared_m_blocks + pool_block_idx, kConfig.get_num_linear2_n_blocks()))
                 return;
-            if (not skip_unowned)
+            if (sparse_return) {
+                // A hot expert can assign more than one row to this lane.
+                push.valid_m = ((multi_row_blocks >> pool_block_idx) & 1u) ?
+                    push.expert.advance_to(buffer, pool_block_idx) : push.m_idx_in_block + 1;
+                pending_blocks &= pending_blocks - 1;
+            } else if (not skip_unowned) {
                 push.valid_m = push.expert.advance_to(buffer, pool_block_idx);
+            }
         }
         const auto src_metadata_base = kWorkspace.routed.src_metadata.get_ptr(buffer, static_cast<uint64_t>(pool_block_idx) * BLOCK_M);
         const auto src_block = routed_output + kConfig.get_ring_m_idx(pool_block_idx) * kConfig.hidden;

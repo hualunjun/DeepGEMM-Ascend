@@ -143,9 +143,14 @@ def run(args):
     records = []
     for seed in args.seeds:
         for case_m in (args.sizes if seed % 2 else reversed(args.sizes)):
-            m = (0 if rank == 0 else max(1, case_m - rank)) if args.uneven else case_m
+            if args.mixed_decode:
+                # A rank with few local tokens can still receive many rows per
+                # expert, or more active experts than fit in the return ring.
+                m = (1, 2, 3, 0, case_m, case_m, case_m, case_m)[rank]
+            else:
+                m = (0 if rank == 0 else max(1, case_m - rank)) if args.uneven else case_m
             _, ids, prob = inputs(rank, m, seed, masked=args.task == 'precision' and seed % 2 == 0)
-            if args.task == 'precision' and args.uneven and seed % 2 == 0:
+            if args.task == 'precision' and (args.uneven or args.mixed_decode) and seed % 2 == 0:
                 # Concentrate traffic across ranks, including experts with multiple 256-row blocks.
                 hot = torch.arange(TOPK, device=ids.device) * (EXPERTS // TOPK)
                 ids = torch.where(ids < 0, ids, hot)
@@ -187,6 +192,8 @@ def run(args):
                                               shared_input_stream=input_stream, fused_input_prepare=args.fused_inputs)
                     row = dict(m=m, low=low, seed=seed, variant=variant,
                                up_dtype='bf16' if args.bf16_up else 'mxfp8')
+                    if args.mixed_decode:
+                        row['case_m'] = case_m
                     if args.task == 'precision':
                         stats = torch.zeros_like(counts.chunk(8)[rank])
                         output = op(stats)
@@ -205,7 +212,8 @@ def run(args):
                         print('M2_PROJECTED', json.dumps(row), flush=True)
                     if args.task == 'precision':
                         assert max(row['errors']) < 5e-6, row
-                if args.task == 'precision' and seed == 127 and case_m == 64 and not args.uneven and variant == 'both':
+                if (args.task == 'precision' and seed == 127 and case_m == 64 and
+                        not (args.uneven or args.mixed_decode) and variant == 'both'):
                     # Gate values are runtime graph inputs; a replay must observe column 13.
                     graph = torch.npu.NPUGraph()
                     with torch.npu.graph(graph):
@@ -240,7 +248,9 @@ if __name__ == '__main__':
     prep_options.add_argument('--overlap-inputs', action='store_true', help='quantize the shared input on a second stream')
     prep_options.add_argument('--fused-inputs', action='store_true', help='prepare routed and shared MXFP8 inputs in one kernel')
     parser.add_argument('--samples', type=int, default=9)
-    parser.add_argument('--uneven', action='store_true', help='zero local tokens on rank 0, unequal batches on the other ranks')
+    batches = parser.add_mutually_exclusive_group()
+    batches.add_argument('--uneven', action='store_true', help='zero local tokens on rank 0, unequal batches on the other ranks')
+    batches.add_argument('--mixed-decode', action='store_true', help='use 1, 2, 3, 0 tokens on ranks 0-3 and the selected size on ranks 4-7')
     parser.add_argument('--repeats', type=int, default=8)
     parser.add_argument('--output', default='m2-projected.json')
     run(parser.parse_args())

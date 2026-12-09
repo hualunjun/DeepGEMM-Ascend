@@ -92,6 +92,22 @@ def check_fused_input_quantization():
             assert torch.equal(a.view(torch.uint8), b.view(torch.uint8)), 'fused MXFP8 data/scale mismatch'
     assert torch.equal(scratch[0], latent[0]), 'caller-provided BF16 scratch was not populated'
 
+    # A padded ID row includes masked experts. The last gate belongs to the
+    # shared expert and must never spill into the next routed row.
+    dst_ids = torch.empty((2, 12), device=x.device, dtype=torch.int64)
+    dst_weights = torch.empty_like(dst_ids, dtype=torch.float32)
+    for id_dtype in (torch.int32, torch.int64):
+        ids = torch.arange(-1, 25, device=x.device, dtype=id_dtype).reshape(2, 13)[:, :12]
+        for gate_dtype in (torch.bfloat16, torch.float32):
+            gates = torch.arange(26, device=x.device, dtype=torch.float32).reshape(2, 13).to(gate_dtype)
+            for src_ids, src_gates in ((ids, gates), (ids.contiguous(), gates[:1].expand(2, -1)),
+                                       (ids, gates.T.contiguous().T)):
+                dst_ids.fill_(-2)
+                dst_weights.fill_(-1)
+                dg._C._m2_prepare_inputs(x, w, *actual, scratch, (src_ids, src_gates, dst_ids, dst_weights))
+                assert torch.equal(dst_ids, src_ids.long())
+                assert torch.equal(dst_weights, src_gates[:, :12].float())
+
 
 @torch.no_grad()
 def run(args):

@@ -298,6 +298,16 @@ static void __instantiate() {{
                 gate.data_ptr(), static_cast<uint64_t>(gate.stride(0)), rows, cores);
 }
 
+static bool has_plain_storage(const torch::Tensor& tensor) {
+    try {
+        const auto format = at_npu::native::get_npu_format(tensor);
+        return format == ACL_FORMAT_ND or format == ACL_FORMAT_NCHW;
+    } catch (const c10::Error&) {
+        // External storage such as from_blob can lack torch_npu format metadata.
+        return false;
+    }
+}
+
 // Return an empty optional for weights or devices that need the framework matmul.
 static std::optional<torch::Tensor> m2_project_and_add_shared(const torch::Tensor& routed, const torch::Tensor& weight,
                                                              const torch::Tensor& shared, const torch::Tensor& gate) {
@@ -315,15 +325,8 @@ static std::optional<torch::Tensor> m2_project_and_add_shared(const torch::Tenso
         return std::nullopt;
     // The main kernel writes routed and shared in ND order. Its symmetric
     // shared view is backed by from_blob and has no torch_npu format metadata.
-    try {
-        for (const auto* tensor : {&weight, &gate}) {
-            const auto format = at_npu::native::get_npu_format(*tensor);
-            if (format != ACL_FORMAT_ND and format != ACL_FORMAT_NCHW)
-                return std::nullopt;
-        }
-    } catch (const c10::Error&) {
+    if (not has_plain_storage(weight) or not has_plain_storage(gate))
         return std::nullopt;
-    }
 
     const auto result = torch::empty_like(shared);
     const auto code = std::format(R"(
@@ -346,7 +349,8 @@ static void __instantiate() {{
 
 static void m2_prepare_inputs(const torch::Tensor& x, const torch::Tensor& down, const torch::Tensor& routed,
                               const torch::Tensor& routed_sf, const torch::Tensor& shared, const torch::Tensor& shared_sf,
-                              const std::optional<torch::Tensor>& scratch) {
+                              const std::optional<torch::Tensor>& scratch,
+                              const std::optional<std::array<torch::Tensor, 4>>& routes) {
     DJ_HOST_ASSERT(x.dim() == 2 and x.size(1) == 3072 and x.device().type() == c10::DeviceType::PrivateUse1);
     const auto rows = x.size(0);
     const auto check = [&](const torch::Tensor& t, at::ScalarType dtype, int64_t m, int64_t n) {
@@ -364,35 +368,64 @@ static void m2_prepare_inputs(const torch::Tensor& x, const torch::Tensor& down,
     const c10::DeviceGuard guard(x.device());
     const auto projected = scratch ? *scratch : torch::empty({rows, 1536}, x.options());
     const auto cores = runtime->get_num_sms();
+    const auto ptr = [](const torch::Tensor& t) { return reinterpret_cast<uintptr_t>(t.data_ptr()); };
+    std::array<uintptr_t, 6> route_args{};
+    std::string route_task;
+    if (routes) {
+        const auto& [ids, gates, dst_ids, dst_weights] = *routes;
+        check(dst_ids, at::kLong, rows, 12);
+        check(dst_weights, at::kFloat, rows, 12);
+        DJ_HOST_ASSERT(ids.device() == x.device() and ids.sizes() == dst_ids.sizes() and
+                       (ids.scalar_type() == at::kInt or ids.scalar_type() == at::kLong));
+        DJ_HOST_ASSERT(gates.device() == x.device() and gates.dim() == 2 and gates.size(0) == rows and
+                       gates.size(1) == 13 and (gates.scalar_type() == at::kBFloat16 or gates.scalar_type() == at::kFloat));
+        if (rows * 4 <= 2 * cores and ids.stride(1) == 1 and gates.stride(1) == 1 and
+            has_plain_storage(ids) and has_plain_storage(gates)) {
+            route_task = std::format("m2_prepare::CopyRoutes<{}, {}>, ",
+                                     ids.scalar_type() == at::kInt ? "int32_t" : "int64_t",
+                                     gates.scalar_type() == at::kFloat ? "float" : "uint16_t");
+            route_args = {ptr(ids), ptr(gates), ptr(dst_ids), ptr(dst_weights),
+                          static_cast<uintptr_t>(ids.stride(0)), static_cast<uintptr_t>(gates.stride(0))};
+        } else {
+            dst_ids.copy_(ids);
+            dst_weights.copy_(gates.narrow(1, 0, 12));
+        }
+    }
     const auto code = std::format(R"(
 #include <deep_gemm/m2_prepare.hpp>
-namespace deep_gemm {{
+{}namespace deep_gemm {{
 static void __instantiate() {{
     auto p = reinterpret_cast<void*>(&bf16_gemm_impl<Major::K, Major::MN, 0, 1536, 3072,
         128, 64, 512, 128, 64, 128, 2, 2, 2, {},
         asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
         false, GemmType::Normal, bfloat16_t, epilogue::operators::Identity, 16,
-        true, false, false, m2_prepare::PrepareInputs<{}>>);
+        true, false, false, {}m2_prepare::PrepareInputs<{}>>);
 }}
 }}
-)", cores, rows >= 32);
+)", route_task.empty() ? "" : "#include <deep_gemm/m2_routes.hpp>\n", cores, route_task, rows >= 32);
     // Allow the vector quantizer's scalar spills without changing other JIT kernels.
     const deep_jit::Ascend::CompilerOptions options{.extra_bisheng_flags = {"-mllvm", "-cce-vf-stack-size=1024"}};
     if (runtime->get_dry_run()) {
         jit->compile_without_load("m2_prepare", code, options);
         return;
     }
-    const auto ptr = [](const torch::Tensor& t) { return reinterpret_cast<uintptr_t>(t.data_ptr()); };
     const std::array<uintptr_t, 4> outputs{ptr(shared), ptr(shared_sf), ptr(routed), ptr(routed_sf)};
     auto kernel = jit->compile("m2_prepare", code, options);
-    jit->launch(kernel, {.num_blocks = cores}, gm_ptr<uint8_t>{3072, ptr(x)}, gm_ptr<uint8_t>{1536, ptr(down)},
-                gm_ptr<uint8_t>{1536, ptr(projected)}, static_cast<uint32_t>(rows), 1536u, 3072u,
-                static_cast<int32_t*>(nullptr), 1u, epilogue::Args{}, outputs);
+    const auto launch = [&](const auto&... tasks) {
+        jit->launch(kernel, {.num_blocks = cores}, gm_ptr<uint8_t>{3072, ptr(x)}, gm_ptr<uint8_t>{1536, ptr(down)},
+                    gm_ptr<uint8_t>{1536, ptr(projected)}, static_cast<uint32_t>(rows), 1536u, 3072u,
+                    static_cast<int32_t*>(nullptr), 1u, epilogue::Args{}, tasks..., outputs);
+    };
+    if (route_task.empty())
+        launch();
+    else
+        launch(route_args);
 }
 
 static void register_apis(py::module_& m) {
     m.def("_m2_prepare_inputs", &m2_prepare_inputs, py::arg("x"), py::arg("down"), py::arg("routed"),
-          py::arg("routed_sf"), py::arg("shared"), py::arg("shared_sf"), py::arg("scratch") = py::none());
+          py::arg("routed_sf"), py::arg("shared"), py::arg("shared_sf"), py::arg("scratch") = py::none(),
+          py::arg("routes") = py::none());
     m.def("_m2_shared_sum_", &m2_shared_sum_);
     m.def("_m2_project_and_add_shared", &m2_project_and_add_shared);
     m.attr("_mega_moe_block_n") = layout::BLOCK_N;

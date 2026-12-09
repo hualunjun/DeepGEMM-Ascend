@@ -282,6 +282,7 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
     dedicated NPU stream on x.device created before graph capture. The current
     stream waits for the shared input before dispatch. Alternatively, set
     fused_input_prepare=True to run both branches in one mixed Cube/Vector kernel.
+    For 1 to 8 local tokens, spare vector cores also stage the Top-12 routes.
     """
     if not sym_buffer.m2_projected or sym_buffer.handle is None:
         raise ValueError("expected a live projected M2 symmetric buffer")
@@ -320,13 +321,17 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
         caller_stream = torch.npu.current_stream(x.device)
         # Fork before down projection; the side stream also observes the previous buffer use.
         shared_input_stream.wait_stream(caller_stream)
-    sym_buffer.topk_idx[:m].copy_(topk_ids)
-    sym_buffer.topk_weights[:m].copy_(gates[:, :12])
+    routes = None
+    if fused_input_prepare and 1 <= m <= 8:
+        routes = (topk_ids, gates, sym_buffer.topk_idx[:m], sym_buffer.topk_weights[:m])
+    else:
+        sym_buffer.topk_idx[:m].copy_(topk_ids)
+        sym_buffer.topk_weights[:m].copy_(gates[:, :12])
     routed = x.new_empty((m, 1536))
     if fused_input_prepare:
         # Combine can reuse the BF16 down-projection storage once its quantization has finished.
         _C._m2_prepare_inputs(x.contiguous(), down_projection.contiguous(), sym_buffer.x[:m], sym_buffer.x_sf[:m],
-                              sym_buffer.shared_l1_acts[:m], sym_buffer.shared_l1_acts_sf[:m], routed)
+                              sym_buffer.shared_l1_acts[:m], sym_buffer.shared_l1_acts_sf[:m], routed, routes)
     else:
         latent = x @ down_projection
         _C._dynamic_mx_quant_into(latent, sym_buffer.x[:m], sym_buffer.x_sf[:m], 1)

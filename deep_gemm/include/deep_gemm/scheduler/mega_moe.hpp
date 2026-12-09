@@ -107,7 +107,20 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
                     else if (num_shared_tokens == 2 or num_shared_tokens == 3)
                         lookahead = 4 * num_local_n_blocks[0];
                 }
+                constexpr bool kM2DecodeEP8 = kLowLatency and kConfig.m2_projected and kConfig.num_ranks == 8 and
+                    kConfig.num_experts == 512 and kConfig.num_topk == 12 and kConfig.num_shared_experts == 1;
+                if constexpr (kM2DecodeEP8) {
+                    // Keep activation and quantization ahead of the last Linear2 waves
+                    // while the peer cores return results from earlier experts.
+                    if (num_shared_tokens > 64 and num_shared_tokens <= 128)
+                        lookahead = 4 * num_local_n_blocks[0];
+                }
                 is_linear1 = l1_base < required_linear1_task_end + lookahead;
+                if constexpr (kM2DecodeEP8 and kBalanceDecodeRows) {
+                    // With one token, issue the last Linear1 wave before switching back to Linear2.
+                    if (num_shared_tokens == 1 and l1_base + kNumAICoresPerDomain >= num_l1_tasks)
+                        is_linear1 = true;
+                }
             }
             phase = is_linear1 ? BlockPhase::kLinear1 : BlockPhase::kLinear2;
         }

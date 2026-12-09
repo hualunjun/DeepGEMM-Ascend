@@ -275,7 +275,7 @@ static void m2_shared_sum_(const torch::Tensor& projected, const torch::Tensor& 
                    projected.is_contiguous() and shared.is_contiguous());
     DJ_HOST_ASSERT(gate.dim() == 1 and gate.size(0) == projected.size(0) and
                    (gate.scalar_type() == at::kFloat or gate.scalar_type() == at::kBFloat16));
-    DJ_HOST_ASSERT(projected.size(0) <= 128);
+    DJ_HOST_ASSERT(projected.size(0) <= UINT32_MAX / 3072);
     const uint32_t rows = projected.size(0);
     if (rows == 0)
         return;
@@ -396,13 +396,15 @@ static void m2_prepare_inputs(const torch::Tensor& x, const torch::Tensor& down,
 {}namespace deep_gemm {{
 static void __instantiate() {{
     auto p = reinterpret_cast<void*>(&bf16_gemm_impl<Major::K, Major::MN, 0, 1536, 3072,
-        128, 64, 512, 128, 64, 128, 2, 2, 2, {},
+        {}, 2, 2, 2, {},
         asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
         false, GemmType::Normal, bfloat16_t, epilogue::operators::Identity, 16,
         true, false, false, {}m2_prepare::PrepareInputs<{}>>);
 }}
 }}
-)", route_task.empty() ? "" : "#include <deep_gemm/m2_routes.hpp>\n", cores, route_task, rows >= 32);
+)", route_task.empty() ? "" : "#include <deep_gemm/m2_routes.hpp>\n",
+        rows >= 4096 ? "128, 256, 256, 128, 128, 128" : "128, 64, 512, 128, 64, 128",
+        cores, route_task, rows >= 32);
     // Allow the vector quantizer's scalar spills without changing other JIT kernels.
     const deep_jit::Ascend::CompilerOptions options{.extra_bisheng_flags = {"-mllvm", "-cce-vf-stack-size=1024"}};
     if (runtime->get_dry_run()) {

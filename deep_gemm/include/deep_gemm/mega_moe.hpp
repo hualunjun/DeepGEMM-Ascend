@@ -69,18 +69,31 @@ constexpr PipeEvent<PIPE_V, PIPE_S> kMetadataDone{0};
 constexpr PipeEvent<PIPE_MTE2, PIPE_V> kOffsetsFull{0};
 constexpr IntraBlockEvent<0> kMetadataFull{2};
 
-// AIV1: two 128-row epilogue buffers per Linear1 M-block
+// M2 uses MXFP8 weights, so AIV0 is free after metadata. The choice must
+// agree across ranks, even when one rank has no local tokens.
+template <const auto& kWorkspace, bool kLowLatency>
+constexpr bool kSplitM2Epilogue = not kLowLatency and kWorkspace.config.m2_projected and
+    kWorkspace.config.num_ranks == 8 and kWorkspace.config.num_max_tokens_per_rank >= 4096;
+
+// AIC and both AIVs replay the same sequence, including Linear2 tasks.
+// Keep all row slices of a GEMM on one AIV and all Linear2 credits on AIV1.
+__aicore__ inline bool aiv0_owns_gemm(bool is_linear1, uint32_t ordinal) {
+    return is_linear1 and (ordinal & 1) == 0;
+}
+
+// Two 128-row epilogue buffers per Linear1 M-block on each participating AIV
 constexpr uint32_t kNumEpilogueStages = 2;
 constexpr uint32_t STORE_BLOCK_M = BLOCK_M / kNumEpilogueStages;
 constexpr PipeEvent<PIPE_MTE2, PIPE_V> kTopkFull{1};
 constexpr PipeEvent<PIPE_V, PIPE_MTE2> kTopkEmpty{0};
 constexpr PipeEvent<PIPE_V, PIPE_MTE3> kQuantFull{0};
-// AIC/AIV1 Linear1: FIX -> V full, MTE3 -> FIX empty
+// Linear1 events 0-1 are local to each AIV. AIV0 uses them only without FP4 weight unpacking.
 constexpr IntraBlockEvent<1> kLinear1Full{0}, kLinear1Empty{0};
+constexpr IntraBlockEvent<0> kLinear1Full0{0}, kLinear1Empty0{0};
 // AIC/AIV1 Linear2: FIX -> MTE3 full, MTE3 -> FIX empty
 constexpr IntraBlockEvent<1> kLinear2Full{kNumEpilogueStages}, kLinear2Empty{kNumEpilogueStages};
 
-// AIV1: pull events 0–2; push is limited by UB capacity and 32 BufferIDs, or 3 with early reduction
+// Dispatch: pull events 0–2; push is limited by UB capacity and 32 BufferIDs, or 3 with early reduction
 constexpr uint32_t kNumPullStages = 3;
 constexpr uint32_t kNumCommRowsPerStep = 2;
 constexpr uint32_t kNumPushStages = 32, kNumPushStagesWithEarlyReduce = 3;
@@ -547,7 +560,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
     constexpr l1_ptr<int16_t> l1_sfb(BLOCK_N, kNumSFPairsPerChunk, l1_sfa.offset(kNumSFStages));
     // Small decode uses the full L0B for a single N256 x K256 FP8 tile.
     constexpr uint32_t kNumL0BStages = kBalanceDecodeRows ? 1 : kNumL0Stages;
-    // FIX destination in AIV1 UB, matching aiv1_epilogue_comm
+    // FIX destination at the same UB offset on either AIV, matching aiv_epilogue_comm
     constexpr ub_ptr<bfloat16_t> ub_accum(STORE_BLOCK_M, BLOCK_N);
     static_assert(kNumSFPairsPerChunk > 0 and kNumSFPairsPerChunk % (BLOCK_K / MX_SF_DIVISOR) == 0);
     static_assert(l1_sfb.offset(kNumSFStages) <= L1SizeBytes, "L1 overflow");
@@ -640,6 +653,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
         const auto input = input_layout.data.get_ptr(buffer, input_m_idx * (num_k / (native_fp4 ? 2 : 1)));
         const auto input_sf = input_layout.sf.get_ptr(buffer, input_m_idx * num_sf_pairs);
 
+        const bool to_aiv0 = kSplitM2Epilogue<kWorkspace, kLowLatency> and aiv0_owns_gemm(is_linear1, num_issued_gemms);
         const auto compute = [&]<uint32_t MAD_M, bool kNativeFP4 = false, bool kFullN = false>() __aicore__ {
             using operand_t = std::conditional_t<kNativeFP4, float4_e2m1x2_t, float8_e4m3_t>;
             constexpr uint32_t pack = kNativeFP4 ? 2 : 1;
@@ -755,11 +769,15 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                         const uint32_t fix_step_m = is_linear1 ? STORE_BLOCK_M : valid_m;
                         for (uint32_t m_idx_in_block = 0; m_idx_in_block < valid_m; m_idx_in_block += fix_step_m) {
                             const uint32_t fix_stage_idx = is_linear1 ? m_idx_in_block / STORE_BLOCK_M : num_issued_gemms % kNumEpilogueStages;
-                            if (n_idx == 0)
-                                wait_intra_block<PIPE_FIX, 1>(is_linear1 ? kLinear1Empty : kLinear2Empty, fix_stage_idx);
+                            if (n_idx == 0) {
+                                if (to_aiv0)
+                                    wait_intra_block<PIPE_FIX, 0>(kLinear1Empty0, fix_stage_idx);
+                                else
+                                    wait_intra_block<PIPE_FIX, 1>(is_linear1 ? kLinear1Empty : kLinear2Empty, fix_stage_idx);
+                            }
                             if (is_linear1) {
                                 copy_l0c_to_ub(ub_ptr<bfloat16_t>(STORE_BLOCK_M, BLOCK_N, ub_accum[fix_stage_idx].addr + n_idx * sizeof(bfloat16_t)), l0c_mad.offset_nz_m(m_idx_in_block),
-                                               min(STORE_BLOCK_M, valid_m - m_idx_in_block), MAD_N, asc_dual_dst_mode::DUAL_DST_DISABLE, 1);
+                                               min(STORE_BLOCK_M, valid_m - m_idx_in_block), MAD_N, asc_dual_dst_mode::DUAL_DST_DISABLE, to_aiv0 ? 0 : 1);
                             } else {
                                 // Store shared output to combine; routed output to the ring
                                 const auto output_base = is_shared ?
@@ -769,8 +787,12 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                                     kConfig.get_ring_m_idx(pool_block_idx);
                                 copy_l0c_to_gm(output_base + output_m_idx * hidden + n_block_idx * BLOCK_N + n_idx, l0c_mad, valid_m, MAD_N, hidden, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM);
                             }
-                            if (n_idx + MAD_N == BLOCK_N)
-                                notify_intra_block<PIPE_FIX, 1>(is_linear1 ? kLinear1Full : kLinear2Full, fix_stage_idx);
+                            if (n_idx + MAD_N == BLOCK_N) {
+                                if (to_aiv0)
+                                    notify_intra_block<PIPE_FIX, 0>(kLinear1Full0, fix_stage_idx);
+                                else
+                                    notify_intra_block<PIPE_FIX, 1>(is_linear1 ? kLinear1Full : kLinear2Full, fix_stage_idx);
+                            }
                         }
                     }
                     wait_before_l0a_load = BLOCK_N == MAD_N;
@@ -834,9 +856,10 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
     asc_sync_data_barrier(DSB_DDR);
 }
 
-// AIV1: epilogue, dispatch, and combine
-template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, bool kOverlapSharedDispatch, bool kSiTUGLU, bool kBalanceDecodeRows, bool kPeerReturn, typename rmsnorm_type>
-__aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
+// In split mode AIV0 pulls tokens, AIV1 returns results, and both process Linear1.
+template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, bool kOverlapSharedDispatch, bool kSiTUGLU,
+          bool kBalanceDecodeRows, bool kPeerReturn, bool kAiv0 = false, typename rmsnorm_type>
+__aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
                                           uint32_t num_tokens, uint32_t rank_idx,
                                           CombineReduceState<kWorkspace>& reduce,
                                           float activation_clamp, float gate_beta, float up_beta, uint32_t core_idx, const layout::SymBuffer& sym_buffer, __gm__ rmsnorm_type* rms_weight, float rms_eps) {
@@ -882,16 +905,33 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     if constexpr (not kLowLatency and kRMSNorm)
         static_assert(ub_reduce_inputs.addr + kConfig.hidden * (2 * sizeof(rmsnorm_type)) + sizeof(vector_float) <= UBSizeBytes);
     constexpr uint32_t num_push_stages_in_ub = (ub_ready_sentinel.addr - ub_push_token.addr) / ub_push_token.size_per_stage();
-    constexpr uint32_t num_push_stages = kLowLatency ? (num_push_stages_in_ub < kNumPushStages ? num_push_stages_in_ub : kNumPushStages) : kNumPushStagesWithEarlyReduce;
+    constexpr bool kSplitEpilogue = kSplitM2Epilogue<kWorkspace, kLowLatency>;
+    // Split epilogues defer reduction. Keep more BF16 returns in flight and
+    // use the rest of the early-reduction region for the activation tables.
+    constexpr uint32_t num_push_stages = kLowLatency ? (num_push_stages_in_ub < kNumPushStages ? num_push_stages_in_ub : kNumPushStages) :
+        (kSplitEpilogue ? 8u : kNumPushStagesWithEarlyReduce);
+    constexpr bool kCanLookup = kSplitEpilogue and kSiTUGLU;
+    constexpr ub_ptr<float> ub_table(1, 2 * kActSize, aligned(ub_push_token.offset(num_push_stages), 256));
+    static_assert(num_push_stages <= kNumPushStages and num_push_stages <= num_push_stages_in_ub);
+    static_assert(not kCanLookup or ub_table.offset(1) <= UBSizeBytes);
 
     static_assert(kLowLatency or (ub_reduce_inputs.offset(kNumReduceStages) <= UBSizeBytes and ub_reduce_inputs.shape_n > 0), "AIV1 UB overflow");
 
     const uint32_t num_shared_m_blocks = kHasSharedExperts ? ceil_div(num_tokens, BLOCK_M) : 0;
 
-    notify_intra_block<PIPE_MTE3, 1, kNumEpilogueStages>(kLinear1Empty);
-    notify_intra_block<PIPE_S, 1, kNumEpilogueStages>(kLinear2Empty);
+    static_assert(not kAiv0 or kSplitEpilogue);
+    const bool use_lookup = kCanLookup and gate_beta == 10.0f and up_beta == 10.0f;
+    if (use_lookup)
+        vf_init_situglu(ub_table.ptr(), gate_beta, up_beta);
+    if constexpr (kAiv0) {
+        notify_intra_block<PIPE_MTE3, 0, kNumEpilogueStages>(kLinear1Empty0);
+    } else {
+        notify_intra_block<PIPE_MTE3, 1, kNumEpilogueStages>(kLinear1Empty);
+        notify_intra_block<PIPE_S, 1, kNumEpilogueStages>(kLinear2Empty);
+    }
     notify<PIPE_V, PIPE_MTE2>(kTopkEmpty);
-    notify<PIPE_MTE3, PIPE_MTE2, kNumPullStages>(kPullEmpty);
+    if constexpr (not kSplitEpilogue or kAiv0)
+        notify<PIPE_MTE3, PIPE_MTE2, kNumPullStages>(kPullEmpty);
 
     const auto routed_output = kWorkspace.routed.output.get_ptr(buffer);
 
@@ -1102,6 +1142,14 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         const uint32_t num_n_blocks = is_linear1 ? (is_shared ? kConfig.get_num_shared_linear1_n_blocks() : kConfig.get_num_linear1_n_blocks()) :
             (is_shared ? kConfig.get_num_shared_linear2_n_blocks() : kConfig.get_num_linear2_n_blocks());
         const uint32_t pool_block_idx = epi.task_idx / num_n_blocks;
+        if constexpr (kSplitEpilogue) {
+            // Only the owner consumes FIX events and publishes block progress.
+            if (kAiv0 != aiv0_owns_gemm(is_linear1, epi.num_completed_gemms)) {
+                ++epi.num_completed_gemms;
+                epi.phase = sched::BlockPhase::kNone;
+                return;
+            }
+        }
 
         if (not is_linear1) {
             // Wait for Linear2 stores and return FIX credit
@@ -1130,7 +1178,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                               stage_valid_m * sizeof(float), asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
                 notify<PIPE_MTE2, PIPE_V>(kTopkFull);
             }
-            wait_intra_block<PIPE_V, 1>(kLinear1Full, stage_idx);
+            if constexpr (kAiv0)
+                wait_intra_block<PIPE_V, 0>(kLinear1Full0, stage_idx);
+            else
+                wait_intra_block<PIPE_V, 1>(kLinear1Full, stage_idx);
             if (not is_shared)
                 wait<PIPE_MTE2, PIPE_V>(kTopkFull);
 
@@ -1138,11 +1189,25 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             const auto ub_input = ub_accum[stage_idx].ptr();
             const auto ub_output = reinterpret_cast<__ubuf__ float8_e4m3_t*>(ub_input);
             const auto ub_output_sf_ptr = ub_output_sf[stage_idx].ptr();
-            if (is_shared) {
-                vf_swiglu_quant<false, STORE_BLOCK_M, kConfig.shared_l2_fp4(), kSiTUGLU>(ub_input, ub_output, ub_output_sf_ptr, nullptr, stage_valid_m, activation_clamp, gate_beta, up_beta);
-            } else {
-                vf_swiglu_quant<true, STORE_BLOCK_M, kConfig.linear2_fp4, kSiTUGLU>(ub_input, ub_output, ub_output_sf_ptr, ub_route_weights.ptr(), stage_valid_m, activation_clamp, gate_beta, up_beta);
-            }
+            const auto activate = [&]<bool kShared>() __aicore__ {
+                constexpr bool kFP4 = kShared ? kConfig.shared_l2_fp4() : kConfig.linear2_fp4;
+                auto route = kShared ? nullptr : ub_route_weights.ptr();
+                if constexpr (kCanLookup) {
+                    if (use_lookup) {
+                        vf_swiglu_quant<not kShared, STORE_BLOCK_M, kFP4, kSiTUGLU, true>(
+                            ub_input, ub_output, ub_output_sf_ptr, route, stage_valid_m, activation_clamp,
+                            gate_beta, up_beta, ub_table.ptr());
+                        return;
+                    }
+                }
+                vf_swiglu_quant<not kShared, STORE_BLOCK_M, kFP4, kSiTUGLU>(
+                    ub_input, ub_output, ub_output_sf_ptr, route, stage_valid_m, activation_clamp,
+                    gate_beta, up_beta, nullptr);
+            };
+            if (is_shared)
+                activate.template operator()<true>();
+            else
+                activate.template operator()<false>();
             epi.m_idx_in_block += stage_valid_m;
 
             // Finish GM stores before FIX reuses this UB stage
@@ -1168,7 +1233,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                           stage_valid_m, tile_bytes, row_bytes, kWriteThroughShare);
             copy_ub_to_gm(dst_sf, ub_output_sf[stage_idx],
                           kNumOutputSFPairs, stage_valid_m, BLOCK_M * sizeof(int16_t), kWriteThroughShare);
-            notify_intra_block<PIPE_MTE3, 1>(kLinear1Empty, stage_idx);
+            if constexpr (kAiv0)
+                notify_intra_block<PIPE_MTE3, 0>(kLinear1Empty0, stage_idx);
+            else
+                notify_intra_block<PIPE_MTE3, 1>(kLinear1Empty, stage_idx);
 
             if (epi.m_idx_in_block != epi.valid_m)
                 return;
@@ -1190,6 +1258,21 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         }
         epi.phase = sched::BlockPhase::kNone;
     };
+
+    if constexpr (kAiv0) {
+        // Metadata is complete on this AIV. Drain outstanding pulls before
+        // reusing their UB storage for the final combine in the caller.
+        num_routed_m_blocks = asc_load_dev(routed_m_block_count_ptr) & layout::kCountValueMask;
+        metadata_ready = true;
+        comm::wait_until([&]() __aicore__ {
+            advance_epilogue(true);
+            if (pull.pool_block_idx != num_routed_m_blocks)
+                advance_dispatch_pull();
+            return pull.pool_block_idx == num_routed_m_blocks and epi.phase == sched::BlockPhase::kDone;
+        }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
+        wait<PIPE_MTE3, PIPE_MTE2, kNumPullStages>(kPullEmpty);
+        return;
+    }
 
     struct CombinePushState {
         sched::ExpertCursor<kWorkspace, kLowLatency, kBalanceDecodeRows> expert;
@@ -1336,7 +1419,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
         advance_epilogue(not kDeferSharedLinear2);
 
-        const bool pull_finished = metadata_ready and pull.pool_block_idx == num_routed_m_blocks;
+        const bool pull_finished = metadata_ready and (kSplitEpilogue or pull.pool_block_idx == num_routed_m_blocks);
         if (pull_finished and (epi.phase == sched::BlockPhase::kDone or
                                (kDeferSharedLinear2 and epi.phase == sched::BlockPhase::kSharedLinear2)) and
             (kLowLatency or published_prefix == ~uint64_t{0}) and push.pool_block_idx == num_routed_m_blocks)
@@ -1344,12 +1427,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
         // Advance pull and push independently of epilogue readiness
         // Prefix-ready experts can fill the first compute wave before metadata fully retires.
-        if (not pull_finished and (metadata_ready or (kLowLatency and pull.pool_block_idx < num_first_wave_blocks)))
+        if (not kSplitEpilogue and not pull_finished and (metadata_ready or (kLowLatency and pull.pool_block_idx < num_first_wave_blocks)))
             advance_dispatch_pull();
         if (metadata_ready)
             advance_combine_push();
         // Return epilogue credits and submit sends before spending the remaining turn on reduction
-        if (not kLowLatency and pull_finished and epi.m_idx_in_block == 0)
+        if (not kSplitEpilogue and not kLowLatency and pull_finished and epi.m_idx_in_block == 0)
             advance_combine_reduce<kWorkspace, kRMSNorm>(buffer, output, num_tokens, reduce, ub_reduce_inputs, rms_eps, rms_weight, kOverlapSharedDispatch ? 1 : 2);
         if constexpr (kLowLatency) {
             const bool progressed = (pull.pool_block_idx != prev_pull_blk) or (pull.m_idx_in_block != prev_pull_m) or
@@ -1449,7 +1532,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
         notify<PIPE_MTE3, PIPE_MTE2, kNumReduceStages>(kReduceEmpty);
     }
 
-    // AIV0: metadata and routed weights
+    // AIV0: metadata, then either M2 dispatch/Linear1 or routed weight unpacking
     if (subblock_idx == 0) {
         notify<PIPE_V, PIPE_S>(kMetadataDone);
         wait<PIPE_V, PIPE_S>(kMetadataDone);
@@ -1459,6 +1542,9 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
         asc_store_dev(kWorkspace.progress.metadata_ready.get_ptr(buffer, core_idx), layout::kMetadataComplete);
         notify_intra_block<PIPE_S, 0>(kMetadataFull);
 
+        if constexpr (kSplitM2Epilogue<kWorkspace, kLowLatency>)
+            aiv_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, kOverlapSharedDispatch, kSiTUGLU, kBalanceDecodeRows, kPeerReturn, true>(
+                buffer, output, num_tokens, rank_idx, reduce, activation_clamp, gate_beta, up_beta, core_idx, sym_buffer, rms_weight, rms_eps);
         if constexpr (not kDirectRoutedFP4 and not kRoutedW8A8)
             aiv0_weight_pipeline<kWorkspace, kLowLatency, kRMSNorm, kOverlapSharedDispatch, kShortRoutedK>(buffer, output, num_tokens, reduce, num_routed_m_blocks, weights, core_idx, rms_weight, rms_eps);
         if constexpr (kLowLatency) {
@@ -1471,7 +1557,8 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
             asc_sync_inter_wait(PIPE_V, kCombinePushRetiredID);
     } else {
         // AIV1: epilogue, communication, and early reduction
-        aiv1_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, kOverlapSharedDispatch, kSiTUGLU, kBalanceDecodeRows, kPeerReturn>(buffer, output, num_tokens, rank_idx, reduce, activation_clamp, gate_beta, up_beta, core_idx, sym_buffer, rms_weight, rms_eps);
+        aiv_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, kOverlapSharedDispatch, kSiTUGLU, kBalanceDecodeRows, kPeerReturn>(
+            buffer, output, num_tokens, rank_idx, reduce, activation_clamp, gate_beta, up_beta, core_idx, sym_buffer, rms_weight, rms_eps);
     }
     // Handoff read retirement without waiting for the final output stores.
     asc_sync_block_arrive(PIPE_MTE2, kCleanupReadyID);

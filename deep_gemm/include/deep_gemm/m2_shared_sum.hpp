@@ -62,10 +62,43 @@ __aicore__ __forceinline__ void m2_shared_sum_tiles(__gm__ bfloat16_t* routed, _
     }
 }
 
+// Stream whole rows through two UB slots so the next load can overlap the preceding store.
+template <typename gate_t>
+__aicore__ inline void m2_shared_sum_rows(__gm__ bfloat16_t* routed, __gm__ bfloat16_t* shared,
+                                          __gm__ gate_t* gates, uint64_t gate_stride, uint32_t rows,
+                                          uint32_t num_cores) {
+    constexpr uint32_t kWidth = 3072;
+    constexpr ub_ptr<bfloat16_t> a(1, kWidth), b(1, kWidth, a.offset(2));
+    constexpr ub_ptr<gate_t> gate(1, 32 / sizeof(gate_t), b.offset(2));
+    static_assert(gate.offset(2) <= UBSizeBytes);
+    set_flags<PIPE_MTE3, PIPE_MTE2, 2>();
+    uint32_t slot = 0;
+    for (uint32_t row = block_idx; row < rows; row += num_cores, slot ^= 1) {
+        const auto event = static_cast<event_t>(slot);
+        const uint32_t offset = row * kWidth;
+        asc_sync_wait(PIPE_MTE3, PIPE_MTE2, event);
+        copy_gm_to_ub(a[slot], routed + offset, kWidth * sizeof(bfloat16_t));
+        copy_gm_to_ub(b[slot], shared + offset, kWidth * sizeof(bfloat16_t));
+        copy_gm_to_ub(gate[slot].ptr(), gates + row * gate_stride, 1, 1, sizeof(gate_t));
+        asc_sync_notify(PIPE_MTE2, PIPE_V, event);
+        asc_sync_wait(PIPE_MTE2, PIPE_V, event);
+        vf_m2_shared_sum<gate_t, kWidth>(a[slot].ptr(), b[slot].ptr(), gate[slot].ptr(), kWidth);
+        asc_sync_notify(PIPE_V, PIPE_MTE3, event);
+        asc_sync_wait(PIPE_V, PIPE_MTE3, event);
+        copy_ub_to_gm(routed + offset, a[slot], 1, kWidth, kWidth * sizeof(bfloat16_t));
+        asc_sync_notify(PIPE_MTE3, PIPE_MTE2, event);
+    }
+    wait_flags<PIPE_MTE3, PIPE_MTE2, 2>();
+}
+
 template <typename gate_t>
 __global__ __vector__ void m2_shared_sum(__gm__ bfloat16_t* routed, __gm__ bfloat16_t* shared,
                                         __gm__ gate_t* gates, uint64_t gate_stride, uint32_t rows, uint32_t num_cores) {
     asc_init();
+    if (rows >= 4096) {
+        m2_shared_sum_rows(routed, shared, gates, gate_stride, rows, num_cores);
+        return;
+    }
     if (rows <= 8) {
         m2_shared_sum_tiles<gate_t, 256>(routed, shared, gates, gate_stride, rows, num_cores, 12);
         return;

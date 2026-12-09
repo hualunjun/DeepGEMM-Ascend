@@ -71,11 +71,81 @@ __simd_callee__ inline void scaled_tanh(vector_float& x, float beta, vector_bool
     asc_mul_scalar(x, tail, beta, mask);
 }
 
+// M2 with both betas equal to 10. FIX has already rounded gate and up to
+// BF16. Tabulate their FP32 factors separately to preserve the multiply
+// order, with positive and negative values in consecutive halves.
+// Magnitudes in [2^-27, 128) have BF16 encodings [0x3200, 0x4300).
+// The last vector of each half is reserved for NaNs.
+constexpr uint32_t kActFirst = 0x3200;
+constexpr uint32_t kActLimit = 0x4300;
+constexpr uint32_t kActLanes = sizeof(vector_float) / sizeof(float);
+constexpr uint32_t kActSpan = kActLimit - kActFirst + kActLanes;
+static_assert(kActSpan % kActLanes == 0);
+constexpr uint32_t kActSize = 2 * kActSpan;
+__simd_vf__ inline void vf_init_situglu(__ubuf__ float* table, float gate_beta, float up_beta) {
+    const auto mask = asc_create_mask_b32(PAT_ALL);
+    vector_int32_t lane;
+    asc_arange(lane, 0);
+    vector_float zero, one;
+    asc_duplicate_scalar(zero, 0.0f);
+    asc_duplicate_scalar(one, 1.0f);
+    for (uint32_t i = 0; i < kActSize; i += kActLanes) {
+        vector_uint32_t index;
+        vector_float x, y, sigmoid;
+        const uint32_t local = i < kActSpan ? i : i - kActSpan;
+        const uint32_t first = local >= kActLimit - kActFirst ? 0x7fc0u :
+            (i < kActSpan ? kActFirst : 0x8000u + kActFirst) + local;
+        asc_add_scalar(index, reinterpret_cast<vector_uint32_t&>(lane), first, mask);
+        asc_shiftleft_scalar(index, index, 16, mask);
+        x = reinterpret_cast<vector_float&>(index);
+        y = x;
+        asc_exp_sub(sigmoid, zero, x, mask);
+        scaled_tanh(x, gate_beta, mask);
+        scaled_tanh(y, up_beta, mask);
+        asc_add_scalar(sigmoid, sigmoid, 1.0f, mask);
+        asc_div(sigmoid, one, sigmoid, mask);
+        asc_mul(x, x, sigmoid, mask);
+        asc_storealign(table + i, x, mask);
+        asc_storealign(table + kActSize + i, y, mask);
+    }
+    asc_mem_bar(VST_VLD);
+}
+
+template <bool kGate>
+__simd_callee__ inline void lookup_situglu(vector_float& x, __ubuf__ float* table, vector_bool mask) {
+    vector_uint32_t index, sign;
+    vector_float mag, small, value;
+    vector_bool tiny, exceptional;
+    vector_uint32_t nan_index;
+    asc_abs(mag, x, mask);
+    asc_shiftright_scalar(index, reinterpret_cast<vector_uint32_t&>(mag), 16, mask);
+    asc_shiftright_scalar(sign, reinterpret_cast<vector_uint32_t&>(x), 31, mask);
+    asc_mul_scalar(sign, sign, kActSpan, mask);
+    asc_lt_scalar(tiny, index, kActFirst, mask);
+    // At and above 128 both factors saturate. Keep NaNs distinct from infinity.
+    asc_ge_scalar(exceptional, index, 0x7f81u, mask);
+    asc_duplicate_scalar(nan_index, kActLimit);
+    asc_min_scalar(index, index, kActLimit - 1, mask);
+    asc_select(index, nan_index, index, exceptional);
+    asc_max_scalar(index, index, kActFirst, mask);
+    asc_add_scalar(reinterpret_cast<vector_int32_t&>(index), reinterpret_cast<vector_int32_t&>(index), -int32_t(kActFirst), mask);
+    asc_add(index, index, sign, mask);
+    asc_gather(value, table + (kGate ? 0 : kActSize), index, mask);
+    // Below 2^-27 the polynomial rounds to its argument and sigmoid to
+    // 0.5. Keep both FP32 multiplies, including their rounding.
+    asc_mul_scalar(small, x, 0.1f, mask);
+    asc_mul_scalar(small, small, 10.0f, mask);
+    if constexpr (kGate)
+        asc_mul_scalar(small, small, 0.5f, mask);
+    asc_select(x, small, value, tiny);
+}
+
 // Linear1 epilogue: gated activation, route weighting and MX quantization
-template <bool kApplyRouteWeight, uint32_t STORE_BLOCK_M, bool kNativeFP4 = false, bool kSiTUGLU = false>
+template <bool kApplyRouteWeight, uint32_t STORE_BLOCK_M, bool kNativeFP4 = false, bool kSiTUGLU = false, bool kLookup = false>
 __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ float8_e4m3_t* output,
                                         __ubuf__ int16_t* output_sf, __ubuf__ float* route_weights,
-                                        uint32_t valid_m, float activation_clamp, float gate_beta, float up_beta) {
+                                        uint32_t valid_m, float activation_clamp, float gate_beta, float up_beta, __ubuf__ float* table) {
+    static_assert(not kLookup or (kSiTUGLU and not kNativeFP4));
     constexpr uint32_t kNumRowsPerIteration = 2;
     constexpr uint32_t kNumPairsPerRow = (layout::BLOCK_N / 2) / MX_SF_DIVISOR;
     constexpr uint32_t kNumPairs = kNumRowsPerIteration * kNumPairsPerRow;
@@ -120,36 +190,47 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
             asc_loadalign_brc_postupdate(route_weight[1], route_weights, 1);
         }
 
-        // Clamp gate above and up on both sides
-        #pragma unroll
-        for (uint32_t pair_idx = 0; pair_idx < kNumPairs; ++ pair_idx) {
-            if constexpr (not kSiTUGLU) {
-                asc_min_scalar(gate[pair_idx], gate[pair_idx], activation_clamp, pair_mask_b32);
-                asc_min_scalar(up[pair_idx], up[pair_idx], activation_clamp, pair_mask_b32);
-                asc_max_scalar(up[pair_idx], up[pair_idx], -activation_clamp, pair_mask_b32);
+        if constexpr (kLookup) {
+            #pragma unroll
+            for (uint32_t i = 0; i < kNumPairs; ++i) {
+                lookup_situglu<true>(gate[i], table, pair_mask_b32);
+                lookup_situglu<false>(up[i], table, pair_mask_b32);
+                asc_mul(value[i], gate[i], up[i], pair_mask_b32);
+                if constexpr (kApplyRouteWeight)
+                    asc_mul(value[i], value[i], route_weight[i / kNumPairsPerRow], pair_mask_b32);
             }
-            asc_exp_sub(value[pair_idx], reinterpret_cast<vector_float&>(zero_bf16), gate[pair_idx], pair_mask_b32);
-        }
+        } else {
+            // Clamp gate above and up on both sides
+            #pragma unroll
+            for (uint32_t pair_idx = 0; pair_idx < kNumPairs; ++ pair_idx) {
+                if constexpr (not kSiTUGLU) {
+                    asc_min_scalar(gate[pair_idx], gate[pair_idx], activation_clamp, pair_mask_b32);
+                    asc_min_scalar(up[pair_idx], up[pair_idx], activation_clamp, pair_mask_b32);
+                    asc_max_scalar(up[pair_idx], up[pair_idx], -activation_clamp, pair_mask_b32);
+                }
+                asc_exp_sub(value[pair_idx], reinterpret_cast<vector_float&>(zero_bf16), gate[pair_idx], pair_mask_b32);
+            }
 
-        // SwiGLU: gate * up / (1 + exp(-gate))
-        #pragma unroll
-        for (uint32_t pair_idx = 0; pair_idx < kNumPairs; ++ pair_idx) {
-            if constexpr (kSiTUGLU) {
-                scaled_tanh(gate[pair_idx], gate_beta, pair_mask_b32);
-                scaled_tanh(up[pair_idx], up_beta, pair_mask_b32);
+            // SwiGLU: gate * up / (1 + exp(-gate))
+            #pragma unroll
+            for (uint32_t pair_idx = 0; pair_idx < kNumPairs; ++ pair_idx) {
+                if constexpr (kSiTUGLU) {
+                    scaled_tanh(gate[pair_idx], gate_beta, pair_mask_b32);
+                    scaled_tanh(up[pair_idx], up_beta, pair_mask_b32);
+                }
+                asc_add_scalar(value[pair_idx], value[pair_idx], 1.0f, pair_mask_b32);
+                if constexpr (kSiTUGLU) {
+                    vector_float one;
+                    asc_duplicate_scalar(one, 1.0f);
+                    asc_div(value[pair_idx], one, value[pair_idx], pair_mask_b32);
+                    asc_mul(value[pair_idx], gate[pair_idx], value[pair_idx], pair_mask_b32);
+                } else {
+                    asc_div(value[pair_idx], gate[pair_idx], value[pair_idx], pair_mask_b32);
+                }
+                asc_mul(value[pair_idx], value[pair_idx], up[pair_idx], pair_mask_b32);
+                if constexpr (kApplyRouteWeight)
+                    asc_mul(value[pair_idx], value[pair_idx], route_weight[pair_idx / kNumPairsPerRow], pair_mask_b32);
             }
-            asc_add_scalar(value[pair_idx], value[pair_idx], 1.0f, pair_mask_b32);
-            if constexpr (kSiTUGLU) {
-                vector_float one;
-                asc_duplicate_scalar(one, 1.0f);
-                asc_div(value[pair_idx], one, value[pair_idx], pair_mask_b32);
-                asc_mul(value[pair_idx], gate[pair_idx], value[pair_idx], pair_mask_b32);
-            } else {
-                asc_div(value[pair_idx], gate[pair_idx], value[pair_idx], pair_mask_b32);
-            }
-            asc_mul(value[pair_idx], value[pair_idx], up[pair_idx], pair_mask_b32);
-            if constexpr (kApplyRouteWeight)
-                asc_mul(value[pair_idx], value[pair_idx], route_weight[pair_idx / kNumPairsPerRow], pair_mask_b32);
         }
 
         // Reduce amax for both 32-channel groups in each SF pair

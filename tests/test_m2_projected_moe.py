@@ -38,7 +38,7 @@ def check(actual, ref):
 def check_shared_sum():
     # Exercise the gate layouts the projected-path reference with a constant gate cannot distinguish.
     gen = torch.Generator(device='npu').manual_seed(839)
-    for m in (31, 65, 128):
+    for m in (31, 65, 128, 4096, 4097):
         x = torch.randn(m, 3072, generator=gen, device='npu', dtype=torch.bfloat16)
         shared = torch.randn_like(x)
         for dtype in (torch.bfloat16, torch.float32):
@@ -212,6 +212,19 @@ def run(args):
                         print('M2_PROJECTED', json.dumps(row), flush=True)
                     if args.task == 'precision':
                         assert max(row['errors']) < 5e-6, row
+                if (args.task == 'precision' and seed == 127 and case_m == 64 and
+                        not (args.uneven or args.mixed_decode) and variant == 'both' and args.bf16_up):
+                    # Only beta=(10, 10) can use the M2 activation tables. Compare
+                    # each single-beta override with the generic decode path.
+                    for betas in ((7., 10.), (10., 5.)):
+                        def core(low):
+                            out = torch.empty_like(latent)
+                            sh = dg.fp8_fp4_mega_moe(out, *routed, fused, *shared, low_latency=low,
+                                                     situglu_betas=betas)
+                            return out, sh.clone()
+                        ref_core = core(True)
+                        actual_core = core(False)
+                        assert all(torch.equal(a, b) for a, b in zip(ref_core, actual_core)), (rank, betas)
                 if (args.task == 'precision' and seed == 127 and case_m == 64 and
                         not (args.uneven or args.mixed_decode) and variant == 'both'):
                     # Gate values are runtime graph inputs; a replay must observe column 13.

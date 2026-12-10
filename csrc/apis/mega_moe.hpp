@@ -312,7 +312,8 @@ static bool has_plain_storage(const torch::Tensor& tensor) {
 static std::optional<torch::Tensor> m2_project_and_add_shared(const torch::Tensor& routed, const torch::Tensor& weight,
                                                              const torch::Tensor& shared, const torch::Tensor& gate) {
     const auto rows = routed.size(0);
-    DJ_HOST_ASSERT(routed.dim() == 2 and rows > 0 and rows <= 64 and routed.size(1) == 1536);
+    const bool prefill = rows >= 4096 and rows <= 32768;
+    DJ_HOST_ASSERT(routed.dim() == 2 and routed.size(1) == 1536 and ((rows > 0 and rows <= 64) or prefill));
     DJ_HOST_ASSERT(weight.dim() == 2 and weight.size(0) == 3072 and weight.size(1) == 1536);
     DJ_HOST_ASSERT(shared.dim() == 2 and shared.size(0) == rows and shared.size(1) == 3072);
     DJ_HOST_ASSERT(gate.dim() == 1 and gate.size(0) == rows and
@@ -329,6 +330,35 @@ static std::optional<torch::Tensor> m2_project_and_add_shared(const torch::Tenso
         return std::nullopt;
 
     const auto result = torch::empty_like(shared);
+    if (prefill) {
+        const auto code = std::format(R"(
+#include <deep_gemm/m2_prefill_output.hpp>
+namespace deep_gemm {{
+static void __instantiate() {{
+    auto p = reinterpret_cast<void*>(&bf16_gemm_impl<Major::K, Major::K, 0, 3072, 1536,
+        256, 256, 256, 128, 128, 128, 2, 2, 2, 32,
+        asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM,
+        asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, false, GemmType::Normal, bfloat16_t,
+        mega_moe::{}, 16>);
+}}
+}}
+)", gate.scalar_type() == at::kFloat ? "SharedGateFP32" : "SharedGateBF16");
+        if (runtime->get_dry_run()) {
+            jit->compile_without_load("m2_prefill_output", code);
+            return result;
+        }
+        const auto kernel = jit->compile("m2_prefill_output", code);
+        const auto ptr = [](const torch::Tensor& x) { return reinterpret_cast<uintptr_t>(x.data_ptr()); };
+        // Use the existing epilogue ABI for the per-row gate and the shared matrix.
+        epilogue::Args args{};
+        args.sfd = ptr(gate);
+        args.sfd_stride = gate.stride(0);
+        args.bias = ptr(shared);
+        jit->launch(kernel, {.num_blocks = 32}, gm_ptr<uint8_t>{1536, ptr(routed)}, gm_ptr<uint8_t>{1536, ptr(weight)},
+                    gm_ptr<uint8_t>{3072, ptr(result)}, static_cast<uint32_t>(rows), 3072u, 1536u,
+                    static_cast<int32_t*>(nullptr), 1u, args);
+        return result;
+    }
     const auto code = std::format(R"(
 #include <deep_gemm/m2_project_output.hpp>
 namespace deep_gemm::mega_moe {{

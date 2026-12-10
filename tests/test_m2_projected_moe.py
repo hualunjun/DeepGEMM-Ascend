@@ -50,19 +50,19 @@ def check_shared_sum():
                 assert torch.equal(actual, expected), (m, dtype, gate.stride())
 
 
-def check_bf16_output_projection():
+def check_bf16_output_projection(m):
     # The first projection lands exactly halfway between two BF16 values.
     # The shared add must consume the rounded projection, even with a broadcast gate.
     w = torch.zeros(3072, 1536, device='npu', dtype=torch.bfloat16)
     w[:, :2] = 1
-    x = w.new_zeros((17, 1536))
+    x = w.new_zeros((m, 1536))
     x[:, 0], x[:, 1] = 1, 2.**-8
-    shared = w.new_full((17, 3072), 2.**-8)
+    shared = w.new_full((m, 3072), 2.**-8)
     projected = torch.nn.functional.linear(x, w)
     for dtype in (torch.float32, torch.bfloat16):
-        gates = torch.ones(17, 13, device=x.device, dtype=dtype)
+        gates = torch.ones(m, 13, device=x.device, dtype=dtype)
         gates[1::2, 12] = -1
-        for gate in (gates[:, 12], gates[:1, 12].expand(17)):
+        for gate in (gates[:, 12], gates[:1, 12].expand(m)):
             actual = dg._C._m2_project_and_add_shared(x, w, shared, gate)
             expected = torch.addcmul(projected.float(), shared.float(), gate[:, None].float()).bfloat16()
             assert actual is not None and torch.equal(actual, expected), (dtype, gate.stride())
@@ -119,7 +119,8 @@ def run(args):
     if args.task == 'precision':
         check_shared_sum()
         if args.bf16_up and dg.get_num_sms() == 32:
-            check_bf16_output_projection()
+            check_bf16_output_projection(17)
+            check_bf16_output_projection(4097)  # Prefill with an incomplete final MAD tile.
         if args.fused_inputs:
             check_fused_input_quantization()
     shape = (dist.group.WORLD, EXPERTS, CAPACITY, TOPK, HIDDEN, INTERMEDIATE)

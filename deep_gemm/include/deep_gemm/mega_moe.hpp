@@ -40,17 +40,16 @@ constexpr PipeEvent<PIPE_M, PIPE_MTE1> kL0Empty{0};
 // L1      A                 0      3 x 64
 //         routed B        192      3 x 64
 //         shared B        192      3 x 64
-//         A SF            384      4 x 16
-//         B SF            448      4 x 16
+//         A SF            384      4 x 16, or 2 x 32 for EP8 M2 prefill
+//         B SF            448      4 x 16, or 2 x 32 for EP8 M2 prefill
 // L0A     A                 0      2 x 32
 // L0B     B                 0      2 x 32, or 1 x 64 for small projected decode
 // L0C     FP32 accum        0      2 x 64 (M128), 1 x 256 (M256)
 
 // Shared B uses A's ready/free credits on the same pipes.
-constexpr uint32_t kNumL1AStages = 3, kNumL1BStages = kNumL1AStages, kNumSFStages = 4;
+constexpr uint32_t kNumL1AStages = 3, kNumL1BStages = kNumL1AStages;
 constexpr PipeEvent<PIPE_MTE2, PIPE_MTE1> kL1AFull{0}, kSFFull{kNumL1AStages};
 constexpr PipeEvent<PIPE_MTE1, PIPE_MTE2> kL1AEmpty{0}, kSFEmpty{kNumL1AStages};
-static_assert(kNumL1AStages + kNumSFStages <= 8);
 // AIC/AIV0 L1B: MTE3 -> MTE1 full, MTE1 -> MTE3 empty, flags 0–2
 constexpr IntraBlockEvent<0> kL1BFull{0}, kL1BEmpty{0};
 
@@ -582,6 +581,10 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
     constexpr bool kHasSharedExperts = kConfig.num_shared_experts > 0;
     constexpr l1_ptr<float8_e4m3_t, Major::K> l1a(BLOCK_M, BLOCK_K, 0);
     constexpr l1_ptr<float8_e4m3_t, Major::K> l1b(BLOCK_N, BLOCK_K, l1a.offset(kNumL1AStages));
+    // Two stages fit 64 scale pairs each. This covers the shared expert's
+    // entire K=3072 (48 pairs) with one load per operand instead of two.
+    constexpr uint32_t kNumSFStages = kSplitM2Epilogue<kWorkspace, kLowLatency> ? 2 : 4;
+    static_assert(kNumL1AStages + kNumSFStages <= 8);
     constexpr uint32_t kNumSFPairsPerChunk = (L1SizeBytes - l1b.offset(kNumL1BStages)) / (kNumSFStages * (BLOCK_M + BLOCK_N) * sizeof(int16_t));
     constexpr l1_ptr<int16_t> l1_sfa(BLOCK_M, kNumSFPairsPerChunk, l1b.offset(kNumL1BStages));
     constexpr l1_ptr<int16_t> l1_sfb(BLOCK_N, kNumSFPairsPerChunk, l1_sfa.offset(kNumSFStages));

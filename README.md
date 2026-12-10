@@ -49,6 +49,10 @@ pip install . --no-build-isolation
 
 ## Interfaces
 
+### M2 MegaMoE
+
+[M2 MegaMoE 中文接入指南](docs/m2_mega_moe_接入指南.md) 覆盖 EP8 初始化、权重转换、整层调用、通过 `low_latency` 切换模板，以及按 CANN 投影版门限复测精度的方法和结果。
+
 ### Kernel Interface
 
 Please refer to [DeepGEMM's interfaces](https://github.com/deepseek-ai/DeepGEMM#interfaces) for the kernel APIs.

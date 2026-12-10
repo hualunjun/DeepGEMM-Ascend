@@ -101,6 +101,10 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
                 // Keep Linear2 fed, but avoid delaying the first returns when
                 // a few hot experts account for most assignments.
                 uint32_t lookahead = kDefaultLookahead;
+                // Keep six Linear1 blocks in flight ahead of the next Linear2 wave.
+                if constexpr (not kLowLatency and kConfig.m2_projected and kConfig.num_ranks == 8 and
+                              kConfig.num_max_tokens_per_rank >= 4096)
+                    lookahead = 6 * num_local_n_blocks[0];
                 if constexpr (kBalanceDecodeRows) {
                     if (num_shared_tokens >= 8 or (num_shared_tokens >= 4 and num_routed_m_blocks >= 24))
                         lookahead = 6 * num_local_n_blocks[0];

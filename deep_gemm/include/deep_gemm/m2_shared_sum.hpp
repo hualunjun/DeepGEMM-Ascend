@@ -62,18 +62,18 @@ __aicore__ __forceinline__ void m2_shared_sum_tiles(__gm__ bfloat16_t* routed, _
     }
 }
 
-// Stream whole rows through two UB slots so the next load can overlap the preceding store.
+// Stream whole rows through independent UB slots so the next load can overlap the preceding store.
 template <typename gate_t>
 __aicore__ inline void m2_shared_sum_rows(__gm__ bfloat16_t* routed, __gm__ bfloat16_t* shared,
                                           __gm__ gate_t* gates, uint64_t gate_stride, uint32_t rows,
                                           uint32_t num_cores) {
-    constexpr uint32_t kWidth = 3072;
-    constexpr ub_ptr<bfloat16_t> a(1, kWidth), b(1, kWidth, a.offset(2));
-    constexpr ub_ptr<gate_t> gate(1, 32 / sizeof(gate_t), b.offset(2));
-    static_assert(gate.offset(2) <= UBSizeBytes);
-    set_flags<PIPE_MTE3, PIPE_MTE2, 2>();
+    constexpr uint32_t kWidth = 3072, kStages = 8;
+    constexpr ub_ptr<bfloat16_t> a(1, kWidth), b(1, kWidth, a.offset(kStages));
+    constexpr ub_ptr<gate_t> gate(1, 32 / sizeof(gate_t), b.offset(kStages));
+    static_assert(gate.offset(kStages) <= UBSizeBytes);
+    set_flags<PIPE_MTE3, PIPE_MTE2, kStages>();
     uint32_t slot = 0;
-    for (uint32_t row = block_idx; row < rows; row += num_cores, slot ^= 1) {
+    for (uint32_t row = block_idx; row < rows; row += num_cores, slot = (slot + 1) % kStages) {
         const auto event = static_cast<event_t>(slot);
         const uint32_t offset = row * kWidth;
         asc_sync_wait(PIPE_MTE3, PIPE_MTE2, event);
@@ -88,7 +88,7 @@ __aicore__ inline void m2_shared_sum_rows(__gm__ bfloat16_t* routed, __gm__ bflo
         copy_ub_to_gm(routed + offset, a[slot], 1, kWidth, kWidth * sizeof(bfloat16_t));
         asc_sync_notify(PIPE_MTE3, PIPE_MTE2, event);
     }
-    wait_flags<PIPE_MTE3, PIPE_MTE2, 2>();
+    wait_flags<PIPE_MTE3, PIPE_MTE2, kStages>();
 }
 
 template <typename gate_t>

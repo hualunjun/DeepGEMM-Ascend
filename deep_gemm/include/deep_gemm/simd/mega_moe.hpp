@@ -111,33 +111,48 @@ __simd_vf__ inline void vf_init_situglu(__ubuf__ float* table, float gate_beta, 
     asc_mem_bar(VST_VLD);
 }
 
+// Compute both sets of 64 gather indices together in the original BF16 encoding.
 template <bool kGate>
-__simd_callee__ inline void lookup_situglu(vector_float& x, __ubuf__ float* table, vector_bool mask) {
-    vector_uint32_t index, sign;
-    vector_float mag, small, value;
-    vector_bool tiny, exceptional;
-    vector_uint32_t nan_index;
-    asc_abs(mag, x, mask);
-    asc_shiftright_scalar(index, reinterpret_cast<vector_uint32_t&>(mag), 16, mask);
-    asc_shiftright_scalar(sign, reinterpret_cast<vector_uint32_t&>(x), 31, mask);
-    asc_mul_scalar(sign, sign, kActSpan, mask);
-    asc_lt_scalar(tiny, index, kActFirst, mask);
-    // At and above 128 both factors saturate. Keep NaNs distinct from infinity.
-    asc_ge_scalar(exceptional, index, 0x7f81u, mask);
-    asc_duplicate_scalar(nan_index, kActLimit);
-    asc_min_scalar(index, index, kActLimit - 1, mask);
+__simd_callee__ inline void lookup_situglu_pair(vector_bfloat16_t bits, vector_float& a, vector_float& b,
+                                                __ubuf__ float* table) {
+    const auto mask = asc_create_mask_b16(PAT_ALL);
+    const auto all = asc_create_mask_b32(PAT_ALL);
+    vector_uint16_t index, zero, abs_mask, nan_index, negative_index;
+    vector_bool negative, exceptional;
+    asc_duplicate_scalar(zero, uint16_t(0));
+    asc_duplicate_scalar(abs_mask, uint16_t(0x7fff));
+    asc_duplicate_scalar(nan_index, uint16_t(kActLimit));
+    auto& raw = reinterpret_cast<vector_uint16_t&>(bits);
+    asc_ge_scalar(negative, raw, uint16_t(0x8000), mask);
+    asc_and(index, raw, abs_mask, mask);
+    asc_ge_scalar(exceptional, index, uint16_t(0x7f81), mask);
+    asc_min_scalar(index, index, uint16_t(kActLimit - 1), mask);
     asc_select(index, nan_index, index, exceptional);
-    asc_max_scalar(index, index, kActFirst, mask);
-    asc_add_scalar(reinterpret_cast<vector_int32_t&>(index), reinterpret_cast<vector_int32_t&>(index), -int32_t(kActFirst), mask);
-    asc_add(index, index, sign, mask);
-    asc_gather(value, table + (kGate ? 0 : kActSize), index, mask);
-    // Below 2^-27 the polynomial rounds to its argument and sigmoid to
-    // 0.5. Keep both FP32 multiplies, including their rounding.
-    asc_mul_scalar(small, x, 0.1f, mask);
-    asc_mul_scalar(small, small, 10.0f, mask);
-    if constexpr (kGate)
-        asc_mul_scalar(small, small, 0.5f, mask);
-    asc_select(x, small, value, tiny);
+    asc_max_scalar(index, index, uint16_t(kActFirst), mask);
+    asc_add_scalar(negative_index, index, uint16_t(kActSpan - kActFirst), mask);
+    asc_add_scalar(index, index, uint16_t(-kActFirst), mask);
+    asc_select(index, negative_index, index, negative);
+
+    vector_uint32_t idx[2];
+    asc_intlv(reinterpret_cast<vector_uint16_t&>(idx[0]), reinterpret_cast<vector_uint16_t&>(idx[1]), index, zero);
+    vector_float x[2], result[2];
+    asc_intlv(reinterpret_cast<vector_uint16_t&>(x[0]), reinterpret_cast<vector_uint16_t&>(x[1]), zero, raw);
+    #pragma unroll
+    for (uint32_t i = 0; i < 2; ++i) {
+        vector_float sample, mag, small;
+        vector_bool tiny;
+        asc_gather(sample, table + (kGate ? 0 : kActSize), idx[i], all);
+        asc_abs(mag, x[i], all);
+        asc_lt_scalar(tiny, reinterpret_cast<vector_uint32_t&>(mag), kActFirst << 16, all);
+        // Preserve the two FP32 roundings for tiny inputs and signed zero.
+        asc_mul_scalar(small, x[i], 0.1f, all);
+        asc_mul_scalar(small, small, 10.0f, all);
+        if constexpr (kGate)
+            asc_mul_scalar(small, small, 0.5f, all);
+        asc_select(result[i], small, sample, tiny);
+    }
+    a = result[0];
+    b = result[1];
 }
 
 // Linear1 epilogue: gated activation, route weighting and MX quantization
@@ -177,10 +192,15 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
             vector_bfloat16_t gate_bf16, up_bf16;
             asc_loadalign_postupdate(gate_bf16, gate_ptr, layout::BLOCK_N);
             asc_loadalign_postupdate(up_bf16, up_ptr, layout::BLOCK_N);
-            asc_intlv(reinterpret_cast<vector_bfloat16_t&>(gate[pair_idx]),
-                      reinterpret_cast<vector_bfloat16_t&>(gate[pair_idx + 1]), zero_bf16, gate_bf16);
-            asc_intlv(reinterpret_cast<vector_bfloat16_t&>(up[pair_idx]),
-                      reinterpret_cast<vector_bfloat16_t&>(up[pair_idx + 1]), zero_bf16, up_bf16);
+            if constexpr (kLookup) {
+                lookup_situglu_pair<true>(gate_bf16, gate[pair_idx], gate[pair_idx + 1], table);
+                lookup_situglu_pair<false>(up_bf16, up[pair_idx], up[pair_idx + 1], table);
+            } else {
+                asc_intlv(reinterpret_cast<vector_bfloat16_t&>(gate[pair_idx]),
+                          reinterpret_cast<vector_bfloat16_t&>(gate[pair_idx + 1]), zero_bf16, gate_bf16);
+                asc_intlv(reinterpret_cast<vector_bfloat16_t&>(up[pair_idx]),
+                          reinterpret_cast<vector_bfloat16_t&>(up[pair_idx + 1]), zero_bf16, up_bf16);
+            }
         }
 
         // Load route weights; odd tails use the allocated padding row
@@ -193,8 +213,6 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
         if constexpr (kLookup) {
             #pragma unroll
             for (uint32_t i = 0; i < kNumPairs; ++i) {
-                lookup_situglu<true>(gate[i], table, pair_mask_b32);
-                lookup_situglu<false>(up[i], table, pair_mask_b32);
                 asc_mul(value[i], gate[i], up[i], pair_mask_b32);
                 if constexpr (kApplyRouteWeight)
                     asc_mul(value[i], value[i], route_weight[i / kNumPairsPerRow], pair_mask_b32);

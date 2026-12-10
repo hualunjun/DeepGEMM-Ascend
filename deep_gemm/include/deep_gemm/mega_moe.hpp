@@ -957,8 +957,8 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
     const uint32_t num_shared_m_blocks = kHasSharedExperts ? ceil_div(num_tokens, BLOCK_M) : 0;
 
     static_assert(not kAiv0 or kSplitEpilogue);
-    const bool use_lookup = kCanLookup and gate_beta == 10.0f and up_beta == 10.0f;
-    if (use_lookup)
+    const bool custom_betas = kSiTUGLU and (gate_beta != 10.0f or up_beta != 10.0f);
+    if (kCanLookup and not custom_betas)
         vf_init_situglu(ub_table.ptr(), gate_beta, up_beta);
     if constexpr (kAiv0) {
         notify_intra_block<PIPE_MTE3, 0, kNumEpilogueStages>(kLinear1Empty0);
@@ -1230,17 +1230,17 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
             const auto activate = [&]<bool kShared>() __aicore__ {
                 constexpr bool kFP4 = kShared ? kConfig.shared_l2_fp4() : kConfig.linear2_fp4;
                 auto route = kShared ? nullptr : ub_route_weights.ptr();
-                if constexpr (kCanLookup) {
-                    if (use_lookup) {
-                        vf_swiglu_quant<not kShared, STORE_BLOCK_M, kFP4, kSiTUGLU, true>(
+                if constexpr (kSiTUGLU) {
+                    if (custom_betas) {
+                        vf_swiglu_quant<not kShared, STORE_BLOCK_M, kFP4, kSiTUGLU, false, true>(
                             ub_input, ub_output, ub_output_sf_ptr, route, stage_valid_m, activation_clamp,
-                            gate_beta, up_beta, ub_table.ptr());
+                            gate_beta, up_beta, nullptr);
                         return;
                     }
                 }
-                vf_swiglu_quant<not kShared, STORE_BLOCK_M, kFP4, kSiTUGLU>(
+                vf_swiglu_quant<not kShared, STORE_BLOCK_M, kFP4, kSiTUGLU, kCanLookup>(
                     ub_input, ub_output, ub_output_sf_ptr, route, stage_valid_m, activation_clamp,
-                    gate_beta, up_beta, nullptr);
+                    gate_beta, up_beta, kCanLookup ? ub_table.ptr() : nullptr);
             };
             if (is_shared)
                 activate.template operator()<true>();

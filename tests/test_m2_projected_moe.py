@@ -21,19 +21,20 @@ def quantize_activation(act):
     return data, packed
 
 
-def shared_reference(x, w1, w2):
+def shared_reference(x, w1, w2, betas=(10., 10.)):
     gate, up = linear(quantize(x), w1).float().chunk(2, dim=1)
-    act = (10 * (gate / 10).tanh()) * gate.sigmoid() * (10 * (up / 10).tanh())
+    gate_beta, up_beta = betas
+    act = (gate_beta * (gate / gate_beta).tanh()) * gate.sigmoid() * (up_beta * (up / up_beta).tanh())
     return linear(quantize_activation(act), w2)
 
 
-def expand_experts(rank, raw, latent, ids, prob):
+def expand_experts(rank, raw, latent, ids, prob, betas=(10., 10.)):
     # The fast reference reuses MegaMoE's activation and can hide rounding
     # differences shared by both templates. Keep all 12 routes of each row.
     parts = []
     for start in range(0, len(latent), 2048):
         rows = torch.arange(start, min(start + 2048, len(latent)), device=latent.device)
-        parts.append(routed_reference(rank, raw, latent, ids, prob, (10., 10.), rows).clone())
+        parts.append(routed_reference(rank, raw, latent, ids, prob, betas, rows).clone())
     return torch.cat(parts)
 
 
@@ -147,6 +148,7 @@ def run(args):
             check_fused_input_quantization()
     capacity = max(CAPACITY, max(args.sizes))
     shape = (dist.group.WORLD, EXPERTS, capacity, TOPK, HIDDEN, INTERMEDIATE)
+    betas = tuple(args.betas)
     fused = dg.SymmBuffer(*shape, num_shared_experts=1, mma_type=W8A8, activation='situglu', m2_projected=True)
     base = dg.SymmBuffer(*shape, mma_type=W8A8, activation='situglu', base=fused) if args.task == 'precision' else None
     # The per-expert reference gathers identical row ranges on every rank.
@@ -203,16 +205,16 @@ def run(args):
                         base.x[:m].copy_(values)
                         base.x_sf[:m].copy_(scales)
                     routed_gold = torch.empty_like(latent)
-                    dg.fp8_fp4_mega_moe(routed_gold, *routed, base, low_latency=False)
+                    dg.fp8_fp4_mega_moe(routed_gold, *routed, base, low_latency=False, situglu_betas=betas)
                     ref = x
                     expanded_ref = None
                     if m:
                         projected_gold = (routed_gold @ reference_up.T if args.bf16_up else
                                           linear(quantize(routed_gold), reference_up))
-                        shared_gold = shared_reference(x, *shared_raw).float() * weight
+                        shared_gold = shared_reference(x, *shared_raw, betas).float() * weight
                         ref = (projected_gold.float() + shared_gold).bfloat16()
                         if expand and variant == 'both':
-                            independent = expand_experts(rank, raw, latent, routes, prob)
+                            independent = expand_experts(rank, raw, latent, routes, prob, betas)
                             routed_errors = check(routed_gold, independent)
                             expanded_ref = ((independent @ reference_up.T).float() + shared_gold).bfloat16()
                     expected = routes.cpu().flatten()
@@ -223,11 +225,12 @@ def run(args):
                 if case_m > CAPACITY:  # Low latency has 4096 source slots per expert.
                     modes = (False,)
                 for low in modes:
-                    def op(stats=None, input_stream=shared_stream):
+                    def op(stats=None, input_stream=shared_stream, bounds=betas, use_low=low):
                         return dg.m2_mega_moe(x, routes, gates, down, up, *routed, *shared, fused,
-                                              low_latency=low, cumulative_local_expert_recv_stats=stats,
+                                              situglu_betas=bounds,
+                                              low_latency=use_low, cumulative_local_expert_recv_stats=stats,
                                               shared_input_stream=input_stream, fused_input_prepare=args.fused_inputs)
-                    row = dict(m=m, low=low, seed=seed, variant=variant,
+                    row = dict(m=m, low=low, seed=seed, variant=variant, betas=betas,
                                up_dtype='bf16' if args.bf16_up else 'mxfp8')
                     if args.mixed_decode:
                         row['case_m'] = case_m
@@ -256,17 +259,27 @@ def run(args):
                             assert max(row['routed_errors'] + row['expanded_errors']) < 5e-6, row
                 if (args.task == 'precision' and seed == 127 and case_m == 64 and
                         not (args.uneven or args.mixed_decode) and variant == 'both' and args.bf16_up):
-                    # Only beta=(10, 10) can use the M2 activation tables. Compare
-                    # each single-beta override with the generic decode path.
-                    for betas in ((7., 10.), (10., 5.)):
+                    # Exercise overrides on the same live buffer, including both
+                    # single-beta fallbacks from the SiTUGLU lookup table.
+                    for bounds in ((7., 10.), (10., 5.)):
                         def core(low):
                             out = torch.empty_like(latent)
                             sh = dg.fp8_fp4_mega_moe(out, *routed, fused, *shared, low_latency=low,
-                                                     situglu_betas=betas)
+                                                     situglu_betas=bounds)
                             return out, sh.clone()
                         ref_core = core(True)
                         actual_core = core(False)
-                        assert all(torch.equal(a, b) for a, b in zip(ref_core, actual_core)), (rank, betas)
+                        assert all(torch.equal(a, b) for a, b in zip(ref_core, actual_core)), (rank, bounds)
+                        projected = torch.nn.functional.linear(ref_core[0], up)
+                        expected = torch.addcmul(projected.float(), ref_core[1].float(), gates[:, 12:13]).bfloat16()
+                        for use_low in (True, False):
+                            assert torch.equal(op(bounds=bounds, use_low=use_low), expected), (rank, use_low, bounds)
+                    assert torch.equal(op(), first)
+                    if betas == (10., 10.):
+                        default = dg.m2_mega_moe(x, routes, gates, down, up, *routed, *shared, fused,
+                                                 low_latency=low, fused_input_prepare=args.fused_inputs,
+                                                 shared_input_stream=shared_stream)
+                        assert torch.equal(default, first), (rank, 'default SiTUGLU bounds')
                 if (args.task == 'precision' and seed == 127 and case_m == 64 and
                         not (args.uneven or args.mixed_decode) and variant == 'both'):
                     # Gate values are runtime graph inputs; a replay must observe column 13.
@@ -296,6 +309,7 @@ if __name__ == '__main__':
     parser.add_argument('--task', choices=('precision', 'perf'), required=True)
     parser.add_argument('--sizes', type=int, nargs='+', default=SIZES)
     parser.add_argument('--seeds', type=int, nargs='+', default=[127, 542])
+    parser.add_argument('--betas', type=float, nargs=2, default=(10., 10.), metavar=('GATE', 'UP'))
     up_options = parser.add_mutually_exclusive_group()
     up_options.add_argument('--bf16-up', action='store_true', help='project the BF16 combine output directly')
     up_options.add_argument('--prepack-up', action='store_true', help='prepare fixed MXFP8 up-projection scales before capture')

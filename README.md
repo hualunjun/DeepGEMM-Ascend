@@ -174,6 +174,33 @@ Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked 
 | 384 | 7168 | 3072 | 4096 | 4600.7 | 823.4 | 531.3 | 100.6 |
 | 384 | 7168 | 3072 | 16384 | 17904.2 | 846.3 | 269.3 | 103.3 |
 
+#### M2 projected MegaMoE SiTUGLU parameters
+
+Create the projected buffer with `m2_projected=True` and `activation="situglu"`.
+Pass `situglu_betas=(gate_beta, up_beta)` to set the two positive, finite FP32 bounds
+for both routed and shared experts. The default is `(10.0, 10.0)`.
+Each branch uses `beta * tanh(x / beta)`. The gate branch also multiplies
+by `sigmoid(gate)` before the two branches are multiplied together.
+
+```python
+y = deep_gemm.m2_mega_moe(
+    x, topk_ids, gates, down_projection, up_projection,
+    l1_weights, l2_weights, shared_l1_weights, shared_l2_weights, sym_buffer,
+    situglu_betas=(7.0, 5.0), fused_input_prepare=True,
+)
+```
+
+Use the same pair on all EP ranks. Recapture the NPU graph when changing the pair.
+The optimized SiTUGLU lookup path requires both values to be 10. Other pairs
+use direct computation with a correction for FP32 division rounding.
+
+To check a custom pair against the per-expert reference on EP8, run
+
+```bash
+torchrun --standalone --nproc-per-node=8 tests/test_m2_projected_moe.py \
+    --task precision --bf16-up --fused-inputs --betas 7 5 --sizes 1 64 512 4096 4097
+```
+
 ### HC Prenorm GEMM
 
 Prenorm GEMM for the DeepSeek mHC (Manifold-Constrained Hyper-Connections) module, which nearly saturates the HBM write bandwidth.

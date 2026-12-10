@@ -37,14 +37,24 @@ __simd_vf__ inline void vf_cast_fp4_to_fp8_scaled(__ubuf__ uint8_t* src, __ubuf_
 
 // Match the Ascend FP32 tanh used in the M2 reference. Near zero an odd
 // polynomial avoids cancellation. Above the split, tanh(a) = 1 - 2/(1+exp(2a)).
+template <bool kCustomBetas = false>
 __simd_callee__ inline void scaled_tanh(vector_float& x, float beta, vector_bool mask) {
     vector_float z, magnitude, square, polynomial, tail, one;
-    vector_uint32_t sign_mask, sign;
-    vector_bool small, below_saturation;
+    vector_bool small, below_saturation, negative;
     // A rounded reciprocal can cross an E4M3 midpoint after route weighting.
     vector_float divisor;
     asc_duplicate_scalar(divisor, beta);
     asc_div(z, x, divisor, mask);
+    if constexpr (kCustomBetas) {
+        // For some betas (e.g. 7), vector division can miss by one ULP.
+        // Recover the remainder before applying tanh and rounding to FP8.
+        vector_float negative_divisor, remainder = x;
+        asc_mul_scalar(negative_divisor, divisor, -1.0f, mask);
+        asc_mula(remainder, z, negative_divisor, mask);
+        asc_div(remainder, remainder, divisor, mask);
+        asc_add(z, z, remainder, mask);
+    }
+    asc_lt_scalar(negative, reinterpret_cast<vector_int32_t&>(x), 0, mask);
     asc_abs(magnitude, z, mask);
     asc_mul(square, magnitude, magnitude, mask);
     asc_mul_scalar(polynomial, square, 0.0157396831f, mask);
@@ -71,9 +81,8 @@ __simd_callee__ inline void scaled_tanh(vector_float& x, float beta, vector_bool
     asc_select(tail, tail, one, below_saturation);
     asc_lt_scalar(small, magnitude, 0.6f, mask);
     asc_select(tail, polynomial, tail, small);
-    asc_duplicate_scalar(sign_mask, 0x80000000u);
-    asc_and(sign, reinterpret_cast<vector_uint32_t&>(z), sign_mask, mask);
-    asc_or(reinterpret_cast<vector_uint32_t&>(tail), reinterpret_cast<vector_uint32_t&>(tail), sign, mask);
+    asc_mul_scalar(one, tail, -1.0f, mask);
+    asc_select(tail, one, tail, negative);
     asc_mul_scalar(x, tail, beta, mask);
 }
 
@@ -164,12 +173,15 @@ __simd_callee__ inline void lookup_situglu_pair(vector_bfloat16_t bits, vector_f
 }
 
 // Linear1 epilogue: gated activation, route weighting and MX quantization
-template <bool kApplyRouteWeight, uint32_t STORE_BLOCK_M, bool kNativeFP4 = false, bool kSiTUGLU = false, bool kLookup = false>
+template <bool kApplyRouteWeight, uint32_t STORE_BLOCK_M, bool kNativeFP4 = false, bool kSiTUGLU = false,
+          bool kLookup = false, bool kCustomBetas = false>
 __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ float8_e4m3_t* output,
                                         __ubuf__ int16_t* output_sf, __ubuf__ float* route_weights,
                                         uint32_t valid_m, float activation_clamp, float gate_beta, float up_beta, __ubuf__ float* table) {
     static_assert(not kLookup or (kSiTUGLU and not kNativeFP4));
-    constexpr uint32_t kNumRowsPerIteration = 2;
+    static_assert(not kCustomBetas or (kSiTUGLU and not kLookup));
+    // The division correction needs extra registers. Keep two rows on the default path.
+    constexpr uint32_t kNumRowsPerIteration = kCustomBetas ? 1 : 2;
     constexpr uint32_t kNumPairsPerRow = (layout::BLOCK_N / 2) / MX_SF_DIVISOR;
     constexpr uint32_t kNumPairs = kNumRowsPerIteration * kNumPairsPerRow;
     static_assert(layout::BLOCK_N == 256);
@@ -214,8 +226,9 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
         // Load route weights; odd tails use the allocated padding row
         vector_float route_weight[kNumRowsPerIteration];
         if constexpr (kApplyRouteWeight) {
-            asc_loadalign_brc_postupdate(route_weight[0], route_weights, 1);
-            asc_loadalign_brc_postupdate(route_weight[1], route_weights, 1);
+            #pragma unroll
+            for (uint32_t i = 0; i < kNumRowsPerIteration; ++i)
+                asc_loadalign_brc_postupdate(route_weight[i], route_weights, 1);
         }
 
         if constexpr (kLookup) {
@@ -241,8 +254,8 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
             #pragma unroll
             for (uint32_t pair_idx = 0; pair_idx < kNumPairs; ++ pair_idx) {
                 if constexpr (kSiTUGLU) {
-                    scaled_tanh(gate[pair_idx], gate_beta, pair_mask_b32);
-                    scaled_tanh(up[pair_idx], up_beta, pair_mask_b32);
+                    scaled_tanh<kCustomBetas>(gate[pair_idx], gate_beta, pair_mask_b32);
+                    scaled_tanh<kCustomBetas>(up[pair_idx], up_beta, pair_mask_b32);
                 }
                 asc_add_scalar(value[pair_idx], value[pair_idx], 1.0f, pair_mask_b32);
                 if constexpr (kSiTUGLU) {

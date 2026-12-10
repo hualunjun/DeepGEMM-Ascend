@@ -188,8 +188,10 @@ def run(args):
             token_gen = torch.Generator().manual_seed(17 * seed + rank + m)
             x = torch.randn(m, 3072, generator=token_gen, dtype=torch.bfloat16).npu()
             if args.task == 'precision':
-                # Switch between mixed, shared-only and routed-only on one live allocation.
-                variants = ['both', 'shared_only', 'routed_only'] if case_m <= 64 else ['both']
+                # Exercise the decode helper with no routed work, on both sides
+                # of the peer-return boundary and with multiple shared blocks.
+                check_empty = case_m <= 65 or case_m in (128, 129, 512)
+                variants = ['both', 'shared_only', 'routed_only'] if check_empty else ['both']
             else:
                 variants = ['both']
             for variant in variants:
@@ -257,7 +259,7 @@ def run(args):
                         assert max(row['errors']) < 5e-6, row
                         if expanded_ref is not None:
                             assert max(row['routed_errors'] + row['expanded_errors']) < 5e-6, row
-                if (args.task == 'precision' and seed == 127 and case_m == 64 and
+                if (args.task == 'precision' and seed == 127 and case_m in (64, 128, 512) and
                         not (args.uneven or args.mixed_decode) and variant == 'both' and args.bf16_up):
                     # Exercise overrides on the same live buffer, including both
                     # single-beta fallbacks from the SiTUGLU lookup table.
@@ -280,7 +282,7 @@ def run(args):
                                                  low_latency=low, fused_input_prepare=args.fused_inputs,
                                                  shared_input_stream=shared_stream)
                         assert torch.equal(default, first), (rank, 'default SiTUGLU bounds')
-                if (args.task == 'precision' and seed == 127 and case_m == 64 and
+                if (args.task == 'precision' and seed == 127 and case_m in (64, 128, 512) and
                         not (args.uneven or args.mixed_decode) and variant == 'both'):
                     # Gate values are runtime graph inputs; a replay must observe column 13.
                     graph = torch.npu.NPUGraph()

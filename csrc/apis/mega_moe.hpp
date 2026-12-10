@@ -421,20 +421,23 @@ static void m2_prepare_inputs(const torch::Tensor& x, const torch::Tensor& down,
             dst_weights.copy_(gates.narrow(1, 0, 12));
         }
     }
+    const bool prefill = rows >= 4096;
     const auto code = std::format(R"(
-#include <deep_gemm/m2_prepare.hpp>
+#include <deep_gemm/{}>
 {}namespace deep_gemm {{
 static void __instantiate() {{
     auto p = reinterpret_cast<void*>(&bf16_gemm_impl<Major::K, Major::MN, 0, 1536, 3072,
         {}, 2, 2, 2, {},
         asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
         false, GemmType::Normal, bfloat16_t, epilogue::operators::Identity, 16,
-        true, false, false, {}m2_prepare::PrepareInputs<{}>>);
+        true, false, false, {}m2_prepare::{}>);
 }}
 }}
-)", route_task.empty() ? "" : "#include <deep_gemm/m2_routes.hpp>\n",
-        rows >= 4096 ? "128, 256, 256, 128, 128, 128" : "128, 64, 512, 128, 64, 128",
-        cores, route_task, rows >= 32);
+)", prefill ? "m2_prepare_prefill.hpp" : "m2_prepare.hpp",
+        route_task.empty() ? "" : "#include <deep_gemm/m2_routes.hpp>\n",
+        prefill ? "256, 256, 256, 128, 128, 128" : "128, 64, 512, 128, 64, 128",
+        cores, route_task, prefill ? "PreparePrefillInputs" :
+                           (rows >= 32 ? "PrepareInputs<true>" : "PrepareInputs<false>"));
     // Allow the vector quantizer's scalar spills without changing other JIT kernels.
     const deep_jit::Ascend::CompilerOptions options{.extra_bisheng_flags = {"-mllvm", "-cce-vf-stack-size=1024"}};
     if (runtime->get_dry_run()) {

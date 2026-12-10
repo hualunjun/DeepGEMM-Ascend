@@ -41,18 +41,24 @@ __simd_callee__ inline void scaled_tanh(vector_float& x, float beta, vector_bool
     vector_float z, magnitude, square, polynomial, tail, one;
     vector_uint32_t sign_mask, sign;
     vector_bool small, below_saturation;
-    asc_mul_scalar(z, x, 1.0f / beta, mask);
+    // A rounded reciprocal can cross an E4M3 midpoint after route weighting.
+    vector_float divisor;
+    asc_duplicate_scalar(divisor, beta);
+    asc_div(z, x, divisor, mask);
     asc_abs(magnitude, z, mask);
     asc_mul(square, magnitude, magnitude, mask);
     asc_mul_scalar(polynomial, square, 0.0157396831f, mask);
     asc_add_scalar(polynomial, polynomial, -0.0523039624f, mask);
     asc_mul(polynomial, polynomial, square, mask);
     asc_add_scalar(polynomial, polynomial, 0.133152977f, mask);
-    asc_mul(polynomial, polynomial, square, mask);
-    asc_add_scalar(polynomial, polynomial, -0.333327681f, mask);
-    asc_mul(polynomial, polynomial, square, mask);
-    asc_mul(polynomial, polynomial, magnitude, mask);
-    asc_add(polynomial, polynomial, magnitude, mask);
+    // Fuse the last Horner step and the odd correction to match the
+    // reference rounding without extending the live ranges of all coefficients.
+    vector_float c1;
+    asc_duplicate_scalar(c1, -0.333327681f);
+    asc_mula(c1, polynomial, square, mask);
+    asc_mul(c1, c1, square, mask);
+    polynomial = magnitude;
+    asc_mula(polynomial, c1, magnitude, mask);
 
     asc_duplicate_scalar(one, 1.0f);
     asc_mul_scalar(tail, magnitude, 2.0f, mask);
@@ -145,7 +151,9 @@ __simd_callee__ inline void lookup_situglu_pair(vector_bfloat16_t bits, vector_f
         asc_abs(mag, x[i], all);
         asc_lt_scalar(tiny, reinterpret_cast<vector_uint32_t&>(mag), kActFirst << 16, all);
         // Preserve the two FP32 roundings for tiny inputs and signed zero.
-        asc_mul_scalar(small, x[i], 0.1f, all);
+        vector_float ten;
+        asc_duplicate_scalar(ten, 10.0f);
+        asc_div(small, x[i], ten, all);
         asc_mul_scalar(small, small, 10.0f, all);
         if constexpr (kGate)
             asc_mul_scalar(small, small, 0.5f, all);

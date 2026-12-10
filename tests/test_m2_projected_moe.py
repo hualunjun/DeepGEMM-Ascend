@@ -9,7 +9,8 @@ import torch.distributed as dist
 
 import deep_gemm as dg
 from test_m2_routed_moe import (CAPACITY, EXPERTS, HIDDEN, INTERMEDIATE, SIZES, TOPK, W8A8,
-                                align, ceil_to_ue8m0, graph_samples, inputs, linear, quantize, weights)
+                                align, ceil_to_ue8m0, graph_samples, inputs, linear, quantize,
+                                reference as routed_reference, weights)
 
 
 def quantize_activation(act):
@@ -24,6 +25,16 @@ def shared_reference(x, w1, w2):
     gate, up = linear(quantize(x), w1).float().chunk(2, dim=1)
     act = (10 * (gate / 10).tanh()) * gate.sigmoid() * (10 * (up / 10).tanh())
     return linear(quantize_activation(act), w2)
+
+
+def expand_experts(rank, raw, latent, ids, prob):
+    # The fast reference reuses MegaMoE's activation and can hide rounding
+    # differences shared by both templates. Keep all 12 routes of each row.
+    parts = []
+    for start in range(0, len(latent), 2048):
+        rows = torch.arange(start, min(start + 2048, len(latent)), device=latent.device)
+        parts.append(routed_reference(rank, raw, latent, ids, prob, (10., 10.), rows).clone())
+    return torch.cat(parts)
 
 
 def check(actual, ref):
@@ -123,10 +134,16 @@ def run(args):
             check_bf16_output_projection(4097)  # Prefill with an incomplete final MAD tile.
         if args.fused_inputs:
             check_fused_input_quantization()
-    shape = (dist.group.WORLD, EXPERTS, CAPACITY, TOPK, HIDDEN, INTERMEDIATE)
+    capacity = max(CAPACITY, max(args.sizes))
+    shape = (dist.group.WORLD, EXPERTS, capacity, TOPK, HIDDEN, INTERMEDIATE)
     fused = dg.SymmBuffer(*shape, num_shared_experts=1, mma_type=W8A8, activation='situglu', m2_projected=True)
     base = dg.SymmBuffer(*shape, mma_type=W8A8, activation='situglu', base=fused) if args.task == 'precision' else None
-    routed = dg.transform_weights_for_mega_moe(*weights(rank, False), mma_type=W8A8)
+    # The per-expert reference gathers identical row ranges on every rank.
+    expand = args.task == 'precision' and args.bf16_up and not (args.uneven or args.mixed_decode)
+    raw = weights(rank, False)
+    routed = dg.transform_weights_for_mega_moe(*raw, mma_type=W8A8)
+    if not expand:
+        del raw
     gen = torch.Generator(device='npu').manual_seed(2293)
 
     def matrix(n, k, scale):
@@ -177,16 +194,24 @@ def run(args):
                     routed_gold = torch.empty_like(latent)
                     dg.fp8_fp4_mega_moe(routed_gold, *routed, base, low_latency=False)
                     ref = x
+                    expanded_ref = None
                     if m:
                         projected_gold = (routed_gold @ reference_up.T if args.bf16_up else
                                           linear(quantize(routed_gold), reference_up))
-                        ref = (projected_gold.float() +
-                               shared_reference(x, *shared_raw).float() * weight).bfloat16()
+                        shared_gold = shared_reference(x, *shared_raw).float() * weight
+                        ref = (projected_gold.float() + shared_gold).bfloat16()
+                        if expand and variant == 'both':
+                            independent = expand_experts(rank, raw, latent, routes, prob)
+                            routed_errors = check(routed_gold, independent)
+                            expanded_ref = ((independent @ reference_up.T).float() + shared_gold).bfloat16()
                     expected = routes.cpu().flatten()
                     counts = expected[expected >= 0].bincount(minlength=EXPERTS).int().npu()
                     dist.all_reduce(counts)
                     first = None
-                for low in ((False, True) if seed % 2 else (True, False)):
+                modes = (False, True) if seed % 2 else (True, False)
+                if case_m > CAPACITY:  # Low latency has 4096 source slots per expert.
+                    modes = (False,)
+                for low in modes:
                     def op(stats=None, input_stream=shared_stream):
                         return dg.m2_mega_moe(x, routes, gates, down, up, *routed, *shared, fused,
                                               low_latency=low, cumulative_local_expert_recv_stats=stats,
@@ -206,6 +231,9 @@ def run(args):
                             assert torch.equal(first, output), (rank, m, 'template mismatch')
                         first = output
                         row['errors'] = check(output, ref)
+                        if expanded_ref is not None:
+                            row['routed_errors'] = routed_errors
+                            row['expanded_errors'] = check(output, expanded_ref)
                     else:
                         row['us'] = graph_samples(op, args.repeats, args.samples)
                     if rank == 0:
@@ -213,6 +241,8 @@ def run(args):
                         print('M2_PROJECTED', json.dumps(row), flush=True)
                     if args.task == 'precision':
                         assert max(row['errors']) < 5e-6, row
+                        if expanded_ref is not None:
+                            assert max(row['routed_errors'] + row['expanded_errors']) < 5e-6, row
                 if (args.task == 'precision' and seed == 127 and case_m == 64 and
                         not (args.uneven or args.mixed_decode) and variant == 'both' and args.bf16_up):
                     # Only beta=(10, 10) can use the M2 activation tables. Compare

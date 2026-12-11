@@ -195,8 +195,9 @@ y = deep_gemm.m2_mega_moe(
 ```
 
 Use the same pair on all EP ranks. Recapture the NPU graph when changing the pair.
-The optimized SiTUGLU lookup path requires both values to be 10. Other pairs
-use direct computation with a correction for FP32 division rounding.
+Projected M2 decode computes SiTUGLU directly for all supported beta pairs.
+The split high-throughput epilogue uses a lookup table when both values are 10.
+Custom pairs use direct computation with a correction for FP32 division rounding.
 
 To check a custom pair against the per-expert reference on EP8, run
 

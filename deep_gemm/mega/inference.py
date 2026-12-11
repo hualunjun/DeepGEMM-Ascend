@@ -268,7 +268,8 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
     a BF16 [3072,1536] weight in output-channel order to project the BF16
     combine result directly. On 32 AI cores with a contiguous ND weight,
     the BF16 path can fuse projection and shared add for 2 to 64 local
-    decode tokens or 4096 to 32768 prefill tokens per rank.
+    decode tokens or 4096 to 32768 prefill tokens per rank. Passing
+    low_latency=True also enables this fusion for 129 to 1023 local tokens.
     For an MXFP8 projection, pass (weight, scales)
     with shapes [3072,1536] and [3072,24]. For fixed MXFP8 weights, prepare
     the scales once when loading the model::
@@ -339,7 +340,7 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
     if fused_input_prepare:
         # Combine can reuse the BF16 down-projection storage once its quantization has finished.
         _C._m2_prepare_inputs(x.contiguous(), down_projection.contiguous(), sym_buffer.x[:m], sym_buffer.x_sf[:m],
-                              sym_buffer.shared_l1_acts[:m], sym_buffer.shared_l1_acts_sf[:m], routed, routes)
+                              sym_buffer.shared_l1_acts[:m], sym_buffer.shared_l1_acts_sf[:m], routed, routes, low_latency is True)
     else:
         latent = x @ down_projection
         _C._dynamic_mx_quant_into(latent, sym_buffer.x[:m], sym_buffer.x_sf[:m], 1)
@@ -354,7 +355,7 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
         # Empty ranks still participate in dispatch and combine above.
         return torch.empty_like(x, memory_format=torch.contiguous_format)
     prefill_sum = 4096 <= m <= 32768 and low_latency is not True
-    decode_sum = 2 <= m <= 64 and low_latency is not False
+    decode_sum = (2 <= m <= 64 and low_latency is not False) or (128 < m < 1024 and low_latency is True)
     if bf16_up and (decode_sum or prefill_sum):
         output = _C._m2_project_and_add_shared(routed, up_projection, shared, gates[:, 12])
         if output is not None:
@@ -368,7 +369,7 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
         _C.fp8_gemm_nt((sym_buffer.x[:m], sym_buffer.x_sf[:m]), up_projection, projected, recipe=(1, 1, 32))
     # The BF16 projection is a fresh tensor. Stream large batches in place
     # to avoid materializing both branches and the result in FP32.
-    if m <= 64 or (bf16_up and (m <= 128 or prefill_sum)):
+    if m <= 64 or (bf16_up and (m <= 128 or prefill_sum or (low_latency is True and m < 1024))):
         _C._m2_shared_sum_(projected, shared, gates[:, 12])
         return projected
     return torch.addcmul(projected.float(), shared.float(), gates[:, 12:13].float()).bfloat16()

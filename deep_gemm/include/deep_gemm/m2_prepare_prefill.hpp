@@ -6,13 +6,14 @@ namespace deep_gemm::m2_prepare {
 
 // Keep the decode task and its JIT instantiations independent of prefill.
 // The derived task adds no arguments to the four-pointer kernel ABI.
-struct PreparePrefillInputs : PrepareInputs<true> {
+template <uint32_t kTransferBytes>
+struct PrepareGroupedInputs : PrepareInputs<true> {
     template <uint32_t kWidth>
     static __aicore__ void quantize_matrix(gm_ptr<bfloat16_t> x, uintptr_t data, uintptr_t sf,
                                           uint32_t rows, uint32_t aiv, uint32_t num_aivs) {
-        // A 48 KiB BF16 transfer spans 8 shared or 16 routed rows. Both
+        // Transfer several adjacent rows together. Both
         // widths preserve MX32 group boundaries and packed scale order.
-        constexpr uint32_t kCols = 48 * 1024 / sizeof(bfloat16_t);
+        constexpr uint32_t kCols = kTransferBytes / sizeof(bfloat16_t);
         static_assert(kCols % kWidth == 0 and kWidth % 256 == 0);
         constexpr uint32_t kRows = kCols / kWidth;
         quantize_input<kCols, kCols>(x, data, sf, rows / kRows, aiv, num_aivs);
@@ -33,6 +34,8 @@ struct PreparePrefillInputs : PrepareInputs<true> {
         quantize_matrix<1536>(projected, routed, routed_sf, rows, aiv, 2 * cores);
     }
 };
+
+using PreparePrefillInputs = PrepareGroupedInputs<48 * 1024>;
 
 static_assert(sizeof(PreparePrefillInputs) == sizeof(PrepareInputs<true>));
 

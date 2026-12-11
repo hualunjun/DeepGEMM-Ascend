@@ -87,11 +87,14 @@ constexpr bool kPipelineM2Combine = kSplitM2Epilogue<kWorkspace, kLowLatency> an
     std::is_same_v<rmsnorm_type, bfloat16_t>;
 
 // AIC and both AIVs replay the same schedule. Throughput alternates
-// Linear1 waves, while decode sends every routed Linear1 tile to AIV0.
+// Linear1 waves. Decode assigns three of four routed waves to AIV0.
 template <bool kAssistDecode>
 __aicore__ inline bool aiv0_owns_gemm(bool is_linear1, bool is_shared, const sched::LinearTaskState& schedule) {
-    if constexpr (kAssistDecode)
-        return is_linear1 and not is_shared;
+    if constexpr (kAssistDecode) {
+        const auto routed = static_cast<uint32_t>(sched::BlockPhase::kLinear1) - 1;
+        const uint32_t wave = schedule.task_base[routed] / kNumAICoresPerDomain;
+        return is_linear1 and not is_shared and (wave & 3u) < 3u;
+    }
     constexpr auto routed = static_cast<uint32_t>(sched::BlockPhase::kLinear1) - 1;
     constexpr auto shared = static_cast<uint32_t>(sched::BlockPhase::kSharedLinear1) - 1;
     const uint32_t wave = (schedule.task_base[routed] + schedule.task_base[shared]) / kNumAICoresPerDomain;
@@ -954,7 +957,7 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
         static_assert(ub_reduce_inputs.addr + kConfig.hidden * (2 * sizeof(rmsnorm_type)) + sizeof(vector_float) <= UBSizeBytes);
     constexpr uint32_t num_push_stages_in_ub = (ub_ready_sentinel.addr - ub_push_token.addr) / ub_push_token.size_per_stage();
     constexpr bool kDecodeLookup = kLowLatency and kConfig.m2_projected and kSiTUGLU;
-    constexpr bool kCanLookup = (kSplitEpilogue and kSiTUGLU) or kDecodeLookup;
+    constexpr bool kCanLookup = kSplitEpilogue and kSiTUGLU;
     // Decode reserves 69 KiB for the two tables below the ready sentinel.
     // Early reduction also needs a 36 KiB Top-12 row, leaving seven return slots.
     constexpr uint32_t kDecodePushStages = kDecodeLookup ? 16u :

@@ -313,7 +313,7 @@ static std::optional<torch::Tensor> m2_project_and_add_shared(const torch::Tenso
                                                              const torch::Tensor& shared, const torch::Tensor& gate) {
     const auto rows = routed.size(0);
     const bool prefill = rows >= 4096 and rows <= 32768;
-    DJ_HOST_ASSERT(routed.dim() == 2 and routed.size(1) == 1536 and ((rows > 0 and rows <= 64) or prefill));
+    DJ_HOST_ASSERT(routed.dim() == 2 and routed.size(1) == 1536 and ((rows > 0 and rows <= 64) or (rows > 128 and rows < 1024) or prefill));
     DJ_HOST_ASSERT(weight.dim() == 2 and weight.size(0) == 3072 and weight.size(1) == 1536);
     DJ_HOST_ASSERT(shared.dim() == 2 and shared.size(0) == rows and shared.size(1) == 3072);
     DJ_HOST_ASSERT(gate.dim() == 1 and gate.size(0) == rows and
@@ -330,19 +330,19 @@ static std::optional<torch::Tensor> m2_project_and_add_shared(const torch::Tenso
         return std::nullopt;
 
     const auto result = torch::empty_like(shared);
-    if (prefill) {
+    if (prefill or rows > 128) {
         const auto code = std::format(R"(
 #include <deep_gemm/m2_prefill_output.hpp>
 namespace deep_gemm {{
 static void __instantiate() {{
     auto p = reinterpret_cast<void*>(&bf16_gemm_impl<Major::K, Major::K, 0, 3072, 1536,
-        256, 256, 256, 128, 128, 128, 2, 2, 2, 32,
+        {}, 2, 2, 2, 32,
         asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM,
         asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, false, GemmType::Normal, bfloat16_t,
         mega_moe::{}, 16>);
 }}
 }}
-)", gate.scalar_type() == at::kFloat ? "SharedGateFP32" : "SharedGateBF16");
+)", prefill ? "256, 256, 256, 128, 128, 128" : "128, 256, 256, 128, 128, 128", gate.scalar_type() == at::kFloat ? "SharedGateFP32" : "SharedGateBF16");
         if (runtime->get_dry_run()) {
             jit->compile_without_load("m2_prefill_output", code);
             return result;
@@ -380,7 +380,7 @@ static void __instantiate() {{
 static void m2_prepare_inputs(const torch::Tensor& x, const torch::Tensor& down, const torch::Tensor& routed,
                               const torch::Tensor& routed_sf, const torch::Tensor& shared, const torch::Tensor& shared_sf,
                               const std::optional<torch::Tensor>& scratch,
-                              const std::optional<std::array<torch::Tensor, 4>>& routes) {
+                              const std::optional<std::array<torch::Tensor, 4>>& routes, bool decode) {
     DJ_HOST_ASSERT(x.dim() == 2 and x.size(1) == 3072 and x.device().type() == c10::DeviceType::PrivateUse1);
     const auto rows = x.size(0);
     const auto check = [&](const torch::Tensor& t, at::ScalarType dtype, int64_t m, int64_t n) {
@@ -422,6 +422,7 @@ static void m2_prepare_inputs(const torch::Tensor& x, const torch::Tensor& down,
         }
     }
     const bool prefill = rows >= 4096;
+    const bool medium = decode and rows >= 384 and rows < 1024;
     const auto code = std::format(R"(
 #include <deep_gemm/{}>
 {}namespace deep_gemm {{
@@ -433,11 +434,11 @@ static void __instantiate() {{
         true, false, false, {}m2_prepare::{}>);
 }}
 }}
-)", prefill ? "m2_prepare_prefill.hpp" : "m2_prepare.hpp",
+)", (prefill or medium) ? "m2_prepare_prefill.hpp" : "m2_prepare.hpp",
         route_task.empty() ? "" : "#include <deep_gemm/m2_routes.hpp>\n",
-        prefill ? "256, 256, 256, 128, 128, 128" : "128, 64, 512, 128, 64, 128",
+        prefill ? "256, 256, 256, 128, 128, 128" : (medium ? "128, 256, 256, 128, 128, 128" : "128, 64, 512, 128, 64, 128"),
         cores, route_task, prefill ? "PreparePrefillInputs" :
-                           (rows >= 32 ? "PrepareInputs<true>" : "PrepareInputs<false>"));
+                           (medium ? "PrepareGroupedInputs<12288>" : (rows >= 32 ? "PrepareInputs<true>" : "PrepareInputs<false>")));
     // Allow the vector quantizer's scalar spills without changing other JIT kernels.
     const deep_jit::Ascend::CompilerOptions options{.extra_bisheng_flags = {"-mllvm", "-cce-vf-stack-size=1024"}};
     if (runtime->get_dry_run()) {
@@ -460,7 +461,7 @@ static void __instantiate() {{
 static void register_apis(py::module_& m) {
     m.def("_m2_prepare_inputs", &m2_prepare_inputs, py::arg("x"), py::arg("down"), py::arg("routed"),
           py::arg("routed_sf"), py::arg("shared"), py::arg("shared_sf"), py::arg("scratch") = py::none(),
-          py::arg("routes") = py::none());
+          py::arg("routes") = py::none(), py::arg("decode") = false);
     m.def("_m2_shared_sum_", &m2_shared_sum_);
     m.def("_m2_project_and_add_shared", &m2_project_and_add_shared);
     m.attr("_mega_moe_block_n") = layout::BLOCK_N;

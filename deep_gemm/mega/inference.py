@@ -31,7 +31,8 @@ class SymmBuffer:
     Use the same mma_type in transform_weights_for_mega_moe.
 
     fp8xfp8+fp8xfp8 takes routed E4M3 weights and E4M3 inputs for both layers.
-    The M2 projected layer uses one shared expert and defaults to SiTUGLU.
+    The M2 projected layer uses one W8A8 shared expert and defaults to SiTUGLU.
+    Select W8A8, W4A8 or W4A4 for both routed layers. M2 prepares both inputs internally.
     Other buffer configurations default to SwiGLU.
 
     Routed input, intermediate and output buffers use separate rings with the same block capacity
@@ -55,6 +56,10 @@ class SymmBuffer:
                  activation: str | None = None,
                  base: 'SymmBuffer | None' = None, *, shared_w8a8: bool = False, m2_projected: bool = False):
         self.linear1_fp4, self.linear2_fp4 = _mma_formats(mma_type)
+        if m2_projected:
+            if self.linear1_fp4 != self.linear2_fp4:
+                raise ValueError('Projected M2 requires the same MMA in both routed layers')
+            shared_w8a8 = self.linear1_fp4
         if activation is None:
             activation = 'situglu' if m2_projected else 'swiglu'
         if activation not in ('situglu', 'swiglu'):
@@ -100,7 +105,7 @@ class SymmBuffer:
         scale algorithms. Select the algorithms used by the model's input quantizer.
         The caller supplies top-k indices and weights before running MegaMoE.
         """
-        if self.handle is None or not (self.linear1_fp4 and self.shared_w8a8 and self.num_shared_experts):
+        if self.m2_projected or self.handle is None or not (self.linear1_fp4 and self.shared_w8a8 and self.num_shared_experts):
             raise ValueError("expected a live FP4-routed buffer with FP8 shared experts")
         if x.ndim != 2 or x.size(1) != self.hidden or x.size(0) > self.num_max_tokens_per_rank:
             raise ValueError("expected input [M, hidden] within the registered token capacity")
@@ -264,7 +269,7 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
                 fused_input_prepare: bool = False, activation: str | None = None,
                 situglu_betas: tuple[float, float] | None = None,
                 cumulative_local_expert_recv_stats: torch.Tensor | None = None) -> torch.Tensor:
-    """Project BF16 tokens, run routed and shared W8A8 experts together, and return BF16 [M,3072].
+    """Project BF16 tokens, run selectable routed experts and a W8A8 shared expert, and return BF16 [M,3072].
 
     down_projection is BF16 [3072,1536] in matmul order. Pass up_projection as
     a BF16 [3072,1536] weight in output-channel order to project the BF16
@@ -280,6 +285,7 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
         up_projection = (w, deep_gemm.transform_sf_into_required_layout(
             sf, 3072, 1536, (1, 1, 32), is_sfa=False))
 
+    Use sym_buffer.mma_type to pack routed weights and 'fp8xfp8+fp8xfp8' for shared weights.
     Transform both expert weight pairs with transform_weights_for_mega_moe before
     calling. gates[:, :12] contain routed probabilities and gates[:, 12] weights
     the local shared output after its second GEMM.
@@ -354,7 +360,7 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
                               sym_buffer.shared_l1_acts[:m], sym_buffer.shared_l1_acts_sf[:m], routed, routes, low_latency is True)
     else:
         latent = x @ down_projection
-        _C._dynamic_mx_quant_into(latent, sym_buffer.x[:m], sym_buffer.x_sf[:m], 1)
+        _C._dynamic_mx_quant_into(latent, sym_buffer.x[:m], sym_buffer.x_sf[:m], 0 if sym_buffer.linear1_fp4 else 1)
         with torch.npu.stream(shared_input_stream) if caller_stream is not None else nullcontext():
             _C._dynamic_mx_quant_into(x.contiguous(), sym_buffer.shared_l1_acts[:m], sym_buffer.shared_l1_acts_sf[:m], 1)
         if caller_stream is not None:
@@ -374,10 +380,12 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
     if bf16_up:
         projected = torch.nn.functional.linear(routed, up_projection)
     else:
-        # Dispatch has retired, so its input storage can hold the quantized combine result.
-        _C._dynamic_mx_quant_into(routed, sym_buffer.x[:m], sym_buffer.x_sf[:m], 1)
+        # Packed FP4 dispatch storage is half the size required by MXFP8 projection.
+        up_input = (torch.empty_like(routed, dtype=torch.float8_e4m3fn)
+                    if sym_buffer.linear1_fp4 else sym_buffer.x[:m])
+        _C._dynamic_mx_quant_into(routed, up_input, sym_buffer.x_sf[:m], 1)
         projected = torch.empty_like(x, memory_format=torch.contiguous_format)
-        _C.fp8_gemm_nt((sym_buffer.x[:m], sym_buffer.x_sf[:m]), up_projection, projected, recipe=(1, 1, 32))
+        _C.fp8_gemm_nt((up_input, sym_buffer.x_sf[:m]), up_projection, projected, recipe=(1, 1, 32))
     # The BF16 projection is a fresh tensor. Stream large batches in place
     # to avoid materializing both branches and the result in FP32.
     if m <= 64 or (bf16_up and (m <= 128 or prefill_sum or (low_latency is True and m < 1024))):

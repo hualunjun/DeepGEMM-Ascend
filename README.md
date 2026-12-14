@@ -178,9 +178,23 @@ Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked 
 | 384 | 7168 | 3072 | 4096 | 4600.7 | 823.4 | 531.3 | 100.6 |
 | 384 | 7168 | 3072 | 16384 | 17904.2 | 846.3 | 269.3 | 103.3 |
 
-#### M2 projected MegaMoE activations
+#### M2 projected MegaMoE precision and activations
 
-Create the projected buffer with `m2_projected=True`. It defaults to SiTUGLU.
+Create the projected buffer with `m2_projected=True` and one shared expert.
+Choose the routed MMA with `mma_type` on both the buffer and the routed weight transform.
+
+| Routed layers | `mma_type` | Routed weight storage | Routed input after down projection |
+| --- | --- | --- | --- |
+| W8A8 | `fp8xfp8+fp8xfp8` | E4M3 | E4M3 |
+| W4A8 | `fp8xfp4+fp8xfp4` | packed E2M1 | E4M3 |
+| W4A4 | `fp4xfp4+fp4xfp4` | packed E2M1 | packed E2M1 |
+
+The shared expert always uses W8A8 on the original 3072 channels. Pack its weights
+with `mma_type="fp8xfp8+fp8xfp8"`. Each FP4 byte holds two K elements, with the
+first in the low nibble. Keep the original MX32 scale pairs for the transform.
+Use BF16 down and up projections for all three modes.
+
+The projected buffer defaults to SiTUGLU.
 Select `activation="swiglu"` on the buffer or on an individual `m2_mega_moe` call
 to compute `silu(gate) * up` for the routed and shared experts. Both activations
 use the same packed weights and workspace. For SiTUGLU,
@@ -198,8 +212,10 @@ y = deep_gemm.m2_mega_moe(
 ```
 
 Use the same activation and beta pair on all EP ranks. Recapture the NPU graph after changing either setting.
-Projected M2 decode computes SiTUGLU directly for all supported beta pairs.
-The split high-throughput epilogue uses a lookup table when both values are 10.
+W8A8 and W4A4 decode compute SiTUGLU directly. On EP8, W4A8 decode
+uses an AIV1 lookup table above 128 local tokens for the default beta pair.
+At a registered capacity of at least 4096, the EP8 throughput template uses
+tables for the default pair in all three modes.
 Custom pairs use direct computation with a correction for FP32 division rounding.
 
 To check a custom pair against the per-expert reference on EP8, run

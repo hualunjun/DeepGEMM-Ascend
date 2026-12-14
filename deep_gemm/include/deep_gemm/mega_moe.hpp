@@ -68,17 +68,21 @@ constexpr PipeEvent<PIPE_V, PIPE_S> kMetadataDone{0};
 constexpr PipeEvent<PIPE_MTE2, PIPE_V> kOffsetsFull{0};
 constexpr IntraBlockEvent<0> kMetadataFull{2};
 
-// M2 uses MXFP8 weights, so AIV0 is free after metadata. The choice must
-// agree across ranks, even when one rank has no local tokens.
+// AIC loads projected W8A8 and native W4A4 weights directly. W4A8 needs
+// AIV0 to expand the packed weights, so it cannot also run the epilogue.
+template <const auto& kWorkspace>
+constexpr bool kM2FreeAIV0 = kWorkspace.config.m2_projected and
+    (kWorkspace.config.routed_w8a8 or kWorkspace.config.linear2_fp4);
+
 template <const auto& kWorkspace, bool kLowLatency>
-constexpr bool kSplitM2Epilogue = not kLowLatency and kWorkspace.config.m2_projected and
+constexpr bool kSplitM2Epilogue = not kLowLatency and kM2FreeAIV0<kWorkspace> and
     kWorkspace.config.num_ranks == 8 and kWorkspace.config.num_max_tokens_per_rank >= 4096;
 
 // After metadata AIV0 can consume routed Linear1 directly. AIV1 keeps
 // dispatch, shared Linear1, Linear2 completion and all return traffic.
 // This is local to a rank and does not change the two-AIV combine protocol.
 template <const auto& kWorkspace, bool kLowLatency, bool kBalanceDecodeRows>
-constexpr bool kAssistM2Decode = kLowLatency and kWorkspace.config.m2_projected and
+constexpr bool kAssistM2Decode = kLowLatency and kM2FreeAIV0<kWorkspace> and
     kWorkspace.config.num_ranks == 8 and not kBalanceDecodeRows;
 
 // Early and final reduction both consume complete BF16 rows on this path.
@@ -464,7 +468,7 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
 }
 
 // AIV0: FP4 weights -> FP8 NZ -> L1B
-template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, bool kOverlapSharedDispatch, bool kShortRoutedK, typename rmsnorm_type>
+template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, bool kOverlapSharedDispatch, bool kShortRoutedK, bool kBalanceDecodeRows, typename rmsnorm_type>
 __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
                                             uint32_t num_tokens, CombineReduceState<kWorkspace>& reduce, uint32_t num_routed_m_blocks,
                                             const layout::Weights& weights, uint32_t core_idx, __gm__ rmsnorm_type* rms_weight, float rms_eps) {
@@ -509,7 +513,7 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
 
     while (true) {
         sched::BlockPhase block_phase;
-        const auto task_idx = sched::take_linear_task<kWorkspace, kLowLatency, kOverlapSharedDispatch>(num_tokens, num_routed_m_blocks, schedule, core_idx, block_phase);
+        const auto task_idx = sched::take_linear_task<kWorkspace, kLowLatency, kOverlapSharedDispatch, kBalanceDecodeRows>(num_tokens, num_routed_m_blocks, schedule, core_idx, block_phase);
         if (block_phase == sched::BlockPhase::kDone)
             break;
 
@@ -965,12 +969,23 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
     constexpr ub_ptr<bfloat16_t> ub_push_token(1, kConfig.hidden, ub_progress_delta.offset(1));
     constexpr ub_ptr<uint64_t> ub_ready_sentinel(1, kDataBlockBytes / sizeof(uint64_t), UBSizeBytes - (kLowLatency ? kDataBlockBytes : 0));
     static_assert(ub_push_token.offset(kNumPushStagesWithEarlyReduce) <= ub_ready_sentinel.addr, "AIV1 push UB overflow");
-    constexpr auto ub_reduce_inputs = make_reduce_buffer<kWorkspace, kRMSNorm, rmsnorm_type>(ub_push_token.offset(kNumPushStagesWithEarlyReduce));
+    // Packed W4A8 keeps AIV0 on dequantization. Reserve space on AIV1
+    // for the two activation tables and shrink only its early reduction chunks.
+    constexpr bool kSingleLookup = not kLowLatency and not kSplitEpilogue and kSiTUGLU and
+        kConfig.m2_projected and not kConfig.routed_w8a8 and not kConfig.linear1_fp4 and
+        kConfig.num_ranks == 8 and kConfig.num_max_tokens_per_rank >= 4096 and not kRMSNorm;
+    constexpr uint32_t kReduceEnd = UBSizeBytes - (kSingleLookup ? 2 * kActSize * sizeof(float) : 0);
+    constexpr auto ub_reduce_inputs = make_reduce_buffer<kWorkspace, kRMSNorm, rmsnorm_type>(
+        ub_push_token.offset(kNumPushStagesWithEarlyReduce), kReduceEnd);
     if constexpr (not kLowLatency and kRMSNorm)
         static_assert(ub_reduce_inputs.addr + kConfig.hidden * (2 * sizeof(rmsnorm_type)) + sizeof(vector_float) <= UBSizeBytes);
     constexpr uint32_t num_push_stages_in_ub = (ub_ready_sentinel.addr - ub_push_token.addr) / ub_push_token.size_per_stage();
     constexpr bool kDecodeLookup = kLowLatency and kConfig.m2_projected and kSiTUGLU;
-    constexpr bool kCanLookup = kSplitEpilogue and kSiTUGLU;
+    // In projected EP8 W4A8 decode the two short-row schedules cover M <= 128.
+    // The remaining cases can reuse the table space after the 16 return slots.
+    constexpr bool kPackedDecodeLookup = kDecodeLookup and kConfig.num_ranks == 8 and
+        not kConfig.routed_w8a8 and not kConfig.linear1_fp4 and not kBalanceDecodeRows and not kPeerReturn;
+    constexpr bool kCanLookup = (kSplitEpilogue and kSiTUGLU) or kSingleLookup or kPackedDecodeLookup;
     // Decode reserves 69 KiB for the two tables below the ready sentinel.
     // Early reduction also needs a 36 KiB Top-12 row, leaving seven return slots.
     constexpr uint32_t kDecodePushStages = kDecodeLookup ? 16u :
@@ -978,14 +993,15 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
     constexpr uint32_t num_push_stages = kLowLatency ? kDecodePushStages :
         (kEarlyM2 ? 7u : (kSplitEpilogue ? 8u : kNumPushStagesWithEarlyReduce));
     // AIV0 never pushes rows, so its unused push area can hold the lookup table.
-    constexpr uint32_t kTableStart = kEarlyM2 and kAiv0 ? ub_push_token.addr : ub_push_token.offset(num_push_stages);
+    constexpr uint32_t kTableStart = kSingleLookup ? kReduceEnd :
+        (kEarlyM2 and kAiv0 ? ub_push_token.addr : ub_push_token.offset(num_push_stages));
     constexpr ub_ptr<float> ub_table(1, 2 * kActSize, aligned(kTableStart, 256));
     constexpr ub_ptr<bfloat16_t> ub_early(kConfig.num_topk, kConfig.hidden, ub_table.offset(1));
     static_assert(not kEarlyM2 or ub_early.offset(1) <= UBSizeBytes);
     static_assert(num_push_stages <= kNumPushStages and num_push_stages <= num_push_stages_in_ub);
     static_assert(not kCanLookup or ub_table.offset(1) <= ub_ready_sentinel.addr, "SiTUGLU tables overlap the ready sentinel");
 
-    static_assert(kLowLatency or (ub_reduce_inputs.offset(kNumReduceStages) <= UBSizeBytes and ub_reduce_inputs.shape_n > 0), "AIV1 UB overflow");
+    static_assert(kLowLatency or (ub_reduce_inputs.offset(kNumReduceStages) <= kReduceEnd and ub_reduce_inputs.shape_n > 0), "AIV1 UB overflow");
 
     const uint32_t num_shared_m_blocks = kHasSharedExperts ? ceil_div(num_tokens, BLOCK_M) : 0;
 
@@ -1585,6 +1601,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
         {kNumRanks, kNumExperts, kNumSharedExperts, kNumMaxTokensPerRank, kNumTopk, kHidden, kIntermediateHidden, kLinear1FP4, kLinear2FP4, kSharedW8A8, kRoutedW8A8, kM2Projected}, kNumMaxProgressBlocks};
     constexpr auto& kConfig = kWorkspace.config;
     static_assert(not kBalanceDecodeRows or (kM2Projected and kLowLatency));
+    static_assert(not kM2FreeAIV0<kWorkspace> or kRoutedW8A8 or kDirectRoutedFP4);
     static_assert(kWorkspace.num_max_progress_blocks >= kConfig.get_num_max_progress_blocks());
 
     static_assert(kConfig.get_num_max_m_blocks() < 0x00ffffffu);
@@ -1656,7 +1673,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
             aiv_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, kOverlapSharedDispatch, kSiTUGLU, kBalanceDecodeRows, kPeerReturn, true>(
                 buffer, output, num_tokens, rank_idx, reduce, activation_clamp, gate_beta, up_beta, core_idx, sym_buffer, rms_weight, rms_eps);
         if constexpr (not kDirectRoutedFP4 and not kRoutedW8A8)
-            aiv0_weight_pipeline<kWorkspace, kLowLatency, kRMSNorm, kOverlapSharedDispatch, kShortRoutedK>(buffer, output, num_tokens, reduce, num_routed_m_blocks, weights, core_idx, rms_weight, rms_eps);
+            aiv0_weight_pipeline<kWorkspace, kLowLatency, kRMSNorm, kOverlapSharedDispatch, kShortRoutedK, kBalanceDecodeRows>(buffer, output, num_tokens, reduce, num_routed_m_blocks, weights, core_idx, rms_weight, rms_eps);
         if constexpr (kLowLatency) {
             if constexpr (not kRMSNorm)
                 notify<PIPE_MTE3, PIPE_MTE2, final_reduce_stages<kWorkspace, rmsnorm_type>()>(kReduceEmpty);

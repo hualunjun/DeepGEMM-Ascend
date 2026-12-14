@@ -1,6 +1,6 @@
 # M2 MegaMoE 接入指南（EP8）
 
-模型侧调用 `deep_gemm.m2_mega_moe`，传入 BF16 隐状态、Top-12 专家 ID 和 13 列权重，得到 BF16 整层输出。算子内部完成路由降维、输入量化、专家分发与计算、归并、升维和共享专家加权。本文使用两层 W8A8、SiTUGLU 和 BF16 升维的配置。
+模型侧调用 `deep_gemm.m2_mega_moe`，传入 BF16 隐状态、Top-12 专家 ID 和 13 列权重，得到 BF16 整层输出。算子内部完成路由降维、输入量化、专家分发与计算、归并、升维和共享专家加权。路由专家两层可选 W8A8、W4A8 或 W4A4。共享专家固定使用 W8A8，以下示例采用 SiTUGLU 和 BF16 升降维。
 
 ## 1. 怎么开关低延迟模板
 
@@ -42,6 +42,14 @@ ep_max_m = m.item()
 
 ## 2. 初始化通信缓冲区
 
+先按模型选择路由精度，再创建通信缓冲区。`mma_type` 每项按激活 × 权重排列，前后两项分别对应 Linear1 和 Linear2。两层需选择同一类型。
+
+| 路由精度 | `mma_type` | 降维后量化 | 激活后量化 | 共享专家 |
+| --- | --- | --- | --- | --- |
+| W8A8 | `fp8xfp8+fp8xfp8` | FP8 | FP8 | W8A8 |
+| W4A8 | `fp8xfp4+fp8xfp4` | FP8 | FP8 | W8A8 |
+| W4A4 | `fp4xfp4+fp4xfp4` | FP4 | FP4 | W8A8 |
+
 在模型初始化阶段创建一次。以下示例假设单机 8 卡、每个进程绑定一张 NPU，整个进程组就是 EP 组。已初始化分布式环境的模型可直接使用现有的 HCCL EP 组，跳过设备绑定和建组。
 
 ```python
@@ -73,17 +81,19 @@ sym_buffer = dg.SymmBuffer(
 
 - `num_max_tokens_per_rank` 是**每卡注册容量**。仅服务 4K 以内的请求时可填 4096，需要覆盖 32K 时填 32768。两种模板都要求本次 `M` 不超过该容量。
 - `hidden=1536` 描述降维后的路由分支。原始输入和共享分支宽度均为 3072。
-- 当前 M2 接口要求一个共享专家。保留 `shared_w8a8=False` 的默认值，两条分支已由 `mma_type` 指定为 W8A8。`shared_w8a8=True` 用于 FP4 路由配 FP8 共享的其他配置。
+- 投影版要求一个共享专家，自动分配单独的 FP8 输入。省略 `shared_w8a8` 即可。每种路由精度使用对应的缓冲区和权重布局，切换时重新捕图。
 - 各 rank 按相同顺序创建并复用缓冲区。同一个缓冲区包含可写临时数据，避免多个请求在不同流上并发覆盖。
 
 ## 3. 加载并转换权重
 
-下表给出**转换前**本卡的权重布局。每个专家层传入一对 `(weight, scale)`，权重为 `torch.float8_e4m3fn`，scale 为 `torch.int16`。沿 K 维每 32 个元素一个 UE8M0 scale，两个相邻 scale 打包为一个 INT16，所以 scale 的末维是 `K / 64`。
+下表给出**转换前**本卡的权重布局。每个专家层传入一对 `(weight, scale)`，FP8 权重为 `torch.float8_e4m3fn`，FP4 权重用 `torch.int8` 存放每两个相邻 K 元素的 E2M1 编码，低四位存前一个。scale 为 `torch.int16`。沿 K 维每 32 个元素一个 UE8M0 scale，两个相邻 scale 打包为一个 INT16，所以 scale 的末维是 `K / 64`。
 
 | 模型变量 | 权重 shape | 打包后的 scale shape |
 | --- | --- | --- |
-| `routed_w1` | `[64, 3072, 1536]` | `[64, 3072, 24]` |
-| `routed_w2` | `[64, 1536, 1536]` | `[64, 1536, 24]` |
+| `routed_w1` W8A8 | `[64, 3072, 1536]` | `[64, 3072, 24]` |
+| `routed_w2` W8A8 | `[64, 1536, 1536]` | `[64, 1536, 24]` |
+| `routed_w1` W4A8 / W4A4 | `[64, 3072, 768]` | `[64, 3072, 24]` |
+| `routed_w2` W4A8 / W4A4 | `[64, 1536, 768]` | `[64, 1536, 24]` |
 | `shared_w1` | `[6144, 3072]` | `[6144, 48]` |
 | `shared_w2` | `[3072, 3072]` | `[3072, 48]` |
 
@@ -100,9 +110,11 @@ routed_l1, routed_l2 = dg.transform_weights_for_mega_moe(
 shared_l1, shared_l2 = dg.transform_weights_for_mega_moe(
     (shared_w1, shared_w1_scale),
     (shared_w2, shared_w2_scale),
-    activation="situglu", mma_type=mma_type,
+    activation="situglu", mma_type="fp8xfp8+fp8xfp8",
 )
 ```
+
+W4A8 与 W4A4 需要分别转换路由权重。转换函数会处理 NZ 布局及 W4A8 解包所需的 scale 补偿，模型侧传原始 scale。
 
 两个 BF16 投影矩阵直接传给整层接口。虽然 shape 都是 `[3072, 1536]`，但乘法方向不同。
 
@@ -156,15 +168,15 @@ output = dg.m2_mega_moe(
 
 - `low_latency` 控制专家计算和通信模板。`fused_input_prepare=True` 独立控制入口降维和量化融合，两种模板都能使用。启用时不要同时传 `shared_input_stream`。
 - `activation` 可选 `"situglu"` 和 `"swiglu"`。投影版缓冲区默认使用 SiTUGLU，单次调用可以覆盖缓冲区的设置。SwiGLU 计算 `silu(gate) * up`，调用时省略 `situglu_betas`。切换激活可复用现有权重和缓冲区，各 rank 须一致，图模式需重新捕获。
-- `situglu_betas=(gate_beta, up_beta)` 对路由和共享专家同时生效。两个值都要是有限正数，各 rank 传相同值。M2 低延迟模板对所有支持的 beta 直接计算 SiTUGLU。满足分工条件的高吞吐模板在两个值都为 10 时使用查表优化。
-- M2 EP8 低延迟模板在本卡超过 64 行时，元数据就绪后，路由专家 Linear1 每四批中的前三批由 AIV0 完成激活、路由加权和量化，第四批由 AIV1 处理。AIV1 同时负责分发、共享专家后处理及结果回传。此分工在核内完成，无需额外参数或模型侧双流。
-- 显式传 `low_latency=True` 且使用 BF16 升维时，每卡 129～1023 行可以在升维 GEMM 内完成共享加权。再启用 `fused_input_prepare=True`，每卡 384～1023 行的输入降维使用 `128 × 256 × 256` 分块，按 12 KiB 分组搬运并量化。
+- `situglu_betas=(gate_beta, up_beta)` 对路由和共享专家同时生效。两个值都要是有限正数，各 rank 传相同值。自定义 beta 走直接计算。两个值均为 10 时，EP8 低延迟模板的 W4A8 在本卡超过 128 行后使用 AIV1 查表，W4A4 与 W8A8 保持直接计算。EP8 高吞吐模板在注册容量至少 4096 行时，三种路由精度均可使用查表。
+- W8A8 和 W4A4 的 M2 EP8 低延迟模板在本卡超过 64 行时，元数据就绪后，路由专家 Linear1 每四批中的前三批由 AIV0 完成激活、路由加权和量化，第四批由 AIV1 处理。AIV1 同时负责分发、共享专家后处理及结果回传。W4A8 将 AIV0 用于 FP4 权重解包，由 AIV1 做激活和量化。此分工在核内完成。
+- 显式传 `low_latency=True` 且使用 BF16 升维时，每卡 129～1023 行可以在升维 GEMM 内完成共享加权。再启用 `fused_input_prepare=True`，每卡 384～767 行的输入降维使用 `128 × 256 × 256` 分块，768～1023 行使用 `128 × 384 × 256` 分块，按 12 KiB 分组搬运并量化。
 - 路由权重在 Linear2 输入量化前乘入。共享权重在共享 Linear2 输出后乘入，再与升维结果相加。模型侧直接使用 `output`，避免重复加权或再次叠加共享专家。
 - 使用 NPU Graph 时，在捕获前确定模板和 beta。切换时使用对应配置已经捕获的图，或重新捕获。重放旧图不会重新执行 Python 选择逻辑。
 
 ## 5. 按 CANN 投影版标准验证整层精度
 
-免查表 decode 基线在上述 54 档、6 个种子和 8 个 rank 上共验证 2592 份逐卡输出，与按 Top-12 槽位顺序累加的参考逐元素一致，通过 CANN 投影版精度门限。
+W8A8 免查表 decode 基线在上述 54 档、6 个种子和 8 个 rank 上共验证 2592 份逐卡输出，与按 Top-12 槽位顺序累加的参考逐元素一致，通过 CANN 投影版精度门限。
 
 算子版本 `77290b5` 在 Ascend 950DT EP8 上，按 Top-12 槽位顺序做 FP32 累加时，低延迟和高吞吐两种模板各通过 **2640/2640** 份逐卡输出。两种模板的输出完全相同，专家接收计数均正确。其他求和方式有少量元素超差，详见下表。
 
@@ -234,3 +246,19 @@ dist.destroy_process_group()  # 仅在本示例自行初始化且不再需要通
 ```
 
 相关实现可查阅 [Python 接口与权重转换](../deep_gemm/mega/inference.py)、[模板选择逻辑](../csrc/jit_kernels/mega_moe.hpp)、[模板容量常量](../deep_gemm/include/deep_gemm/layout/mega_moe.hpp) 和 [EP8 测试脚本](../tests/test_m2_projected_moe.py)。
+
+## 复测三种路由精度
+
+在仓库根目录执行以下命令。精度脚本以每条路径自身的量化规则计算逐专家参考，按 Top-12 槽位顺序做 FP32 归并。可用 `--sample-rows 128` 限制每卡参考行数，省略时校验全部行。`--check-unfused` 额外检查融合入口与分步入口的整层结果。每卡超过 4096 行时仅测高吞吐模板。
+
+```bash
+for mode in w8a8 w4a8 w4a4
+do
+    torchrun --standalone --nproc-per-node=8 tests/test_m2_projected_precision.py \
+        --mode "$mode" --sizes 1 64 128 256 512 960 1024 4096 --seeds 127 \
+        --check-unfused --output-dir "precision-$mode"
+done
+torchrun --standalone --nproc-per-node=8 tests/bench_m2_projected_mma.py --output latency.jsonl
+```
+
+性能脚本按相同种子生成投影、共享专家、路由权重及输入，交替测量三条通路。每卡 1～1024 行显式选低延迟模板，更大档位选高吞吐模板。计时覆盖从 BF16 输入准备到 BF16 升维和共享加权的图回放，权重转换和首次编译在计时外。每个窗口取八卡中最慢的平均单次时延，单位为微秒。

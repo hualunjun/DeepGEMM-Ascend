@@ -48,9 +48,13 @@ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
     const bool routed_w8a8 = mma_type == "fp8xfp8+fp8xfp8";
     DJ_HOST_ASSERT(linear1_fp4 or routed_w8a8 or mma_type == "fp8xfp4" or mma_type == "fp8xfp4+fp8xfp4",
                    "Unsupported MegaMoE mma_type: {}", mma_type);
-    if (m2_projected)
-        DJ_HOST_ASSERT(routed_w8a8 and not shared_w8a8 and num_shared_experts == 1 and hidden == 1536 and
-                       intermediate_hidden == 1536 and num_topk == 12 and num_experts == 512);
+    if (m2_projected) {
+        // M2 projects only the routed branch. The shared expert always uses the original FP8 input.
+        DJ_HOST_ASSERT(num_shared_experts == 1 and hidden == 1536 and intermediate_hidden == 1536 and
+                       num_topk == 12 and num_experts == 512);
+        DJ_HOST_ASSERT(not linear1_fp4 or linear2_fp4, "Projected M2 requires the same MMA in both routed layers");
+        shared_w8a8 = linear1_fp4;
+    }
     return layout::Workspace{{num_ranks, num_experts, num_shared_experts, num_max_tokens_per_rank,
                               num_topk, hidden, intermediate_hidden, linear1_fp4, linear2_fp4, shared_w8a8 and linear1_fp4 and num_shared_experts > 0, routed_w8a8, m2_projected}};
 }
@@ -392,7 +396,8 @@ static void m2_prepare_inputs(const torch::Tensor& x, const torch::Tensor& down,
     };
     check(x, at::kBFloat16, rows, 3072);
     check(down, at::kBFloat16, 3072, 1536);
-    check(routed, at::kFloat8_e4m3fn, rows, 1536);
+    const bool fp4 = routed.scalar_type() == at::kChar;
+    check(routed, fp4 ? at::kChar : at::kFloat8_e4m3fn, rows, fp4 ? 768 : 1536);
     check(routed_sf, at::kShort, rows, 24);
     check(shared, at::kFloat8_e4m3fn, rows, 3072);
     check(shared_sf, at::kShort, rows, 48);
@@ -426,6 +431,9 @@ static void m2_prepare_inputs(const torch::Tensor& x, const torch::Tensor& down,
     }
     const bool prefill = rows >= 4096;
     const bool medium = decode and rows >= 384 and rows < 1024;
+    const auto task = (prefill or medium) ?
+        std::format("PrepareGroupedInputs<{}, {}>", prefill ? 48 * 1024 : 12 * 1024, fp4) :
+        std::format("PrepareInputs<{}, {}>", rows >= 32, fp4);
     // For 897-1023 rows, four N tiles give each of the 32 Cube cores one down-projection tile.
     const auto tile = prefill ? "256, 256, 256, 128, 128, 128" :
                       medium and rows >= 768 ? "128, 384, 256, 128, 128, 128" :
@@ -444,8 +452,7 @@ static void __instantiate() {{
 )", (prefill or medium) ? "m2_prepare_prefill.hpp" : "m2_prepare.hpp",
         route_task.empty() ? "" : "#include <deep_gemm/m2_routes.hpp>\n",
         tile,
-        cores, route_task, prefill ? "PreparePrefillInputs" :
-                           (medium ? "PrepareGroupedInputs<12288>" : (rows >= 32 ? "PrepareInputs<true>" : "PrepareInputs<false>")));
+        cores, route_task, task);
     // Allow the vector quantizer's scalar spills without changing other JIT kernels.
     const deep_jit::Ascend::CompilerOptions options{.extra_bisheng_flags = {"-mllvm", "-cce-vf-stack-size=1024"}};
     if (runtime->get_dry_run()) {

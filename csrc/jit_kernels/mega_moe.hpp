@@ -46,7 +46,8 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
     const uint64_t rows_per_local_expert_wave = uint64_t{num_local_experts} * mega_moe::layout::BLOCK_M;
     // Direct NZ loads save the AIV0 handoff while the expected routed expert fits a half M tile.
     const bool direct_routed_fp4 = config.linear2_fp4 and config.num_shared_experts > 0 and
-        routed_assignments <= rows_per_local_expert_wave / 2;
+        // The projected FP4 schedule uses AIV0 for epilogue work even on large batches.
+        (config.m2_projected or routed_assignments <= rows_per_local_expert_wave / 2);
     // Four 32 KiB source stages improve routed-only FP4 latency for light expert loads.
     const uint64_t max_rows_for_short_k = config.linear2_fp4 ? 96 : 80;
     const bool short_routed_k = is_low_latency and config.num_shared_experts == 0 and

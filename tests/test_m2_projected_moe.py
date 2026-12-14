@@ -93,27 +93,28 @@ def check_fused_input_quantization():
     x[1, 0] = float('inf')
     x[1, 32] = float('nan')
     latent = x @ w
-    expected = (*quantize(latent), *quantize(x))
-    actual = [torch.empty_like(t) for t in expected]
     scratch = torch.full_like(latent, float('nan'))
-    for extra in ((), (scratch,)):
-        for a in actual:
-            a.view(torch.uint8).fill_(0x7f)
-        dg._C._m2_prepare_inputs(x, w, *actual, *extra)
-        for a, b in zip(actual, expected):
-            assert torch.equal(a.view(torch.uint8), b.view(torch.uint8)), 'fused MXFP8 data/scale mismatch'
-    assert torch.equal(scratch[0], latent[0]), 'caller-provided BF16 scratch was not populated'
+    for fp4 in (True, False):
+        expected = (*quantize(latent, fp4), *quantize(x))
+        actual = [torch.empty_like(t) for t in expected]
+        for extra in ((), (scratch,)):
+            for a in actual:
+                a.view(torch.uint8).fill_(0x7f)
+            dg._C._m2_prepare_inputs(x, w, *actual, *extra)
+            for a, b in zip(actual, expected):
+                assert torch.equal(a.view(torch.uint8), b.view(torch.uint8)), ('fused MX mismatch', fp4)
+        assert torch.equal(scratch[0], latent[0]), 'caller-provided BF16 scratch was not populated'
 
-    # Check both complete groups and an incomplete final group.
-    # Compare all packed bytes, including the scale pairs at row boundaries.
+    # Exercise the full-row path and both grouped paths with incomplete tails.
     gen = torch.Generator(device=w.device).manual_seed(3647)
-    for m in (4096, 4097):
+    for m in (32, 385, 4096, 4097):
         samples = torch.randn(m, 3072, dtype=torch.bfloat16, device=w.device, generator=gen)
-        expected = (*quantize(samples[:, :1536].contiguous()), *quantize(samples))
-        outputs = [torch.empty_like(t) for t in expected]
-        dg._C._m2_prepare_inputs(samples, w, *outputs)
-        for result, reference in zip(outputs, expected):
-            assert torch.equal(result.view(torch.uint8), reference.view(torch.uint8)), (m, result.shape)
+        for fp4 in (False, True):
+            expected = (*quantize(samples[:, :1536].contiguous(), fp4), *quantize(samples))
+            outputs = [torch.empty_like(t) for t in expected]
+            dg._C._m2_prepare_inputs(samples, w, *outputs, None, None, m < 1024)
+            for result, reference in zip(outputs, expected):
+                assert torch.equal(result.view(torch.uint8), reference.view(torch.uint8)), (m, fp4, result.shape)
 
     # A padded ID row includes masked experts. The last gate belongs to the
     # shared expert and must never spill into the next routed row.

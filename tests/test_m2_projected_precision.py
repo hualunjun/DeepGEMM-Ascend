@@ -12,11 +12,13 @@ import torch.distributed as dist
 import torch_npu
 
 import deep_gemm as dg
+from generators import _FP4_BYTE_LUT, _FP4_VALUES, ceil_to_ue8m0
 from test_m2_projected_moe import quantize_activation
 from test_m2_routed_moe import (CAPACITY, EXPERTS, HIDDEN, INTERMEDIATE, TOPK, W8A8,
                                 align, gather, inputs, quantize, weights)
 
 
+MMA = {'w8a8': W8A8, 'w4a8': 'fp8xfp4+fp8xfp4', 'w4a4': 'fp4xfp4+fp4xfp4'}
 SIZES = (1, 2, 3, 4, 8, 16, 24, 32, 48, 63, 64, 65, 80, 96, 112, 127, 128, 129, 144, 160,
          192, 224, 255, 256, 257, 272, 288, 320, 352, 384, 416, 448, 480, 511, 512, 513,
          544, 576, 608, 640, 672, 704, 736, 767, 768, 769, 800, 832, 864, 896, 928, 960,
@@ -37,8 +39,31 @@ def mx_linear(activation, weight):
                                       output_dtype=torch.bfloat16, group_sizes=[1, 1, 32])
 
 
-def expert(x, layers, activation, betas, prob=None):
-    gate, up = mx_linear(quantize(x), layers[0]).float().chunk(2, dim=1)
+def expand_fp4(pair, lut):
+    # E2M1 is exactly representable in E4M3. Keep MX exponents unchanged.
+    data, sf = pair
+    if data.dtype != torch.int8:
+        return pair
+    return lut[data.view(torch.uint8).long()].flatten(-2).to(torch.float8_e4m3fn), sf
+
+
+def quantize_intermediate_fp4(act):
+    # The epilogue rounds the scaled value to BF16 before ties-to-even E2M1 conversion.
+    groups = act.unflatten(-1, (-1, 32))
+    scale = ceil_to_ue8m0(groups.abs().amax(-1).clamp_min(1e-4) / 6)
+    normalized = (groups / scale.unsqueeze(-1)).bfloat16().float()
+    mag = normalized.abs()
+    code = torch.zeros_like(mag, dtype=torch.int32)
+    for i, mid in enumerate((0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)):
+        code += (mag >= mid) if i % 2 else (mag > mid)
+    values = torch.tensor(_FP4_VALUES[:8], device=act.device)[code.long()] * normalized.sign()
+    packed = (scale.view(torch.int32) // 2**23).to(torch.uint8).contiguous().view(torch.int16)
+    return values.flatten(-2).to(torch.float8_e4m3fn), packed
+
+
+def expert(x, layers, activation, betas, prob=None, fp4=False, lut=None):
+    q = expand_fp4(quantize(x, fp4), lut)
+    gate, up = mx_linear(q, layers[0]).float().chunk(2, dim=1)
     if activation == 'swiglu':
         act = torch.nn.functional.silu(gate) * up
     else:
@@ -46,7 +71,7 @@ def expert(x, layers, activation, betas, prob=None):
         act = (gate_beta * (gate / gate_beta).tanh()) * gate.sigmoid() * (up_beta * (up / up_beta).tanh())
     if prob is not None:
         act = act * prob  # Routed probability precedes the second MX quantization.
-    return mx_linear(quantize_activation(act), layers[1])
+    return mx_linear(quantize_intermediate_fp4(act) if fp4 else quantize_activation(act), layers[1])
 
 
 def ordered_sum(parts):
@@ -56,11 +81,12 @@ def ordered_sum(parts):
     return acc
 
 
-def references(rank, raw, shared, down, up, x, ids, gates, activation, betas, compare_orders):
+def references(rank, raw, shared, down, up, x, ids, gates, activation, betas, compare_orders, fp4=False):
     if activation == 'situglu':
         # A Python float divisor can lower to multiplication by a rounded reciprocal.
         # Broadcast FP32 tensor divisors to preserve the reference division before MX rounding.
         betas = torch.tensor(betas, dtype=torch.float32, device=x.device).split(1)
+    lut = torch.tensor(_FP4_BYTE_LUT, device=x.device) if fp4 else None
     tokens = gather(x @ down)
     all_ids = gather(ids).cpu()
     prob = gather(gates[:, :TOPK].contiguous())
@@ -72,7 +98,7 @@ def references(rank, raw, shared, down, up, x, ids, gates, activation, betas, co
             continue
         rows, slots = rows.npu(), slots.npu()
         layers = [(w[e], sf[e]) for w, sf in raw]
-        contrib[rows, slots] = expert(tokens[rows], layers, activation, betas, prob[rows, slots, None]).float()
+        contrib[rows, slots] = expert(tokens[rows], layers, activation, betas, prob[rows, slots, None], fp4, lut).float()
 
     # Each (token, slot) has exactly one owner. Keep all slots separate across ranks.
     dist.all_reduce(contrib)
@@ -111,7 +137,7 @@ def measure(output, golden):
 
 @torch.no_grad()
 def run(args, rank, buf):
-    raw = weights(rank, False)
+    raw = weights(rank, buf.mma_type != W8A8)
     gen = torch.Generator(device='npu').manual_seed(2293)
 
     def matrix(n, k, scale):
@@ -119,7 +145,12 @@ def run(args, rank, buf):
 
     down, up = matrix(3072, HIDDEN, 0.02), matrix(3072, HIDDEN, 0.02)
     shared = (quantize(matrix(6144, 3072, 0.09)), quantize(matrix(3072, 3072, 0.02)))
-    rw = dg.transform_weights_for_mega_moe(*raw, mma_type=W8A8, activation=buf.activation)
+    rw = dg.transform_weights_for_mega_moe(*raw, mma_type=buf.mma_type, activation=buf.activation)
+    if buf.mma_type != W8A8:
+        # Expand one expert at a time to bound temporary memory.
+        lut = torch.tensor(_FP4_BYTE_LUT, device=down.device)
+        raw = [(torch.stack([expand_fp4((w, None), lut)[0].view(torch.uint8) for w in layer]).view(torch.float8_e4m3fn), sf)
+               for layer, sf in raw]
     sw = dg.transform_weights_for_mega_moe(*shared, mma_type=W8A8, activation=buf.activation)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     failures = {}
@@ -138,7 +169,8 @@ def run(args, rank, buf):
                     activation = buf.activation if override is None else override
                     betas = tuple(args.situglu_betas) if activation == 'situglu' else None
                     outputs = {}
-                    for low in ((True, False) if index % 2 == 0 else (False, True)):
+                    modes = (True, False) if index % 2 == 0 else (False, True)
+                    for low in modes if m <= CAPACITY else (False,):
                         stats = torch.zeros_like(local)
                         y = dg.m2_mega_moe(x, ids, gates, down, up, *rw, *sw, buf, low_latency=low,
                                            fused_input_prepare=True, cumulative_local_expert_recv_stats=stats,
@@ -148,12 +180,22 @@ def run(args, rank, buf):
                         assert y.shape == (m, 3072) and y.dtype == torch.bfloat16 and y.isfinite().all()
                         outputs[low] = y.clone()
                     # Check equality before using one copy for both templates' error metrics.
-                    torch.testing.assert_close(outputs[True], outputs[False], atol=0, rtol=0)
+                    if True in outputs:
+                        torch.testing.assert_close(outputs[True], outputs[False], atol=0, rtol=0)
+                    if args.check_unfused:
+                        plain = dg.m2_mega_moe(x, ids, gates, down, up, *rw, *sw, buf, low_latency=False,
+                                               activation=override, situglu_betas=betas)
+                        torch.testing.assert_close(plain, outputs[False], atol=0, rtol=0)
                     results = {}
-                    for name, ref in references(rank, raw, shared, down, up, x, ids, gates, activation, betas, args.compare_orders):
-                        results[name] = measure(outputs[True], ref)
+                    rows = slice(None)
+                    if args.sample_rows and m > args.sample_rows:
+                        rows = torch.linspace(0, m - 1, args.sample_rows).round().long().npu()
+                    for name, ref in references(rank, raw, shared, down, up, x[rows], ids[rows], gates[rows],
+                                                activation, betas, args.compare_orders, buf.linear1_fp4):
+                        results[name] = measure(outputs[False][rows], ref)
                         failures[name] = failures.get(name, 0) + int(not results[name]['ok'])
-                    print(json.dumps(dict(m=m, seed=seed, rank=rank, activation=activation, betas=betas, results=results)), file=log)
+                    print(json.dumps(dict(m=m, seed=seed, rank=rank, mode=args.mode, activation=activation,
+                                          betas=betas, results=results)), file=log)
                     align()
             if rank == 0:
                 print(f'Checked {len(args.sizes)} sizes for seed {seed}', flush=True)
@@ -168,6 +210,9 @@ def run(args, rank, buf):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--mode', choices=MMA, default='w8a8')
+    parser.add_argument('--sample-rows', type=int, default=0, help='sample evenly spaced reference rows, default all')
+    parser.add_argument('--check-unfused', action='store_true', help='also compare with CANN input quantization')
     parser.add_argument('--sizes', nargs='+', type=int, default=SIZES)
     parser.add_argument('--seeds', nargs='+', type=int, default=SEEDS)
     parser.add_argument('--activations', nargs='+', choices=('situglu', 'swiglu'), default=[None],
@@ -177,15 +222,15 @@ def main():
     parser.add_argument('--output-dir', type=Path, default=Path('m2-precision'))
     parser.add_argument('--compare-orders', action='store_true', help='Also log three diagnostic reductions')
     args = parser.parse_args()
-    if not all(1 <= m <= CAPACITY for m in args.sizes):
-        parser.error(f'each size must be between 1 and {CAPACITY}')
+    if args.sample_rows < 0 or not all(1 <= m <= 32768 for m in args.sizes):
+        parser.error('expected nonnegative sample rows and 1..32768 tokens')
     torch.npu.set_device(int(os.environ['LOCAL_RANK']))
     dist.init_process_group('hccl')
     try:
         if dist.get_world_size() != 8:
             parser.error('this regression requires EP8')
-        buf = dg.SymmBuffer(dist.group.WORLD, EXPERTS, CAPACITY, TOPK, HIDDEN, INTERMEDIATE,
-                            num_shared_experts=1, mma_type=W8A8, activation=args.buffer_activation, m2_projected=True)
+        buf = dg.SymmBuffer(dist.group.WORLD, EXPERTS, max(CAPACITY, max(args.sizes)), TOPK, HIDDEN, INTERMEDIATE,
+                            num_shared_experts=1, mma_type=MMA[args.mode], activation=args.buffer_activation, m2_projected=True)
         try:
             run(args, dist.get_rank(), buf)
         finally:

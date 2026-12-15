@@ -58,7 +58,8 @@ inline constexpr uint32_t kActiveProgressShards = kBalanceDecodeRows ? 1 : layou
 
 template <const auto& kWorkspace, uint32_t kShards = layout::kNumProgressShards>
 __aicore__ inline bool is_block_ready(__gm__ uint8_t* buffer, layout::ProgressStage stage,
-                                      uint32_t progress_slot_idx, uint32_t num_expected_completions) {
+                                      uint32_t progress_slot_idx, uint32_t num_expected_completions,
+                                      uint32_t first_shard = 0) {
     constexpr auto& kConfig = kWorkspace.config;
     static_assert(kShards > 0 and kShards <= layout::kNumProgressShards);
     // Each shard increases monotonically; their sum cannot publish readiness early
@@ -66,7 +67,7 @@ __aicore__ inline bool is_block_ready(__gm__ uint8_t* buffer, layout::ProgressSt
     #pragma unroll
     for (uint32_t shard_idx = 0; shard_idx < kShards; ++ shard_idx)
         completed += asc_load_dev(kWorkspace.progress.blocks.template get_ptr<uint8_t>(buffer,
-            kConfig.get_progress_idx(stage, progress_slot_idx, shard_idx, kWorkspace.num_max_progress_blocks)));
+            kConfig.get_progress_idx(stage, progress_slot_idx, first_shard + shard_idx, kWorkspace.num_max_progress_blocks)));
     return completed >= num_expected_completions;
 }
 
@@ -77,9 +78,10 @@ __aicore__ __forceinline__ void backoff(uint64_t cycles = 64u) {
 
 template <const auto& kWorkspace, uint32_t kShards = layout::kNumProgressShards>
 __aicore__ inline void wait_for_block(__gm__ uint8_t* buffer, uint32_t rank_idx, layout::ProgressStage stage,
-                                      uint32_t progress_slot_idx, uint32_t num_expected_completions) {
+                                      uint32_t progress_slot_idx, uint32_t num_expected_completions,
+                                      uint32_t first_shard = 0) {
     wait_until([&]() __aicore__ {
-        if (is_block_ready<kWorkspace, kShards>(buffer, stage, progress_slot_idx, num_expected_completions))
+        if (is_block_ready<kWorkspace, kShards>(buffer, stage, progress_slot_idx, num_expected_completions, first_shard))
             return true;
         backoff();
         return false;

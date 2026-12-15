@@ -139,10 +139,16 @@ def verify_dispatch(rank, buf, down, up, rw, sw):
     """Check local decode ownership and dispatch ring reuse against throughput."""
     # Every rank selects the same template. Individual ranks can select different
     # dispatch schedules even when the local token count is zero.
-    for case, m in [('uneven', (0, 3, 4, 16, 17, 64, 129, 1024)[rank]),
-                    ('masked', 256), ('hot', 2048), ('shared', 256)]:
+    cases = [('uneven', (0, 3, 4, 16, 17, 64, 129, 1024)[rank]),
+             ('masked', 256), ('hot', 2048), ('shared', 256)]
+    if buf.mma_type == W8A8:
+        # Exercise different local Linear2 schedules in one group and force
+        # repeated ring reuse while the segmented schedule is active.
+        cases.extend([('segment_edges', (0, 65, 511, 767, 768, 960, 1024, 1025)[rank]),
+                      ('segment_hot', 960)])
+    for case, m in cases:
         _, ids, prob = inputs(rank, m, 741, masked=case == 'masked')
-        if case == 'hot':
+        if case in ('hot', 'segment_hot'):
             ids.copy_(torch.arange(TOPK, device=ids.device).expand(m, TOPK))
         if case == 'shared':
             ids.fill_(-1)

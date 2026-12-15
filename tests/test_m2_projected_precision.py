@@ -135,6 +135,40 @@ def measure(output, golden):
     return result
 
 
+def verify_dispatch(rank, buf, down, up, rw, sw):
+    """Check local decode ownership and dispatch ring reuse against throughput."""
+    # Every rank selects the same template. Individual ranks can select different
+    # dispatch schedules even when the local token count is zero.
+    for case, m in [('uneven', (0, 3, 4, 16, 17, 64, 129, 1024)[rank]),
+                    ('masked', 256), ('hot', 2048), ('shared', 256)]:
+        _, ids, prob = inputs(rank, m, 741, masked=case == 'masked')
+        if case == 'hot':
+            ids.copy_(torch.arange(TOPK, device=ids.device).expand(m, TOPK))
+        if case == 'shared':
+            ids.fill_(-1)
+        x = torch.randn(m, 3072, generator=torch.Generator().manual_seed(741 + rank),
+                        dtype=torch.bfloat16).npu()
+        gates = torch.cat((prob, torch.full_like(prob[:, :1], 0.125)), dim=1)
+        expected = ids.cpu().flatten()
+        counts = expected[expected >= 0].bincount(minlength=EXPERTS).int().npu()
+        dist.all_reduce(counts)
+        local = counts.chunk(dist.get_world_size())[rank]
+        first = None
+        for low in (True, False):
+            stats = torch.zeros_like(local)
+            output = dg.m2_mega_moe(x, ids.int(), gates, down, up, *rw, *sw, buf,
+                                    low_latency=low, fused_input_prepare=True,
+                                    cumulative_local_expert_recv_stats=stats)
+            align()
+            assert output.shape == x.shape and output.isfinite().all(), (case, rank, low)
+            assert torch.equal(stats, local), (case, rank, low)
+            if first is not None:
+                assert torch.equal(output, first), (case, rank, 'template mismatch')
+            first = output.clone()
+        if not rank:
+            print(f'Dispatch check passed: {case}', flush=True)
+
+
 @torch.no_grad()
 def run(args, rank, buf):
     raw = weights(rank, buf.mma_type != W8A8)
@@ -152,6 +186,8 @@ def run(args, rank, buf):
         raw = [(torch.stack([expand_fp4((w, None), lut)[0].view(torch.uint8) for w in layer]).view(torch.float8_e4m3fn), sf)
                for layer, sf in raw]
     sw = dg.transform_weights_for_mega_moe(*shared, mma_type=W8A8, activation=buf.activation)
+    if args.check_dispatch:
+        verify_dispatch(rank, buf, down, up, rw, sw)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     failures = {}
     with (args.output_dir / f'rank-{rank}.jsonl').open('w', buffering=1) as log:
@@ -212,6 +248,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--mode', choices=MMA, default='w8a8')
     parser.add_argument('--sample-rows', type=int, default=0, help='sample evenly spaced reference rows, default all')
+    parser.add_argument('--check-dispatch', action='store_true',
+                        help='compare templates on uneven ranks, sparse, concentrated and shared-only routes')
     parser.add_argument('--check-unfused', action='store_true', help='also compare with CANN input quantization')
     parser.add_argument('--sizes', nargs='+', type=int, default=SIZES)
     parser.add_argument('--seeds', nargs='+', type=int, default=SEEDS)

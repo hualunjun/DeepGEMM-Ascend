@@ -55,12 +55,15 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
     // With up to two routed M tiles per expert, dispatch inputs during shared Linear1.
     const bool overlap_shared_dispatch = not is_low_latency and fp4_routed_fp8_shared and config.num_shared_experts == 1 and
         not direct_routed_fp4 and routed_assignments <= 2 * rows_per_local_expert_wave;
-    // Row ownership and the dispatch-ready count are local to each rank.
-    const bool balance_decode_rows = config.m2_projected and is_low_latency and args.num_tokens <= 64;
-    // Keep rows for a destination contiguous on the rank that computes the expert.
-    const bool peer_return = config.m2_projected and is_low_latency and config.num_ranks == 8 and
-        config.num_experts == 512 and config.num_topk == 12 and config.num_shared_experts == 1 and
-        args.num_tokens > 64 and args.num_tokens <= 128;
+    // M2 validates Top-12, 512 experts and a single shared expert when building the workspace.
+    const bool projected_ep8 = config.m2_projected and config.num_ranks == 8;
+    const bool w4_ep8 = projected_ep8 and not config.routed_w8a8;
+    // Native FP4 splits Linear1 between AIVs after the small-row schedule.
+    // Packed W4A8 can switch to per-peer BF16 returns earlier.
+    const uint32_t small_rows = w4_ep8 ? (config.linear2_fp4 ? 16u : 3u) : 64u;
+    const bool balance_decode_rows = config.m2_projected and is_low_latency and args.num_tokens <= small_rows;
+    const bool peer_return = projected_ep8 and is_low_latency and args.num_tokens > small_rows and
+        args.num_tokens <= (w4_ep8 ? 1024u : 128u);
     const auto code = std::format(R"(
 #include <deep_gemm/mega_moe.hpp>
 

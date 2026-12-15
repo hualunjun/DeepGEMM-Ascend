@@ -212,10 +212,12 @@ y = deep_gemm.m2_mega_moe(
 ```
 
 Use the same activation and beta pair on all EP ranks. Recapture the NPU graph after changing either setting.
-W8A8 and W4A4 decode compute SiTUGLU directly. On EP8, W4A8 decode
-uses an AIV1 lookup table above 128 local tokens for the default beta pair.
-At a registered capacity of at least 4096, the EP8 throughput template uses
-tables for the default pair in all three modes.
+For the default SiTUGLU pair, EP8 decode uses tables above 3 local tokens
+for W4A8 and above 16 for W4A4. W8A8 decode still computes SiTUGLU directly.
+The EP8 throughput template uses tables for all three modes at a registered
+capacity of at least 4096. On this path, W4A8 overlaps routed input pulls
+with weight expansion on AIV0. W4A4 deepens the existing AIV0 pull pipeline.
+Both preserve the BF16 projections and the independent W8A8 shared expert.
 Custom pairs use direct computation with a correction for FP32 division rounding.
 
 To check a custom pair against the per-expert reference on EP8, run

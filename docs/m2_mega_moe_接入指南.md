@@ -168,8 +168,16 @@ output = dg.m2_mega_moe(
 
 - `low_latency` 控制专家计算和通信模板。`fused_input_prepare=True` 独立控制入口降维和量化融合，两种模板都能使用。启用时不要同时传 `shared_input_stream`。
 - `activation` 可选 `"situglu"` 和 `"swiglu"`。投影版缓冲区默认使用 SiTUGLU，单次调用可以覆盖缓冲区的设置。SwiGLU 计算 `silu(gate) * up`，调用时省略 `situglu_betas`。切换激活可复用现有权重和缓冲区，各 rank 须一致，图模式需重新捕获。
-- `situglu_betas=(gate_beta, up_beta)` 对路由和共享专家同时生效。两个值都要是有限正数，各 rank 传相同值。自定义 beta 走直接计算。两个值均为 10 时，EP8 低延迟模板的 W4A8 在本卡超过 128 行后使用 AIV1 查表，W4A4 与 W8A8 保持直接计算。EP8 高吞吐模板在注册容量至少 4096 行时，三种路由精度均可使用查表。
-- W8A8 和 W4A4 的 M2 EP8 低延迟模板在本卡超过 64 行时，元数据就绪后，路由专家 Linear1 每四批中的前三批由 AIV0 完成激活、路由加权和量化，第四批由 AIV1 处理。AIV1 同时负责分发、共享专家后处理及结果回传。W4A8 将 AIV0 用于 FP4 权重解包，由 AIV1 做激活和量化。此分工在核内完成。
+- `situglu_betas=(gate_beta, up_beta)` 对路由和共享专家同时生效。两个值都要是有限正数，各 rank 传相同值。自定义 beta 走直接计算。下表的查表条件仅适用于 EP8、SiTUGLU 和默认值 `(10, 10)`。
+- 每张卡按本地实际输入行数 M 选择低延迟模板内部的分工。切换到按目的卡回传后，发往同一卡的 BF16 结果按连续行发送。各 rank 仍须统一选择低延迟或高吞吐模板。
+
+| 路由专家 | 低延迟模板查表 | 按目的卡回传 | 低延迟模板的 AIV0 分工 |
+|---|---|---|---|
+| W4A8 | M ≥ 4 | 4～1024 行 | 展开 FP4 权重，AIV1 负责激活和量化 |
+| W4A4 | M ≥ 17 | 17～1024 行 | M ≥ 17 时每四个路由 Linear1 波次分担三个 |
+| W8A8 | 直接计算 | 65～128 行 | M ≥ 65 时每四个路由 Linear1 波次分担三个 |
+
+- 高吞吐模板下，EP8 注册容量至少 4096 行时，三种精度在默认 beta 下都能查表。W4A8 的 AIV0 在展开权重期间预取路由输入，AIV1 负责激活、量化和回传。W4A4 将路由输入缓冲从三级加深到五级。无需新增调用参数。
 - 显式传 `low_latency=True` 且使用 BF16 升维时，每卡 129～1023 行可以在升维 GEMM 内完成共享加权。再启用 `fused_input_prepare=True`，每卡 384～767 行的输入降维使用 `128 × 256 × 256` 分块，768～1023 行使用 `128 × 384 × 256` 分块，按 12 KiB 分组搬运并量化。
 - 路由权重在 Linear2 输入量化前乘入。共享权重在共享 Linear2 输出后乘入，再与升维结果相加。模型侧直接使用 `output`，避免重复加权或再次叠加共享专家。
 - 使用 NPU Graph 时，在捕获前确定模板和 beta。切换时使用对应配置已经捕获的图，或重新捕获。重放旧图不会重新执行 Python 选择逻辑。
@@ -249,14 +257,14 @@ dist.destroy_process_group()  # 仅在本示例自行初始化且不再需要通
 
 ## 复测三种路由精度
 
-在仓库根目录执行以下命令。精度脚本以每条路径自身的量化规则计算逐专家参考，按 Top-12 槽位顺序做 FP32 归并。可用 `--sample-rows 128` 限制每卡参考行数，省略时校验全部行。`--check-unfused` 额外检查融合入口与分步入口的整层结果。每卡超过 4096 行时仅测高吞吐模板。
+在仓库根目录执行以下命令。精度脚本以每条路径自身的量化规则计算逐专家参考，按 Top-12 槽位顺序做 FP32 归并。可用 `--sample-rows 128` 限制每卡参考行数，省略时校验全部行。`--check-unfused` 额外检查融合入口与分步入口的整层结果。每卡超过 4096 行时仅测高吞吐模板。`--check-dispatch` 另用各卡行数不同、部分路由屏蔽、12 个热点专家和仅共享专家四个场景比对两种模板的输出与专家计数。
 
 ```bash
 for mode in w8a8 w4a8 w4a4
 do
     torchrun --standalone --nproc-per-node=8 tests/test_m2_projected_precision.py \
-        --mode "$mode" --sizes 1 64 128 256 512 960 1024 4096 --seeds 127 \
-        --check-unfused --output-dir "precision-$mode"
+        --mode "$mode" --sizes 1 3 4 16 17 64 65 128 129 512 960 1024 1025 4096 4097 32768 --seeds 127 \
+        --check-unfused --check-dispatch --output-dir "precision-$mode"
 done
 torchrun --standalone --nproc-per-node=8 tests/bench_m2_projected_mma.py --output latency.jsonl
 ```

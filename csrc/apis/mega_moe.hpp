@@ -312,12 +312,23 @@ static bool has_plain_storage(const torch::Tensor& tensor) {
     }
 }
 
+// For 1024..4095 rows, both projections use 128-row tiles on 32 Cube cores.
+// A partial final wave costs a full tile. Minimize padded N work and break
+// ties in favor of the wider tile, which needs fewer waves.
+static bool m2_wide_projection_tile(int64_t rows, int64_t n) {
+    const auto m_tiles = (rows + 127) / 128;
+    const auto padded_work = [&](int64_t tile_n) {
+        return ((m_tiles * (n / tile_n) + 31) / 32) * tile_n;
+    };
+    return padded_work(384) <= padded_work(256);
+}
+
 // Return an empty optional for weights or devices that need the framework matmul.
 static std::optional<torch::Tensor> m2_project_and_add_shared(const torch::Tensor& routed, const torch::Tensor& weight,
                                                              const torch::Tensor& shared, const torch::Tensor& gate) {
     const auto rows = routed.size(0);
     const bool prefill = rows >= 4096 and rows <= 32768;
-    DJ_HOST_ASSERT(routed.dim() == 2 and routed.size(1) == 1536 and ((rows > 0 and rows <= 64) or (rows > 128 and rows < 1024) or prefill));
+    DJ_HOST_ASSERT(routed.dim() == 2 and routed.size(1) == 1536 and ((rows > 0 and rows <= 64) or (rows > 128 and rows <= 32768)));
     DJ_HOST_ASSERT(weight.dim() == 2 and weight.size(0) == 3072 and weight.size(1) == 1536);
     DJ_HOST_ASSERT(shared.dim() == 2 and shared.size(0) == rows and shared.size(1) == 3072);
     DJ_HOST_ASSERT(gate.dim() == 1 and gate.size(0) == rows and
@@ -335,9 +346,9 @@ static std::optional<torch::Tensor> m2_project_and_add_shared(const torch::Tenso
 
     const auto result = torch::empty_like(shared);
     if (prefill or rows > 128) {
-        // The 3072-column up projection uses eight N tiles at the upper decode sizes.
+        const bool wide = rows < 1024 ? rows >= 768 : m2_wide_projection_tile(rows, 3072);
         const auto tile = prefill ? "256, 256, 256, 128, 128, 128" :
-                          rows >= 768 ? "128, 384, 256, 128, 128, 128" : "128, 256, 256, 128, 128, 128";
+                          wide ? "128, 384, 256, 128, 128, 128" : "128, 256, 256, 128, 128, 128";
         const auto code = std::format(R"(
 #include <deep_gemm/m2_prefill_output.hpp>
 namespace deep_gemm {{
@@ -430,13 +441,14 @@ static void m2_prepare_inputs(const torch::Tensor& x, const torch::Tensor& down,
         }
     }
     const bool prefill = rows >= 4096;
-    const bool medium = decode and rows >= 384 and rows < 1024;
+    const bool medium = (decode and rows >= 384 and rows < 1024) or
+                        (cores == 32 and rows >= 1024 and rows < 4096);
     const auto task = (prefill or medium) ?
         std::format("PrepareGroupedInputs<{}, {}>", prefill ? 48 * 1024 : 12 * 1024, fp4) :
         std::format("PrepareInputs<{}, {}>", rows >= 32, fp4);
-    // For 897-1023 rows, four N tiles give each of the 32 Cube cores one down-projection tile.
+    const bool wide = medium and (rows < 1024 ? rows >= 768 : m2_wide_projection_tile(rows, 1536));
     const auto tile = prefill ? "256, 256, 256, 128, 128, 128" :
-                      medium and rows >= 768 ? "128, 384, 256, 128, 128, 128" :
+                      wide ? "128, 384, 256, 128, 128, 128" :
                       medium ? "128, 256, 256, 128, 128, 128" : "128, 64, 512, 128, 64, 128";
     const auto code = std::format(R"(
 #include <deep_gemm/{}>

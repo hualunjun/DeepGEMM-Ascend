@@ -179,6 +179,7 @@ output = dg.m2_mega_moe(
 
 - 高吞吐模板下，EP8 注册容量至少 4096 行时，三种精度在默认 beta 下都能查表。W4A8 的 AIV0 在展开权重期间预取路由输入，AIV1 负责激活、量化和回传。W4A4 将路由输入缓冲从三级加深到五级。无需新增调用参数。
 - 显式传 `low_latency=True` 且使用 BF16 升维时，每卡 129～1023 行可以在升维 GEMM 内完成共享加权。再启用 `fused_input_prepare=True`，每卡 384～767 行的输入降维使用 `128 × 256 × 256` 分块，768～1023 行使用 `128 × 384 × 256` 分块，按 12 KiB 分组搬运并量化。
+- 每卡 1024～4095 行时，前后投影的优化对两种模板都生效。启用 `fused_input_prepare=True` 后，32 核设备上的入口按 12 KiB 分组量化。出口使用连续 ND 布局的 BF16 升维权重时，可以在升维内完成共享加权。降维和升维分别根据输出列数与最后一轮的空闲核数选择 `128 × 256 × 256` 或 `128 × 384 × 256` 分块。无需更改 `low_latency` 或缓冲区注册容量。
 - 路由权重在 Linear2 输入量化前乘入。共享权重在共享 Linear2 输出后乘入，再与升维结果相加。模型侧直接使用 `output`，避免重复加权或再次叠加共享专家。
 - 使用 NPU Graph 时，在捕获前确定模板和 beta。切换时使用对应配置已经捕获的图，或重新捕获。重放旧图不会重新执行 Python 选择逻辑。
 
@@ -263,7 +264,7 @@ dist.destroy_process_group()  # 仅在本示例自行初始化且不再需要通
 for mode in w8a8 w4a8 w4a4
 do
     torchrun --standalone --nproc-per-node=8 tests/test_m2_projected_precision.py \
-        --mode "$mode" --sizes 1 3 4 16 17 64 65 128 129 512 960 1024 1025 4096 4097 32768 --seeds 127 \
+        --mode "$mode" --sizes 1 3 4 16 17 64 65 128 129 512 960 1023 1024 1025 1536 2048 2049 3072 4095 4096 4097 32768 --seeds 127 \
         --check-unfused --check-dispatch --output-dir "precision-$mode"
 done
 torchrun --standalone --nproc-per-node=8 tests/bench_m2_projected_mma.py --output latency.jsonl

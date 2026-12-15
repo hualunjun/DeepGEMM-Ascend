@@ -107,7 +107,7 @@ def check_fused_input_quantization():
 
     # Exercise the full-row path and both grouped paths with incomplete tails.
     gen = torch.Generator(device=w.device).manual_seed(3647)
-    for m in (32, 385, 4096, 4097):
+    for m in (32, 385, 1024, 1025, 2049, 4095, 4096, 4097):
         samples = torch.randn(m, 3072, dtype=torch.bfloat16, device=w.device, generator=gen)
         for fp4 in (False, True):
             expected = (*quantize(samples[:, :1536].contiguous(), fp4), *quantize(samples))
@@ -143,8 +143,9 @@ def run(args):
     if args.task == 'precision':
         check_shared_sum()
         if args.bf16_up and dg.get_num_sms() == 32:
-            check_bf16_output_projection(17)
-            check_bf16_output_projection(4097)  # Prefill with an incomplete final MAD tile.
+            # Cover both N tile widths, partial M tiles and the prefill boundary.
+            for m in (17, 1024, 1025, 2049, 4095, 4097):
+                check_bf16_output_projection(m)
         if args.fused_inputs:
             check_fused_input_quantization()
     capacity = max(CAPACITY, max(args.sizes))

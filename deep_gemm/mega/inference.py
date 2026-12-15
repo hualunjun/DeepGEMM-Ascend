@@ -275,7 +275,8 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
     a BF16 [3072,1536] weight in output-channel order to project the BF16
     combine result directly. On 32 AI cores with a contiguous ND weight,
     the BF16 path can fuse projection and shared add for 2 to 64 local
-    decode tokens or 4096 to 32768 prefill tokens per rank. Passing
+    decode tokens, 1024 to 4095 tokens with either template, or 4096 to
+    32768 prefill tokens per rank. Passing
     low_latency=True also enables this fusion for 129 to 1023 local tokens.
     For an MXFP8 projection, pass (weight, scales)
     with shapes [3072,1536] and [3072,24]. For fixed MXFP8 weights, prepare
@@ -373,7 +374,7 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
         return torch.empty_like(x, memory_format=torch.contiguous_format)
     prefill_sum = 4096 <= m <= 32768 and low_latency is not True
     decode_sum = (2 <= m <= 64 and low_latency is not False) or (128 < m < 1024 and low_latency is True)
-    if bf16_up and (decode_sum or prefill_sum):
+    if bf16_up and (decode_sum or 1024 <= m < 4096 or prefill_sum):
         output = _C._m2_project_and_add_shared(routed, up_projection, shared, gates[:, 12])
         if output is not None:
             return output

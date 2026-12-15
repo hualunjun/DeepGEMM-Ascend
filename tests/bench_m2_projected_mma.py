@@ -91,7 +91,8 @@ def run(args):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--sizes', nargs='+', type=int, default=[1, 2, 4, 8, 16, 32, 64, 128, 256, 384, 512,
-                                                               640, 768, 896, 960, 1023, 1024, 2048, 4096,
+                                                               640, 768, 896, 960, 1023, 1024, 1025, 1536,
+                                                               2048, 2049, 3072, 4095, 4096,
                                                                8192, 16384, 32768])
     parser.add_argument('--modes', nargs='+', choices=MMA, default=list(MMA))
     parser.add_argument('--seeds', nargs='+', type=int, default=[127, 542, 983])

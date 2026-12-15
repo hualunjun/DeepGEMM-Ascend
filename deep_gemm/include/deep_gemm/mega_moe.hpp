@@ -523,9 +523,11 @@ struct DispatchPull {
     static constexpr bool kBalanceDispatch = kBalanceDecodeRows or (kLowLatency and kProjectedW4EP8<kWorkspace>);
     static constexpr bool kUnitStride = kPeerReturn and kProjectedW4EP8<kWorkspace>;
     // The producer and all consumers must agree on the number of counters.
+    // Split EP8 epilogues can publish all completions to the first shard.
     // The reserved workspace layout stays unchanged.
     static constexpr uint32_t kProgressShards = comm::kActiveProgressShards<
-        kBalanceDispatch or kW4Prefill<kWorkspace, kLowLatency>>;
+        kBalanceDispatch or kW4Prefill<kWorkspace, kLowLatency> or
+        kSplitM2Epilogue<kWorkspace, kLowLatency>>;
     static constexpr uint32_t kInputRowBytes = kWorkspace.config.hidden / (kWorkspace.config.linear1_fp4 ? 2 : 1);
 
     __gm__ uint32_t* src_m_end = nullptr;
@@ -1249,9 +1251,13 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
     // When AIV0 handles pulls, return a full block per turn across the lanes.
     constexpr uint32_t kThroughputRows = kWeightPull or (kSplitEpilogue and kProjectedW4EP8<kWorkspace>) ?
         ceil_div(BLOCK_M, kNumAICores) : kNumCommRowsPerStep;
-    // Scale contiguous sends with the expected per-peer load, keeping at
-    // least four rows per turn to amortize progress polling.
-    const uint32_t return_rows = not kLowLatency ? kThroughputRows :
+    // With split W8A8 epilogues AIV0 pulls inputs. Let AIV1 finish its
+    // share of one routed block per turn near the decode crossover. The
+    // existing slot locks still protect reuse when a lane sends eight rows.
+    const bool batch_fp8_returns = kSplitEpilogue and kConfig.routed_w8a8 and
+        num_tokens >= 896 and num_tokens <= 1024;
+    const uint32_t return_rows = not kLowLatency ?
+        (batch_fp8_returns ? ceil_div(BLOCK_M, kNumAICores) : kThroughputRows) :
         (kPeerReturn and kProjectedW4EP8<kWorkspace> ? max(4u, ceil_div(num_tokens, 64u)) : 1u);
     constexpr bool kAssist = kAssistM2Decode<kWorkspace, kLowLatency, kBalanceDecodeRows>;
     constexpr bool kEarlyM2 = kPipelineM2Combine<kWorkspace, kLowLatency, kRMSNorm, rmsnorm_type>;

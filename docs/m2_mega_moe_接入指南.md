@@ -167,6 +167,7 @@ output = dg.m2_mega_moe(
 ```
 
 - `low_latency` 控制专家计算和通信模板。`fused_input_prepare=True` 独立控制入口降维和量化融合，两种模板都能使用。启用时不要同时传 `shared_input_stream`。
+- `low_latency_projection` 是可选的投影策略。省略或传 `None` 时沿用 `low_latency` 的原有行为，包括自动模式。传 `True` 时允许使用低延迟投影的分块和 BF16 升维融合策略，传 `False` 时使用高吞吐投影策略。这个参数只影响本地不足 1024 行的投影，不改变路由、共享专家、激活函数或跨卡通信模板。
 - `activation` 可选 `"situglu"` 和 `"swiglu"`。投影版缓冲区默认使用 SiTUGLU，单次调用可以覆盖缓冲区的设置。SwiGLU 计算 `silu(gate) * up`，调用时省略 `situglu_betas`。切换激活可复用现有权重和缓冲区，各 rank 须一致，图模式需重新捕获。
 - `situglu_betas=(gate_beta, up_beta)` 对路由和共享专家同时生效。两个值都要是有限正数，各 rank 传相同值。自定义 beta 走直接计算。下表的查表条件仅适用于 EP8、SiTUGLU 和默认值 `(10, 10)`。
 - 每张卡按本地实际输入行数 M 选择低延迟模板内部的分工。切换到按目的卡回传后，发往同一卡的 BF16 结果按连续行发送。各 rank 仍须统一选择低延迟或高吞吐模板。
@@ -177,9 +178,33 @@ output = dg.m2_mega_moe(
 | W4A4 | M ≥ 17 | 17～1024 行 | M ≥ 17 时每四个路由 Linear1 波次分担三个 |
 | W8A8 | 直接计算 | 65～128 行 | M ≥ 65 时每四个路由 Linear1 波次分担三个 |
 
+固定低延迟投影、单独试验高吞吐专家主核时，可将上面调用中的两个调度参数和入口开关设为以下组合。所有 rank 的 `low_latency` 必须相同。变更选项后需要重新捕获计算图。
+
+```python
+output = dg.m2_mega_moe(
+    hidden_states, top12_ids, gates, down_projection, up_projection,
+    routed_l1, routed_l2, shared_l1, shared_l2, sym_buffer,
+    low_latency=False,             # 高吞吐专家主核
+    low_latency_projection=True,   # 保留低延迟投影策略
+    fused_input_prepare=True,
+    activation="situglu",
+    situglu_betas=(10.0, 10.0),
+)
+```
+
+| 每卡本地 M | 显式开启低延迟投影时的变化 |
+|---|---|
+| 1～128 | 2～64 行允许融合 BF16 升维和共享加权，入口分块不变 |
+| 129～383 | 允许融合 BF16 升维和共享加权 |
+| 384～767 | 同时为融合入口启用 12 KiB 分组量化和 `128 × 256 × 256` 的降维分块 |
+| 768～1023 | 同时为融合入口启用 12 KiB 分组量化和 `128 × 384 × 256` 的降维分块 |
+| 1024 及以上 | 忽略该覆盖参数，保持原有投影策略 |
+
+入口策略需要 `fused_input_prepare=True` 才生效。出口融合要求设备、BF16 权重和布局符合原有条件，无法融合时自动回退。MXFP8 升维不走 BF16 融合出口。这里的两项开关分别控制主核与投影，建议按业务形状对比整层 P50 和 P95 后再设置。
+
 - W8A8 路由专家在 EP8 低延迟模板下，若本卡实际输入为 768～1024 行，Linear2 会沿 K 维分三段启动。每段 512 列的激活和量化因子就绪后即可开始计算。分段保留原有累加顺序，无需新增调用参数。共享专家、W4A4 和 W4A8 路由专家沿用原调度。
 - 高吞吐模板下，EP8 注册容量至少 4096 行时，三种精度在默认 beta 下都能查表。W4A8 的 AIV0 在展开权重期间预取路由输入，AIV1 负责激活、量化和回传。W4A4 将路由输入缓冲从三级加深到五级。无需新增调用参数。
-- 显式传 `low_latency=True` 且使用 BF16 升维时，每卡 129～1023 行可以在升维 GEMM 内完成共享加权。再启用 `fused_input_prepare=True`，每卡 384～767 行的输入降维使用 `128 × 256 × 256` 分块，768～1023 行使用 `128 × 384 × 256` 分块，按 12 KiB 分组搬运并量化。
+- 选用低延迟投影且使用 BF16 升维时，每卡 129～1023 行可以在升维 GEMM 内完成共享加权。再启用 `fused_input_prepare=True`，每卡 384～767 行的输入降维使用 `128 × 256 × 256` 分块，768～1023 行使用 `128 × 384 × 256` 分块，按 12 KiB 分组搬运并量化。
 - 每卡 1024～4095 行时，前后投影的优化对两种模板都生效。启用 `fused_input_prepare=True` 后，32 核设备上的入口按 12 KiB 分组量化。出口使用连续 ND 布局的 BF16 升维权重时，可以在升维内完成共享加权。降维和升维分别根据输出列数与最后一轮的空闲核数选择 `128 × 256 × 256` 或 `128 × 384 × 256` 分块。无需更改 `low_latency` 或缓冲区注册容量。
 - 路由权重在 Linear2 输入量化前乘入。共享权重在共享 Linear2 输出后乘入，再与升维结果相加。模型侧直接使用 `output`，避免重复加权或再次叠加共享专家。
 - 使用 NPU Graph 时，在捕获前确定模板和 beta。切换时使用对应配置已经捕获的图，或重新捕获。重放旧图不会重新执行 Python 选择逻辑。
@@ -266,9 +291,25 @@ for mode in w8a8 w4a8 w4a4
 do
     torchrun --standalone --nproc-per-node=8 tests/test_m2_projected_precision.py \
         --mode "$mode" --sizes 1 3 4 16 17 64 65 128 129 512 960 1023 1024 1025 1536 2048 2049 3072 4095 4096 4097 32768 --seeds 127 \
-        --check-unfused --check-dispatch --output-dir "precision-$mode"
+        --check-unfused --check-dispatch --check-projection --output-dir "precision-$mode"
 done
 torchrun --standalone --nproc-per-node=8 tests/bench_m2_projected_mma.py --output latency.jsonl
 ```
 
 性能脚本按相同种子生成投影、共享专家、路由权重及输入，交替测量三条通路。每卡 1～1024 行显式选低延迟模板，更大档位选高吞吐模板。计时覆盖从 BF16 输入准备到 BF16 升维和共享加权的图回放，权重转换和首次编译在计时外。每个窗口取八卡中最慢的平均单次时延，单位为微秒。
+
+### 对比低延迟主核和高吞吐主核使用相同投影时的表现
+
+精度脚本加 `--check-projection` 后会同时检查两种交叉组合的整层输出和分发计数。性能脚本默认保留原有选型。加 `--hybrid-order` 后，脚本逐档交替运行低延迟主核和高吞吐主核，二者都用低延迟投影。反序复测对同一输入交换先后顺序。1024 行作为两套入口和出口策略已经相同的对照点。
+
+```bash
+for order in forward reverse
+do
+    torchrun --standalone --nproc-per-node=8 tests/bench_m2_projected_mma.py \
+        --modes w8a8 w4a8 --sizes 832 864 896 928 960 992 1023 1024 \
+        --seeds 127 542 983 741 1729 2503 --windows 160 \
+        --hybrid-order "$order" --output "projection-$order.jsonl"
+done
+```
+
+结果按 `mode`、`seed`、`m`、`low` 区分。配对模式中的 `low=true` 使用原低延迟路径，`low=false` 使用高吞吐主核并设置 `low_latency_projection=True`。脚本在计时窗口外核对两组输出。

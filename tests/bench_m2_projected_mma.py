@@ -42,7 +42,7 @@ def sample(op, m, windows):
     assert torch.equal(output, expected)
     graph.reset()
     align()
-    return us.cpu().tolist()
+    return us.cpu().tolist(), expected
 
 
 def run(args):
@@ -71,19 +71,31 @@ def run(args):
                 rng = torch.Generator().manual_seed(17 * seed + rank + m)
                 x = torch.randn(m, 3072, generator=rng, dtype=torch.bfloat16).npu()
                 shift = (i + j) % len(args.modes)
-                for mode in args.modes[shift:] + args.modes[:shift]:
-                    low = m <= 1024
+                for index, mode in enumerate(args.modes[shift:] + args.modes[:shift]):
+                    policies = [(m <= 1024, None)]
+                    if args.hybrid_order:
+                        policies = [(True, None), (False, True)]
+                        if (i + j + index + (args.hybrid_order == 'reverse')) % 2:
+                            policies.reverse()
+                    reference = None
+                    for low, projection in policies:
+                        def op():
+                            return dg.m2_mega_moe(x, ids, gates, down, up, *routed[mode], *shared, buffers[mode],
+                                                  low_latency=low, low_latency_projection=projection,
+                                                  fused_input_prepare=True)
 
-                    def op():
-                        return dg.m2_mega_moe(x, ids, gates, down, up, *routed[mode], *shared,
-                                              buffers[mode], low_latency=low, fused_input_prepare=True)
-
-                    us = sample(op, m, args.windows)
-                    result = dict(mode=mode, seed=seed, m=m, low=low, us=us, p50=statistics.median(us),
-                                  p95=statistics.quantiles(us, n=100, method='inclusive')[94])
-                    print(json.dumps(result), file=f)
-                    if not rank:
-                        print(seed, m, mode, round(result['p50'], 2), round(result['p95'], 2), flush=True)
+                        us, output = sample(op, m, args.windows)
+                        if reference is not None:
+                            assert torch.equal(output, reference), (seed, rank, m, mode)
+                        reference = output
+                        result = dict(mode=mode, seed=seed, m=m, low=low, us=us, p50=statistics.median(us),
+                                      p95=statistics.quantiles(us, n=100, method='inclusive')[94])
+                        if args.hybrid_order:
+                            result['low_latency_projection'] = projection
+                        print(json.dumps(result), file=f)
+                        if not rank:
+                            label = mode if not args.hybrid_order else mode + ('/LL' if low else '/HT+decode')
+                            print(seed, m, label, round(result['p50'], 2), round(result['p95'], 2), flush=True)
     for buf in buffers.values():
         buf.destroy()
 
@@ -96,11 +108,15 @@ if __name__ == '__main__':
                                                                8192, 16384, 32768])
     parser.add_argument('--modes', nargs='+', choices=MMA, default=list(MMA))
     parser.add_argument('--seeds', nargs='+', type=int, default=[127, 542, 983])
+    parser.add_argument('--hybrid-order', choices=('forward', 'reverse'),
+                        help='pair LL and HT with decode projections, alternating which runs first')
     parser.add_argument('--windows', type=int, default=60)
     parser.add_argument('--output', required=True, type=Path)
     args = parser.parse_args()
     if not all(1 <= m <= 32768 for m in args.sizes) or args.windows < 2:
         parser.error('expected 1..32768 rows and at least two timing windows')
+    if args.hybrid_order and max(args.sizes) > 1024:
+        parser.error('use --sizes with at most 1024 local tokens for paired decode timing')
     torch.npu.set_device(int(os.environ['LOCAL_RANK']))
     dist.init_process_group('hccl')
     try:

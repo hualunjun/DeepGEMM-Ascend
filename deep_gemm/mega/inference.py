@@ -265,7 +265,8 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
 def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
                 down_projection: torch.Tensor, up_projection: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
                 l1_weights, l2_weights, shared_l1_weights, shared_l2_weights, sym_buffer: SymmBuffer,
-                *, low_latency: bool | None = None, shared_input_stream: torch.npu.Stream | None = None,
+                *, low_latency: bool | None = None, low_latency_projection: bool | None = None,
+                shared_input_stream: torch.npu.Stream | None = None,
                 fused_input_prepare: bool = False, activation: str | None = None,
                 situglu_betas: tuple[float, float] | None = None,
                 cumulative_local_expert_recv_stats: torch.Tensor | None = None) -> torch.Tensor:
@@ -276,8 +277,16 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
     combine result directly. On 32 AI cores with a contiguous ND weight,
     the BF16 path can fuse projection and shared add for 2 to 64 local
     decode tokens, 1024 to 4095 tokens with either template, or 4096 to
-    32768 prefill tokens per rank. Passing
-    low_latency=True also enables this fusion for 129 to 1023 local tokens.
+    32768 prefill tokens per rank. With the decode projection policy, this
+    fusion is also available for 129 to 1023 local tokens.
+
+    low_latency selects the expert and communication template across the EP
+    group. For fewer than 1024 local tokens, low_latency_projection can
+    independently select the decode tiling for fused input preparation and
+    the BF16 output fusion policy. None follows low_latency, including its
+    automatic mode. For example, use low_latency=False, low_latency_projection=True
+    and fused_input_prepare=True for decode projections with a throughput core.
+
     For an MXFP8 projection, pass (weight, scales)
     with shapes [3072,1536] and [3072,24]. For fixed MXFP8 weights, prepare
     the scales once when loading the model::
@@ -316,6 +325,10 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
     if x.ndim != 2 or x.size(1) != 3072 or x.dtype != torch.bfloat16:
         raise ValueError("expected BF16 x [M,3072]")
     m = x.size(0)
+    if low_latency_projection is not None and not isinstance(low_latency_projection, bool):
+        raise TypeError("low_latency_projection must be a bool or None")
+    if low_latency_projection is None or m >= 1024:
+        low_latency_projection = low_latency
     if m > sym_buffer.num_max_tokens_per_rank:
         raise ValueError("token count exceeds registered capacity")
     if topk_ids.shape != (m, 12) or topk_ids.dtype not in (torch.int32, torch.int64):
@@ -358,7 +371,8 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
     if fused_input_prepare:
         # Combine can reuse the BF16 down-projection storage once its quantization has finished.
         _C._m2_prepare_inputs(x.contiguous(), down_projection.contiguous(), sym_buffer.x[:m], sym_buffer.x_sf[:m],
-                              sym_buffer.shared_l1_acts[:m], sym_buffer.shared_l1_acts_sf[:m], routed, routes, low_latency is True)
+                              sym_buffer.shared_l1_acts[:m], sym_buffer.shared_l1_acts_sf[:m], routed, routes,
+                              low_latency_projection is True)
     else:
         latent = x @ down_projection
         _C._dynamic_mx_quant_into(latent, sym_buffer.x[:m], sym_buffer.x_sf[:m], 0 if sym_buffer.linear1_fp4 else 1)
@@ -373,7 +387,8 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
         # Empty ranks still participate in dispatch and combine above.
         return torch.empty_like(x, memory_format=torch.contiguous_format)
     prefill_sum = 4096 <= m <= 32768 and low_latency is not True
-    decode_sum = (2 <= m <= 64 and low_latency is not False) or (128 < m < 1024 and low_latency is True)
+    decode_sum = ((2 <= m <= 64 and low_latency_projection is not False) or
+                  (128 < m < 1024 and low_latency_projection is True))
     if bf16_up and (decode_sum or 1024 <= m < 4096 or prefill_sum):
         output = _C._m2_project_and_add_shared(routed, up_projection, shared, gates[:, 12])
         if output is not None:
@@ -389,7 +404,7 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
         _C.fp8_gemm_nt((up_input, sym_buffer.x_sf[:m]), up_projection, projected, recipe=(1, 1, 32))
     # The BF16 projection is a fresh tensor. Stream large batches in place
     # to avoid materializing both branches and the result in FP32.
-    if m <= 64 or (bf16_up and (m <= 128 or prefill_sum or (low_latency is True and m < 1024))):
+    if m <= 64 or (bf16_up and (m <= 128 or prefill_sum or decode_sum)):
         _C._m2_shared_sum_(projected, shared, gates[:, 12])
         return projected
     return torch.addcmul(projected.float(), shared.float(), gates[:, 12:13].float()).bfloat16()

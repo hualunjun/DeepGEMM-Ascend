@@ -135,12 +135,16 @@ def measure(output, golden):
     return result
 
 
-def verify_dispatch(rank, buf, down, up, rw, sw):
+def verify_dispatch(rank, buf, down, up, rw, sw, check_projection):
     """Check local decode ownership and dispatch ring reuse against throughput."""
     # Every rank selects the same template. Individual ranks can select different
     # dispatch schedules even when the local token count is zero.
     cases = [('uneven', (0, 3, 4, 16, 17, 64, 129, 1024)[rank]),
              ('masked', 256), ('hot', 2048), ('shared', 256)]
+    policies = [(True, None), (False, None)]
+    if check_projection:
+        cases.append(('projection_edges', (0, 2, 128, 129, 383, 384, 896, 1023)[rank]))
+        policies.extend([(False, True), (True, False)])
     if buf.mma_type == W8A8:
         # Exercise different local Linear2 schedules in one group and force
         # repeated ring reuse while the segmented schedule is active.
@@ -160,16 +164,16 @@ def verify_dispatch(rank, buf, down, up, rw, sw):
         dist.all_reduce(counts)
         local = counts.chunk(dist.get_world_size())[rank]
         first = None
-        for low in (True, False):
+        for low, projection in policies:
             stats = torch.zeros_like(local)
             output = dg.m2_mega_moe(x, ids.int(), gates, down, up, *rw, *sw, buf,
-                                    low_latency=low, fused_input_prepare=True,
-                                    cumulative_local_expert_recv_stats=stats)
+                                    low_latency=low, low_latency_projection=projection,
+                                    fused_input_prepare=True, cumulative_local_expert_recv_stats=stats)
             align()
             assert output.shape == x.shape and output.isfinite().all(), (case, rank, low)
             assert torch.equal(stats, local), (case, rank, low)
             if first is not None:
-                assert torch.equal(output, first), (case, rank, 'template mismatch')
+                assert torch.equal(output, first), (case, rank, low, projection, 'template mismatch')
             first = output.clone()
         if not rank:
             print(f'Dispatch check passed: {case}', flush=True)
@@ -193,7 +197,7 @@ def run(args, rank, buf):
                for layer, sf in raw]
     sw = dg.transform_weights_for_mega_moe(*shared, mma_type=W8A8, activation=buf.activation)
     if args.check_dispatch:
-        verify_dispatch(rank, buf, down, up, rw, sw)
+        verify_dispatch(rank, buf, down, up, rw, sw, args.check_projection)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     failures = {}
     with (args.output_dir / f'rank-{rank}.jsonl').open('w', buffering=1) as log:
@@ -224,6 +228,16 @@ def run(args, rank, buf):
                     # Check equality before using one copy for both templates' error metrics.
                     if True in outputs:
                         torch.testing.assert_close(outputs[True], outputs[False], atol=0, rtol=0)
+                    if args.check_projection:
+                        # Compare both overrides to the full tensor before sampling the reference.
+                        for low in modes if m <= CAPACITY else (False,):
+                            stats = torch.zeros_like(local)
+                            mixed = dg.m2_mega_moe(
+                                x, ids, gates, down, up, *rw, *sw, buf, low_latency=low,
+                                low_latency_projection=not low, fused_input_prepare=True,
+                                cumulative_local_expert_recv_stats=stats, activation=override, situglu_betas=betas)
+                            torch.testing.assert_close(stats, local, atol=0, rtol=0)
+                            torch.testing.assert_close(mixed, outputs[False], atol=0, rtol=0)
                     if args.check_unfused:
                         plain = dg.m2_mega_moe(x, ids, gates, down, up, *rw, *sw, buf, low_latency=False,
                                                activation=override, situglu_betas=betas)
@@ -254,6 +268,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--mode', choices=MMA, default='w8a8')
     parser.add_argument('--sample-rows', type=int, default=0, help='sample evenly spaced reference rows, default all')
+    parser.add_argument('--check-projection', action='store_true',
+                        help='also override the projection policy independently of the expert template')
     parser.add_argument('--check-dispatch', action='store_true',
                         help='compare templates on uneven ranks, sparse, concentrated and shared-only routes')
     parser.add_argument('--check-unfused', action='store_true', help='also compare with CANN input quantization')

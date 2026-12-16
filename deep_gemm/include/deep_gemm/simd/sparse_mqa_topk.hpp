@@ -14,10 +14,23 @@ struct alignas(32) State {
     uint16_t threshold;
 };
 
+template <uint32_t Capacity, bool Wide = false>
+struct Pool;
+
 template <uint32_t Capacity>
-struct alignas(32) Pool {
+struct alignas(32) Pool<Capacity, false> {
     uint16_t keys[Capacity];
     uint16_t columns[Capacity];
+    State state;
+};
+
+// Paged rows can exceed 65536 tokens. Store the upper half separately
+// to reuse the same 128-lane predicates and stable 16-bit gathers.
+template <uint32_t Capacity>
+struct alignas(32) Pool<Capacity, true> {
+    uint16_t keys[Capacity];
+    uint16_t columns[Capacity];
+    uint16_t upper[Capacity];
     State state;
 };
 
@@ -190,8 +203,8 @@ __simd_vf__ inline void select_row(__ubuf__ uint16_t* keys, __ubuf__ uint16_t* p
     }
 }
 
-template <uint32_t Capacity>
-__simd_callee__ inline void rebuild(__ubuf__ Pool<Capacity>& pool, __ubuf__ uint16_t* scratch,
+template <uint32_t Capacity, bool Wide>
+__simd_callee__ inline void rebuild(__ubuf__ Pool<Capacity, Wide>& pool, __ubuf__ uint16_t* scratch,
                                     uint32_t n, uint32_t k) {
     select_positions<true>(pool.keys, scratch, n, k, &pool.state);
     const auto all = asc_create_mask_b16(PAT_ALL);
@@ -211,6 +224,12 @@ __simd_callee__ inline void rebuild(__ubuf__ Pool<Capacity>& pool, __ubuf__ uint
         asc_select(column, column, zero, lanes);
         // Stable selected positions are >= their destination. The two gathers
         // consume a chunk before its compacted output overwrites that chunk.
+        if constexpr (Wide) {
+            vector_uint16_t upper;
+            asc_gather(upper, pool.upper, index, lanes);
+            asc_select(upper, upper, zero, lanes);
+            asc_storealign(pool.upper + i, upper, write);
+        }
         asc_storealign(pool.keys + i, key, write);
         asc_storealign(pool.columns + i, column, write);
     }
@@ -218,8 +237,8 @@ __simd_callee__ inline void rebuild(__ubuf__ Pool<Capacity>& pool, __ubuf__ uint
     asc_mem_bar(VST_VLD);
 }
 
-template <uint32_t Capacity>
-__simd_vf__ inline void reset(__ubuf__ Pool<Capacity>* pools) {
+template <uint32_t Capacity, bool Wide>
+__simd_vf__ inline void reset(__ubuf__ Pool<Capacity, Wide>* pools) {
     for (uint32_t i = 0; i < 2; ++i) {
         pools[i].state.size = 0;
         pools[i].state.bytes = 0;
@@ -227,14 +246,14 @@ __simd_vf__ inline void reset(__ubuf__ Pool<Capacity>* pools) {
     }
 }
 
-template <uint32_t Capacity, bool Filter>
-__simd_vf__ inline void update(__ubuf__ Pool<Capacity>& pool, __ubuf__ uint16_t* scratch,
-                               __ubuf__ uint16_t* scores, uint32_t range, uint32_t k) {
-    const uint32_t count = range >> 16;
+template <uint32_t Capacity, bool Filter, uint32_t Split = kSplitKV, bool Wide = false>
+__simd_vf__ inline void update(__ubuf__ Pool<Capacity, Wide>& pool, __ubuf__ uint16_t* scratch,
+                               __ubuf__ uint16_t* scores, uint32_t range, uint32_t k, uint32_t valid_tokens = 0) {
+    const uint32_t count = Wide ? valid_tokens : range >> 16;
     // Consume the previous squeeze count on the next VF. There is a whole
     // score reduction between the store of the count and this scalar load.
     uint32_t size = pool.state.size + pool.state.bytes / sizeof(uint16_t);
-    if (size + count > Capacity || (size >= k + kSplitKV && pool.state.threshold == 0)) {
+    if (size + count > Capacity || (size >= k + Split && pool.state.threshold == 0)) {
         rebuild(pool, scratch, size, k);
         size = padded_k(k);
     }
@@ -245,9 +264,9 @@ __simd_vf__ inline void update(__ubuf__ Pool<Capacity>& pool, __ubuf__ uint16_t*
         asc_loadalign_brc(threshold, &pool.state.threshold);
     else
         asc_duplicate_scalar(threshold, uint16_t(0), all);
-    // Retain the masks in registers. Two unaligned squeezes use exactly the
-    // same predicates, eliminating the split-local index reload and gather.
-    constexpr uint32_t chunks = kSplitKV / 128;
+    // Retain the masks in registers. All unaligned squeezes use the same
+    // predicates, eliminating the split-local index reload and gather.
+    constexpr uint32_t chunks = Split / 128;
     vector_bool pass[chunks];
     auto keys = pool.keys + size;
     auto columns = pool.columns + size;
@@ -273,13 +292,28 @@ __simd_vf__ inline void update(__ubuf__ Pool<Capacity>& pool, __ubuf__ uint16_t*
         asc_squeeze_and_storeunalign(columns, packed, index_cursor, column, pass[j]);
     }
     asc_squeeze_and_storeunalign_finalize(columns, index_cursor);
+    if constexpr (Wide) {
+        // A paged split starts at a multiple of Split and cannot cross 64K.
+        static_assert(65536 % Split == 0);
+        auto upper = pool.upper + size;
+        vector_uint16_t high;
+        asc_duplicate_scalar(high, static_cast<uint16_t>(range >> 16), all);
+        vector_store_unalign high_cursor;
+        asc_squeeze_and_storeunalign_init();
+        #pragma unroll
+        for (uint32_t j = 0; j < chunks; ++j) {
+            vector_uint16_t packed;
+            asc_squeeze_and_storeunalign(upper, packed, high_cursor, high, pass[j]);
+        }
+        asc_squeeze_and_storeunalign_finalize(upper, high_cursor);
+    }
     asc_storealign_squeeze_status(&pool.state.bytes);
     asc_mem_bar(VST_LD);
     asc_mem_bar(VST_VLD);
 }
 
-template <uint32_t Capacity>
-__simd_vf__ inline void finish(__ubuf__ Pool<Capacity>& pool, __ubuf__ uint16_t* scratch,
+template <uint32_t Capacity, bool Wide>
+__simd_vf__ inline void finish(__ubuf__ Pool<Capacity, Wide>& pool, __ubuf__ uint16_t* scratch,
                                uint32_t k, uint32_t merge_size = 0) {
     rebuild(pool, scratch, merge_size ? merge_size : pool.state.size + pool.state.bytes / sizeof(uint16_t), k);
 }

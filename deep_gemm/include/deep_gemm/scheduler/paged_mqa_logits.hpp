@@ -30,7 +30,8 @@ __aicore__ inline PagedMQARequestInfo make_paged_mqa_request(uint32_t q, uint32_
     };
 }
 
-template <uint32_t kNumQTokensPerBlock, uint32_t SPLIT_KV, uint32_t kPageSizeValue, uint32_t kNumHeads>
+template <uint32_t kNumQTokensPerBlock, uint32_t SPLIT_KV, uint32_t kPageSizeValue, uint32_t kNumHeads,
+          bool kWholeRows = false>
 struct PagedMQALogitsScheduler {
     static constexpr uint32_t kPageSize = kPageSizeValue;
 
@@ -59,14 +60,23 @@ struct PagedMQALogitsScheduler {
         block_table(block_table),
         block_table_row_stride(block_table_row_stride),
         kv_page_stride_bytes(kv_page_stride_bytes) {
-        const uint32_t metadata_idx = core_id * 2;
-        // Metadata KV offsets are in tokens, aligned to SPLIT_KV.
-        q_token_idx = metadata[metadata_idx];
-        kv_token_idx = metadata[metadata_idx + 1];
-        end_q_token_idx = metadata[metadata_idx + 2];
-        end_kv_token_idx = metadata[metadata_idx + 3];
+        if constexpr (kWholeRows) {
+            // Each core owns a disjoint interval of Q, even within a request.
+            // Keep the global num_q_tokens for the transposed Q scale stride.
+            q_token_idx = core_id * num_q_tokens / get_block_num();
+            end_q_token_idx = (core_id + 1) * num_q_tokens / get_block_num();
+            kv_token_idx = end_kv_token_idx = 0;
+        } else {
+            const uint32_t metadata_idx = core_id * 2;
+            // Metadata KV offsets are in tokens, aligned to SPLIT_KV.
+            q_token_idx = metadata[metadata_idx];
+            kv_token_idx = metadata[metadata_idx + 1];
+            end_q_token_idx = metadata[metadata_idx + 2];
+            end_kv_token_idx = metadata[metadata_idx + 3];
+        }
         if (!done())
-            request = make_paged_mqa_request<kNumQTokensPerBlock>(q_token_idx, num_q_tokens, context_lens, indices);
+            request = make_paged_mqa_request<kNumQTokensPerBlock>(
+                q_token_idx, kWholeRows ? end_q_token_idx : num_q_tokens, context_lens, indices);
     }
 
     __aicore__ bool done() const {
@@ -91,7 +101,8 @@ struct PagedMQALogitsScheduler {
             q_token_idx = request.q_token_start + request.num_q_tokens;
             kv_token_idx = 0;
             if (!done())
-                request = make_paged_mqa_request<kNumQTokensPerBlock>(q_token_idx, num_q_tokens, context_lens, indices);
+                request = make_paged_mqa_request<kNumQTokensPerBlock>(
+                    q_token_idx, kWholeRows ? end_q_token_idx : num_q_tokens, context_lens, indices);
         }
         return false;
     }

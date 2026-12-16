@@ -72,6 +72,10 @@ ascending INT32 column indices in the compact sparse row. For BF16 scores and
 global KV token indices, use `sparse_mqa_logits_topk`. Both share the metadata
 of `fp8_fp4_sparse_mqa_logits` and stream reduced scores through UB.
 
+[`paged_mqa_logits_topk`](docs/paged_mqa_logits_topk.md) uses the cache and
+metadata of `fp8_fp4_paged_mqa_logits` and returns ascending INT32 logical
+token indices for each query. Short rows are padded with `INT32_MAX`.
+
 ### Utilities
 
 The library provides some utility functions besides the above kernels:

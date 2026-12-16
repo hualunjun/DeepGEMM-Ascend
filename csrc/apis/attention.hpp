@@ -382,7 +382,7 @@ static torch::Tensor get_paged_mqa_logits_metadata(
     return metadata;
 }
 
-static torch::Tensor fp8_fp4_paged_mqa_logits(
+static torch::Tensor paged_mqa_logits_forward(
     const std::pair<torch::Tensor, std::optional<torch::Tensor>>& q,
     const torch::Tensor& fused_kv_cache,
     const torch::Tensor& weights,
@@ -391,7 +391,7 @@ static torch::Tensor fp8_fp4_paged_mqa_logits(
     const torch::Tensor& schedule_meta,
     uint32_t max_context_len,
     const torch::Tensor& indices,
-    bool use_ascend_kv_layout
+    bool use_ascend_kv_layout, uint32_t topk
 ) {
     const auto& q_data = q.first;
     const auto& sf_q = q.second;
@@ -427,7 +427,7 @@ static torch::Tensor fp8_fp4_paged_mqa_logits(
         .head_dim = head_dim,
         .page_size = page_size,
     };
-    const PagedMQALogitsConfig config = select_paged_mqa_logits_config(desc);
+    auto config = select_paged_mqa_logits_config(desc);
 
     DJ_HOST_ASSERT(q_data.size(1) == 1);
     DJ_HOST_ASSERT(q_data.scalar_type() == torch::kFloat8_e4m3fn or q_data.scalar_type() == kPackedFP4);
@@ -451,16 +451,73 @@ static torch::Tensor fp8_fp4_paged_mqa_logits(
 
     const uint32_t num_cores = runtime->get_num_sms();
     DJ_HOST_ASSERT(schedule_meta.size(0) == static_cast<int64_t>(num_cores) + 1 and schedule_meta.size(1) == 2);
-    const uint32_t logits_stride = get_logits_stride(max_context_len);
-    auto logits = torch::empty_strided({num_q_tokens, max_context_len}, {logits_stride, 1}, q_data.options().dtype(torch::kBFloat16));
+    // A partially occupied second vector wave cannot hide a long KV scan.
+    // Use the request-aware KV schedule when merging a small K is cheaper.
+    const bool split_long = num_q_tokens < 2 * num_cores && topk <= 1024 && max_context_len > 16384;
+    const bool whole_rows = topk && num_q_tokens >= num_cores && !split_long;
+    const uint32_t logits_stride = topk ? topk : get_logits_stride(max_context_len);
+    torch::Tensor logits, partials;
+    if (topk) {
+        DJ_HOST_ASSERT(max_context_len <= 0x7fffffff && block_table.size(1) * page_size >= max_context_len);
+        DJ_HOST_ASSERT(q_data.device() == sf_q_view.device() && q_data.device() == fused_kv_cache.device() &&
+                       q_data.device() == weights.device() && q_data.device() == context_lens.device() &&
+                       q_data.device() == block_table.device() && q_data.device() == schedule_meta.device() &&
+                       q_data.device() == indices.device());
+        // Two score tiles per block, with at most two resident queries per AIV.
+        const bool single_query_tile = whole_rows && num_q_tokens <= 2 * num_cores;
+        config.mad_m = !single_query_tile && num_heads <= 32 ? 2 * num_heads : num_heads;
+        logits = torch::empty({num_q_tokens, topk}, q_data.options().dtype(torch::kInt));
+        if (!num_q_tokens)
+            return logits;
+        if (!whole_rows)
+            partials = torch::empty({num_q_tokens, num_cores, 3, sparse_topk::padded_k(topk)},
+                                    q_data.options().dtype(torch::kShort));
+    } else {
+        logits = torch::empty_strided({num_q_tokens, max_context_len}, {logits_stride, 1},
+                                       q_data.options().dtype(torch::kBFloat16));
+    }
     deep_gemm::launch_paged_mqa_logits(desc, config, use_ascend_kv_layout,
                                        static_cast<uint32_t>(weights.stride(0)), logits_stride,
                                        static_cast<uint32_t>(block_table.stride(0)),
                                        static_cast<uint64_t>(fused_kv_cache.stride(0)), q_data.data_ptr(),
                                        sf_q_view.data_ptr(), fused_kv_cache.data_ptr(), weights.data_ptr(),
                                        logits.data_ptr(), context_lens.data_ptr(), block_table.data_ptr(),
-                                       indices.data_ptr(), schedule_meta.data_ptr());
+                                       indices.data_ptr(), schedule_meta.data_ptr(), topk, whole_rows,
+                                       partials.defined() ? partials.data_ptr() : nullptr);
     return logits;
+}
+
+static torch::Tensor fp8_fp4_paged_mqa_logits(
+    const std::pair<torch::Tensor, std::optional<torch::Tensor>>& q,
+    const torch::Tensor& fused_kv_cache,
+    const torch::Tensor& weights,
+    const torch::Tensor& context_lens,
+    const torch::Tensor& block_table,
+    const torch::Tensor& schedule_meta,
+    uint32_t max_context_len,
+    const torch::Tensor& indices,
+    bool use_ascend_kv_layout
+) {
+    return paged_mqa_logits_forward(q, fused_kv_cache, weights, context_lens, block_table, schedule_meta,
+                                    max_context_len, indices, use_ascend_kv_layout, 0);
+}
+
+static torch::Tensor fp8_fp4_paged_mqa_logits_topk(
+    const std::pair<torch::Tensor, std::optional<torch::Tensor>>& q,
+    const torch::Tensor& fused_kv_cache,
+    const torch::Tensor& weights,
+    const torch::Tensor& context_lens,
+    const torch::Tensor& block_table,
+    const torch::Tensor& schedule_meta,
+    uint32_t max_context_len,
+    const torch::Tensor& indices,
+    uint32_t topk, bool use_ascend_kv_layout, bool sorted_index
+) {
+    DJ_HOST_ASSERT(topk > 0 && topk <= sparse_topk::kMaxK, "topk must be in [1, 4096]");
+    DJ_HOST_ASSERT(sorted_index, "Only ascending logical token indices are supported");
+    const c10::OptionalDeviceGuard guard(runtime->get_dry_run() ? std::nullopt : std::make_optional(q.first.device()));
+    return paged_mqa_logits_forward(q, fused_kv_cache, weights, context_lens, block_table, schedule_meta,
+                                    max_context_len, indices, use_ascend_kv_layout, topk);
 }
 
 
@@ -516,6 +573,16 @@ Short rows are padded with (-inf, -1). Supports 1 <= topk <= 4096, non-NaN logit
           py::arg("context_lens"), py::arg("block_table"), py::arg("schedule_meta"),
           py::arg("max_context_len"), py::arg("indices"),
           py::arg("use_ascend_kv_layout") = false);
+    m.def("fp8_fp4_paged_mqa_logits_topk", fp8_fp4_paged_mqa_logits_topk, R"doc(
+Return ascending INT32 logical token indices [T, topk] with INT32_MAX padding.
+Pass the same cache, per-token page tables and metadata as fp8_fp4_paged_mqa_logits.
+Rows with the same consecutive request ID must share pages and have nondecreasing
+context lengths. Supports non-NaN logits and 1 <= topk <= 4096.
+)doc", py::arg("q"), py::arg("kv_cache"), py::arg("weights"), py::arg("context_lens"),
+          py::arg("block_table"), py::arg("schedule_meta"), py::arg("max_context_len"),
+          py::arg("indices"), py::arg("topk"), py::arg("use_ascend_kv_layout") = false,
+          py::arg("sorted_index") = true);
+    m.attr("paged_mqa_logits_topk") = m.attr("fp8_fp4_paged_mqa_logits_topk");
 }
 
 } // namespace deep_gemm::attention_api

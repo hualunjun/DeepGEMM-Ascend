@@ -140,7 +140,8 @@ static void launch_paged_mqa_logits(
     void* fused_kv,
     void* weights, void* logits,
     void* context_lens, void* block_table,
-    void* indices, void* metadata
+    void* indices, void* metadata,
+    uint32_t topk, bool whole_rows, void* partials
 ) {
     const auto code = std::format(R"(
 #include <deep_gemm/mqa_logits.hpp>
@@ -151,7 +152,7 @@ static void __instantiate() {{
         {}, {}, {}, {},
         {}, {}, {},
         {}, {},
-        {}>);
+        {}, {}, {}>);
 }}
 )",
         desc.is_fp4 ? "true" : "false",
@@ -163,12 +164,14 @@ static void __instantiate() {{
         config.num_cd_stages,
         config.num_q_stages,
         config.num_kv_stages,
-        use_ascend_kv_layout ? "true" : "false");
+        use_ascend_kv_layout ? "true" : "false",
+        topk ? 5120u : 0u, whole_rows ? "true" : "false");
+    const auto name = topk ? "paged_mqa_logits_topk" : "paged_mqa_logits";
     if (runtime->get_dry_run()) {
-        jit->compile_without_load("paged_mqa_logits", code);
+        jit->compile_without_load(name, code);
         return;
     }
-    const auto kernel = jit->compile("paged_mqa_logits", code);
+    const auto kernel = jit->compile(name, code);
 
     const uint32_t qk_stride = desc.is_fp4 ? desc.head_dim / 2u : desc.head_dim;
     jit->launch(kernel, config.launch_options,
@@ -180,7 +183,7 @@ static void __instantiate() {{
                 gm_ptr<uint8_t>{qk_stride, reinterpret_cast<uintptr_t>(fused_kv)},
                 gm_ptr<uint8_t>{weights_stride, reinterpret_cast<uintptr_t>(weights)},
                 gm_ptr<uint8_t>{logits_stride, reinterpret_cast<uintptr_t>(logits)},
-                context_lens, block_table, indices, metadata);
+                context_lens, block_table, indices, metadata, partials);
 }
 
 } // namespace deep_gemm

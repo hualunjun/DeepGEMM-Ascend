@@ -78,6 +78,8 @@ from ._C import (
     fp8_fp4_paged_mqa_logits,
     get_sparse_mqa_logits_metadata,
     fp8_fp4_sparse_mqa_logits,
+    sparse_mqa_logits_topk,
+    fp8_fp4_sparse_mqa_logits_topk,
     # Mega kernels
     bf16_mega_gate,
     # Layout kernels

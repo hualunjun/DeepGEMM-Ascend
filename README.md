@@ -65,6 +65,13 @@ The `bf16_gemm_nn` and `fp8_fp4_gemm_nn` interfaces take `A[M, K]` and `B[K, N]`
 deep_gemm.bf16_gemm_nn(a, b, c=bias, d=d)
 ```
 
+### Streaming sparse attention
+
+[`fp8_fp4_sparse_mqa_logits_topk`](docs/sparse_mqa_logits_topk.md) returns only
+ascending INT32 column indices in the compact sparse row. For BF16 scores and
+global KV token indices, use `sparse_mqa_logits_topk`. Both share the metadata
+of `fp8_fp4_sparse_mqa_logits` and stream reduced scores through UB.
+
 ### Utilities
 
 The library provides some utility functions besides the above kernels:

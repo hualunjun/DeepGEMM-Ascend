@@ -177,7 +177,7 @@ static torch::Tensor fp8_fp4_paged_sparse_mqa_logits(
 
 // KV is token-major (DATA, SF), without packed tail padding.
 // Block i starts at i * sparse_block_kv + ks % sparse_block_kv for each query.
-static torch::Tensor fp8_fp4_sparse_mqa_logits(
+static void check_sparse_mqa_inputs(
     const std::pair<torch::Tensor, std::optional<torch::Tensor>>& q,
     const std::pair<torch::Tensor, torch::Tensor>& kv, const torch::Tensor& weights,
     const torch::Tensor& metadata,
@@ -193,7 +193,6 @@ static torch::Tensor fp8_fp4_sparse_mqa_logits(
     DJ_HOST_ASSERT(num_heads >= 4 and num_heads <= 32 and num_heads % 4 == 0);
     DJ_HOST_ASSERT(num_max_sparse_blocks > 0 and num_max_sparse_blocks <= 4096);
     check_sparse_mqa_q_and_weights(q_data, q.second, weights, num_q_tokens, num_heads);
-    const auto& sf_q = q.second.value();
 
     const auto& [kv_data, kv_sf] = kv;
     DJ_HOST_ASSERT(kv_data.device() == q_data.device() and kv_data.scalar_type() == q_data.scalar_type() and
@@ -202,7 +201,6 @@ static torch::Tensor fp8_fp4_sparse_mqa_logits(
     DJ_HOST_ASSERT(kv_sf.device() == q_data.device() and kv_sf.scalar_type() == torch::kShort and
                    kv_sf.dim() == 2 and kv_sf.is_contiguous() and kv_sf.size(0) == kv_data.size(0) and
                    kv_sf.size(1) == kHeadDim / MX_SF_DIVISOR);
-    const uint32_t num_kv_tokens = kv_data.size(0);
 
     // NOTES: The caller must match prepare's Q/KV sizes, sparse capacity, block size and active core count.
     // Only the allocation size is checked here; reading back the header would synchronize the stream.
@@ -211,7 +209,19 @@ static torch::Tensor fp8_fp4_sparse_mqa_logits(
     DJ_HOST_ASSERT(metadata.device() == q_data.device() and metadata.scalar_type() == torch::kInt and
                    metadata.dim() == 1 and metadata.is_contiguous() and
                    metadata.numel() == static_cast<int64_t>(layout.size_bytes / sizeof(uint32_t)));
+}
 
+static torch::Tensor fp8_fp4_sparse_mqa_logits(
+    const std::pair<torch::Tensor, std::optional<torch::Tensor>>& q,
+    const std::pair<torch::Tensor, torch::Tensor>& kv, const torch::Tensor& weights,
+    const torch::Tensor& metadata,
+    uint32_t num_max_sparse_blocks, uint32_t sparse_block_kv) {
+    check_sparse_mqa_inputs(q, kv, weights, metadata, num_max_sparse_blocks, sparse_block_kv);
+    const auto& [q_data, q_scale] = q;
+    const auto& sf_q = q_scale.value();
+    const auto& [kv_data, kv_sf] = kv;
+    const bool is_fp4 = q_data.scalar_type() == kPackedFP4;
+    const uint32_t num_q_tokens = q_data.size(0), num_heads = q_data.size(1), num_kv_tokens = kv_data.size(0);
     const uint32_t num_logits = num_max_sparse_blocks * sparse_block_kv;
     const uint32_t logits_stride = get_logits_stride(num_logits);
     auto logits = torch::empty_strided(
@@ -223,6 +233,51 @@ static torch::Tensor fp8_fp4_sparse_mqa_logits(
         weights.data_ptr(), logits.data_ptr(), metadata.data_ptr(), num_kv_tokens,
         sparse_block_kv, is_fp4);
     return logits;
+}
+
+template <bool kCompactOnly>
+static auto sparse_mqa_logits_topk_impl(
+    const std::pair<torch::Tensor, std::optional<torch::Tensor>>& q,
+    const std::pair<torch::Tensor, torch::Tensor>& kv, const torch::Tensor& weights,
+    const torch::Tensor& metadata,
+    uint32_t num_max_sparse_blocks, uint32_t sparse_block_kv, uint32_t topk
+) {
+    check_sparse_mqa_inputs(q, kv, weights, metadata, num_max_sparse_blocks, sparse_block_kv);
+    DJ_HOST_ASSERT(topk > 0 && topk <= sparse_topk::kMaxK, "topk must be in [1, 4096]");
+    const auto& data = q.first;
+    const uint32_t rows = data.size(0);
+    const uint32_t cores = std::min<uint32_t>(runtime->get_num_sms(), rows);
+    const c10::OptionalDeviceGuard guard(runtime->get_dry_run() ? std::nullopt : std::make_optional(data.device()));
+    torch::Tensor values;
+    if constexpr (!kCompactOnly)
+        values = torch::empty({rows, topk}, data.options().dtype(torch::kBFloat16));
+    auto indices = torch::empty({rows, topk}, data.options().dtype(torch::kInt));
+    const bool is_fp4 = data.scalar_type() == kPackedFP4;
+    const bool ub_rows = kCompactOnly && sparse_topk::use_ub_rows(
+        rows, num_max_sparse_blocks * sparse_block_kv, data.size(1), topk, is_fp4, cores, kv.first.size(0));
+    // Only a split group needs a stream-ordered buffer for its boundary candidates.
+    torch::Tensor partials;
+    if (!ub_rows)
+        partials = torch::empty({static_cast<int64_t>(sparse_topk::partial_elements(cores, topk))},
+                                data.options().dtype(torch::kShort));
+    launch_sparse_mqa_logits(rows, data.size(1), weights.stride(0), topk,
+        data.data_ptr(), kv.first.data_ptr(), kv.second.data_ptr(), q.second.value().data_ptr(),
+        weights.data_ptr(), kCompactOnly ? nullptr : values.data_ptr(), metadata.data_ptr(), kv.first.size(0), sparse_block_kv,
+        is_fp4, topk, indices.data_ptr(), ub_rows ? nullptr : partials.data_ptr(), kCompactOnly, ub_rows);
+    if constexpr (kCompactOnly)
+        return indices;
+    else
+        return std::make_pair(values, indices);
+}
+
+static torch::Tensor fp8_fp4_sparse_mqa_logits_topk(
+    const std::pair<torch::Tensor, std::optional<torch::Tensor>>& q,
+    const std::pair<torch::Tensor, torch::Tensor>& kv, const torch::Tensor& weights,
+    const torch::Tensor& metadata,
+    uint32_t num_max_sparse_blocks, uint32_t sparse_block_kv, uint32_t topk, bool sorted_index
+) {
+    DJ_HOST_ASSERT(sorted_index, "sparse MQA TopK requires sorted_index=True");
+    return sparse_mqa_logits_topk_impl<true>(q, kv, weights, metadata, num_max_sparse_blocks, sparse_block_kv, topk);
 }
 
 static torch::Tensor fp8_fp4_mqa_logits(
@@ -436,6 +491,20 @@ and active core count used to prepare it.
     m.def("fp8_fp4_sparse_mqa_logits", fp8_fp4_sparse_mqa_logits,
           py::arg("q"), py::arg("kv"), py::arg("weights"), py::arg("metadata"), py::arg("num_max_sparse_blocks"),
           py::arg("sparse_block_kv"));
+    m.def("fp8_fp4_sparse_mqa_logits_topk", fp8_fp4_sparse_mqa_logits_topk, R"doc(
+Return only ascending INT32 column indices in the compact sparse logits row.
+Pad short rows with INT32_MAX. No score output is allocated. Use metadata
+prepared for the same inputs and active core count. Supports 1 <= topk <= 4096.
+)doc", py::arg("q"), py::arg("kv"), py::arg("weights"), py::arg("metadata"),
+          py::arg("num_max_sparse_blocks"), py::arg("sparse_block_kv"), py::arg("topk"),
+          py::arg("sorted_index") = true);
+    m.def("sparse_mqa_logits_topk", sparse_mqa_logits_topk_impl<false>, R"doc(
+Stream token-major sparse MQA scores into TopK. Use get_sparse_mqa_logits_metadata
+with the same Q/K sizes, capacity, block size and active core count as the logits API.
+Return (BF16 values, INT32 global KV token indices) of shape [T, topk] in key order.
+Short rows are padded with (-inf, -1). Supports 1 <= topk <= 4096, non-NaN logits.
+)doc", py::arg("q"), py::arg("kv"), py::arg("weights"), py::arg("metadata"),
+          py::arg("num_max_sparse_blocks"), py::arg("sparse_block_kv"), py::arg("topk"));
     m.def("fp8_fp4_mqa_logits", fp8_fp4_mqa_logits,
           py::arg("q"), py::arg("kv"), py::arg("weights"),
           py::arg("cu_seq_len_k_start"), py::arg("cu_seq_len_k_end"),

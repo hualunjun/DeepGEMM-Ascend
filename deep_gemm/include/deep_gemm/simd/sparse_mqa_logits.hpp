@@ -2,6 +2,7 @@
 
 #include <deep_gemm/ascend.hpp>
 #include <deep_gemm/layout/sparse_mqa_logits.hpp>
+#include <deep_gemm/simd/sparse_mqa_topk.hpp>
 
 namespace deep_gemm {
 
@@ -44,7 +45,7 @@ __simd_callee__ inline void sparse_mqa_logits_make_sf_indices(vector_uint16_t& i
 
 template <
     uint32_t kSparseBlockKV, uint32_t kNumElems, uint32_t kNumHeads, uint32_t kLogitsStride,
-    uint32_t kNumQueries, bool kMappedOutput, bool kIsFP4, bool kConvert
+    uint32_t kNumQueries, bool kMappedOutput, bool kIsFP4, bool kConvert, bool kWholeRows = false
 >
 __simd_callee__ inline void sparse_mqa_logits_reduce(
     __ubuf__ bfloat16_t* score, __ubuf__ bfloat16_t* weights, __ubuf__ bfloat16_t* logits,
@@ -89,7 +90,7 @@ __simd_callee__ inline void sparse_mqa_logits_reduce(
     vector_uint16_t sf_indices;
     const auto all32 = asc_create_mask_b32(PAT_ALL);
     if constexpr (kConvert) {
-        static_assert(kNumConvertRows == kLogitsStride / 2);
+        static_assert(kWholeRows || kNumConvertRows == kLogitsStride / 2);
         sparse_mqa_logits_make_data_indices<kDataWords>(convert_indices);
         sparse_mqa_logits_make_sf_indices(sf_indices);
     }
@@ -152,6 +153,8 @@ __simd_callee__ inline void sparse_mqa_logits_reduce(
         const uint32_t mask_lo = q_idx ? mask1_lo : mask0_lo;
         const uint32_t mask_hi = q_idx ? mask1_hi : mask0_hi;
         auto query_logits = logits + q_idx * kLogitsStride;
+        if constexpr (kWholeRows)
+            query_logits += (q_idx ? output_begin1 : output_begin0);
         vector_store_unalign store_desc;
         vector_uint16_t output_mapping;
         const uint32_t map_begin = q_idx ? map_begin1 : map_begin0;
@@ -184,6 +187,13 @@ __simd_callee__ inline void sparse_mqa_logits_reduce(
                 asc_duplicate_scalar(selected_bits, static_cast<uint16_t>(selected >> (block_idx % 32)));
                 asc_and(selected_bits, selected_bits, block_bits, all);
                 asc_ne_scalar(mask, selected_bits, static_cast<uint16_t>(0), all);
+                // For a complete UB row, the compressed position already IS the column.
+                // Encode after the last head reduction, before the existing masked store.
+                if constexpr (kWholeRows) {
+                    vector_uint16_t key;
+                    sparse_topk::encode(key, reinterpret_cast<vector_uint16_t&>(value));
+                    value = reinterpret_cast<vector_bfloat16_t&>(key);
+                }
                 vector_bfloat16_t packed;
                 asc_squeeze_and_storeunalign(query_logits, packed, store_desc, value, mask);
             }
@@ -191,16 +201,22 @@ __simd_callee__ inline void sparse_mqa_logits_reduce(
         if constexpr (!kMappedOutput)
             asc_squeeze_and_storeunalign_finalize(query_logits, store_desc);
     }
+    if constexpr (kWholeRows)
+        asc_mem_bar(VST_VLD);
 }
 
-template <uint32_t kSparseBlockKV, uint32_t kNumElems, uint32_t kNumHeads, uint32_t kNumQueries, bool kIsFP4, bool kConvert>
+template <uint32_t kSparseBlockKV, uint32_t kNumElems, uint32_t kNumHeads, uint32_t kNumQueries,
+          bool kIsFP4, bool kConvert, bool kWholeRows>
 __simd_vf__ inline void vf_sparse_mqa_logits_reduce_select(
     __ubuf__ bfloat16_t* score, __ubuf__ bfloat16_t* weights, __ubuf__ bfloat16_t* logits,
     uint32_t mask0_lo, uint32_t mask0_hi, uint32_t mask1_lo, uint32_t mask1_hi,
-    __ubuf__ uint32_t* data_src, __ubuf__ uint32_t* data_dst, __ubuf__ uint16_t* sf_dst
+    __ubuf__ uint32_t* data_src, __ubuf__ uint32_t* data_dst, __ubuf__ uint16_t* sf_dst,
+    uint32_t begin0, uint32_t begin1
 ) {
-    sparse_mqa_logits_reduce<kSparseBlockKV, kNumElems, kNumHeads, layout::sparse_mqa_logits::kSplitKV, kNumQueries, false, kIsFP4, kConvert>(
-        score, weights, logits, mask0_lo, mask0_hi, mask1_lo, mask1_hi, data_src, data_dst, sf_dst, nullptr, 0, 0, 0, 0);
+    constexpr uint32_t stride = kWholeRows ? sparse_topk::kRowCapacity : layout::sparse_mqa_logits::kSplitKV;
+    sparse_mqa_logits_reduce<kSparseBlockKV, kNumElems, kNumHeads, stride, kNumQueries, false, kIsFP4, kConvert, kWholeRows>(
+        score, weights, logits, mask0_lo, mask0_hi, mask1_lo, mask1_hi, data_src, data_dst, sf_dst,
+        nullptr, 0, 0, 0, 0, begin0, begin1);
 }
 
 template <uint32_t kSparseBlockKV, uint32_t kNumElems, uint32_t kNumHeads, uint32_t kNumQueries>

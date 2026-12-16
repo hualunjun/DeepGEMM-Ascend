@@ -1,0 +1,203 @@
+{
+  "device": "Ascend 950DT",
+  "cann": "9.2.1",
+  "deep_gemm_base": "fd5d22d",
+  "deep_select": "e90f113",
+  "active_cores": 32,
+  "format": "MXFP4",
+  "head_count": 32,
+  "head_dim": 128,
+  "block": 8,
+  "capacity": 2048,
+  "length": 65536,
+  "event_groups": 5,
+  "iterations": 20,
+  "pmu_iterations": 15,
+  "accuracy": [
+    "PASS (4, 8192) K 512 cores 1",
+    "PASS (4, 32768) K 512 cores 1",
+    "PASS (9, 16384) K 512 cores 8",
+    "PASS (19, 16384) K 1 cores 8",
+    "PASS (19, 16384) K 17 cores 8",
+    "PASS (19, 16384) K 127 cores 8",
+    "PASS (19, 16384) K 511 cores 8",
+    "PASS (19, 16384) K 512 cores 8",
+    "PASS (19, 16384) K 513 cores 8",
+    "PASS (19, 16384) K 1024 cores 8",
+    "PASS (19, 16384) K 2048 cores 8",
+    "PASS (19, 16384) K 4096 cores 8",
+    "PASS (9, 16384) K 511 cores 8",
+    "PASS (19, 32768) K 4095 cores 8",
+    "PASS (3, 128) K 17 cores 3",
+    "PASS (1, 512) K 127 cores 1",
+    "PASS (1, 512) K 127 cores 1",
+    "PASS (1, 512) K 127 cores 1",
+    "PASS (13, 8192) K 511 cores 8",
+    "PASS (21, 8192) K 513 cores 8",
+    "PASS (1, 520) K 127 cores 1",
+    "PASS (11, 16384) K 513 cores 8",
+    "PASS (9, 32768) K 4096 cores 8",
+    "PASS (37, 32768) K 2048 cores 32",
+    "PASS (129, 8192) K 512 cores 32"
+  ],
+  "benchmarks": [
+    {
+      "T": 1024,
+      "K": 512,
+      "event_us": {
+        "plain": 295.26,
+        "plain+DeepSelect": 383.36,
+        "plain+DeepSelect+map": 414.61,
+        "fused": 392.68
+      },
+      "cpu_replay": {
+        "admitted": 4266203,
+        "total": 16777216,
+        "local_selections": 3148,
+        "nonempty_splits": 50392,
+        "partial_rows": 152,
+        "candidate_bytes": 622592
+      },
+      "pmu": {
+        "plain": {
+          "dur_ns": 293850.93333333335,
+          "aic_total_cycles": 15319263,
+          "aic_mad": 0.7315091110211426,
+          "aic_scalar": 0.07989584721201044,
+          "aic_mte1": 0.2161610537307294,
+          "aic_mte2": 0.006453983044406765,
+          "aic_mte3": 0.000004177746543706767,
+          "aic_fixpipe": 0.9926923075048447,
+          "aiv_total_cycles": 30661174,
+          "aiv_vec": 0.5285841634296322,
+          "aiv_scalar": 0.7826989312823093,
+          "aiv_mte2": 0.7447117611320582,
+          "aiv_mte3": 0.23210276071547709
+        },
+        "fused": {
+          "dur_ns": 392044.3333333333,
+          "aic_total_cycles": 19687341,
+          "aic_mad": 0.6122517297256747,
+          "aic_scalar": 0.06263364044121725,
+          "aic_mte1": 0.14311720070333384,
+          "aic_mte2": 0.0049408093096111345,
+          "aic_mte3": 0.0000032508198279773154,
+          "aic_fixpipe": 0.9928989362579316,
+          "aiv_total_cycles": 40962337,
+          "aiv_vec": 0.8156773235933336,
+          "aiv_scalar": 0.6329268312451235,
+          "aiv_mte2": 0.46394357746410875,
+          "aiv_mte3": 0.13898615511286844
+        }
+      }
+    },
+    {
+      "T": 512,
+      "K": 128,
+      "event_us": {
+        "plain": 151.09,
+        "plain+DeepSelect": 190.15,
+        "plain+DeepSelect+map": 208.49,
+        "fused": 198.85
+      },
+      "cpu_replay": {
+        "admitted": 1597919,
+        "total": 8388608,
+        "local_selections": 1494,
+        "nonempty_splits": 25200,
+        "partial_rows": 128,
+        "candidate_bytes": 131072
+      },
+      "pmu": {
+        "plain": {
+          "dur_ns": 150125.33333333334,
+          "aic_total_cycles": 7776924,
+          "aic_mad": 0.723469199950246,
+          "aic_scalar": 0.08629633976138125,
+          "aic_mte1": 0.21284506034819076,
+          "aic_mte2": 0.006668617166322901,
+          "aic_mte3": 0.000008229474084314563,
+          "aic_fixpipe": 0.9843082788423565,
+          "aiv_total_cycles": 15577323,
+          "aiv_vec": 0.5203500318871636,
+          "aiv_scalar": 0.7779781597484943,
+          "aiv_mte2": 0.7428466734262075,
+          "aiv_mte3": 0.22877387303009325
+        },
+        "fused": {
+          "dur_ns": 198667.46666666667,
+          "aic_total_cycles": 9569289,
+          "aic_mad": 0.6387693455852499,
+          "aic_scalar": 0.06872000482543678,
+          "aic_mte1": 0.14636284584230144,
+          "aic_mte2": 0.005390194846795239,
+          "aic_mte3": 0.000006688062055852592,
+          "aic_fixpipe": 0.9867022934158997,
+          "aiv_total_cycles": 20100849,
+          "aiv_vec": 0.8131278499210348,
+          "aiv_scalar": 0.6525937544131635,
+          "aiv_mte2": 0.4845310549730005,
+          "aiv_mte3": 0.1392187640230393
+        }
+      }
+    },
+    {
+      "T": 1024,
+      "K": 512,
+      "event_us": {
+        "plain": 294.52,
+        "plain+DeepSelect": 383.02,
+        "plain+DeepSelect+map": 414.49,
+        "fused": 393.01
+      },
+      "cpu_replay": {
+        "admitted": 4266203,
+        "total": 16777216,
+        "local_selections": 3148,
+        "nonempty_splits": 50392,
+        "partial_rows": 152,
+        "candidate_bytes": 622592
+      },
+      "pmu": {
+        "plain": {
+          "dur_ns": 293656.8,
+          "aic_total_cycles": 15313916,
+          "aic_mad": 0.731299388411614,
+          "aic_scalar": 0.08028253813446475,
+          "aic_mte1": 0.21634181674860406,
+          "aic_mte2": 0.006461295178210543,
+          "aic_mte3": 0.000004179205298340755,
+          "aic_fixpipe": 0.9925381116532508,
+          "aiv_total_cycles": 30649530,
+          "aiv_vec": 0.528709976893153,
+          "aiv_scalar": 0.7832280564971621,
+          "aiv_mte2": 0.7436061526476782,
+          "aiv_mte3": 0.23210570987090567
+        },
+        "fused": {
+          "dur_ns": 392991.4666666667,
+          "aic_total_cycles": 19692483,
+          "aic_mad": 0.6127412246925101,
+          "aic_scalar": 0.062297474336536714,
+          "aic_mte1": 0.14305256283636014,
+          "aic_mte2": 0.0049433344544830326,
+          "aic_mte3": 0.000003249970946613892,
+          "aic_fixpipe": 0.9933141529978531,
+          "aiv_total_cycles": 41060088,
+          "aiv_vec": 0.8136810377932419,
+          "aiv_scalar": 0.6315147488591566,
+          "aiv_mte2": 0.46510817580112,
+          "aiv_mte3": 0.1386414390803753
+        }
+      }
+    }
+  ],
+  "variant_us": {
+    "no_filter": 433.51,
+    "eager_rebuild": 484.49,
+    "defer_initial_threshold": 390.38,
+    "paired_rows": 405.93,
+    "release_after_selection": 393.06
+  },
+  "diagnostic_without_final_merge_us": 386.33
+}

@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <limits>
 
-#include <deep_gemm/layout/sparse_mqa_logits.hpp>
+#include <deep_gemm/layout/sparse_mqa_topk.hpp>
 
 #include "../jit/jit.hpp"
 #include "../utils/math.hpp"
@@ -71,31 +71,36 @@ static void __instantiate() {{
 static void launch_sparse_mqa_logits(
     uint32_t num_q_tokens, uint32_t num_heads, uint32_t weights_stride, uint32_t logits_stride,
     void* q, void* kv, void* kv_sf, void* sf_q, void* weights, void* logits,
-    void* metadata, uint32_t num_kv_tokens, uint32_t sparse_block_kv, bool is_fp4
+    void* metadata, uint32_t num_kv_tokens, uint32_t sparse_block_kv, bool is_fp4,
+    uint32_t topk = 0, void* indices = nullptr, void* partials = nullptr, bool compact_only = false, bool ub_rows = false
 ) {
-    const uint32_t num_ai_cores = std::min<uint32_t>(runtime->get_num_sms(), num_q_tokens);
+    const uint32_t tasks = ub_rows ? ceil_div(num_q_tokens, layout::sparse_mqa_logits::kBlockQ) : num_q_tokens;
+    const uint32_t num_ai_cores = std::min<uint32_t>(runtime->get_num_sms(), tasks);
     DJ_HOST_ASSERT(num_ai_cores > 0);
     const auto code = std::format(R"(
 #include <deep_gemm/sparse_mqa_logits.hpp>
 using namespace deep_gemm;
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&sparse_mqa_logits_impl<{}, {}, {}>);
+    auto p = reinterpret_cast<void*>(&sparse_mqa_logits_impl<{}, {}, {}, {}, {}, {}>);
 }}
 )",
-        is_fp4 ? "true" : "false", num_heads, sparse_block_kv);
+        is_fp4 ? "true" : "false", num_heads, sparse_block_kv, topk && !ub_rows ? sparse_topk::pool_capacity(topk) : 0,
+        compact_only ? "true" : "false", ub_rows ? "true" : "false");
+    const auto name = topk ? "sparse_mqa_logits_topk" : "sparse_mqa_logits";
     if (runtime->get_dry_run()) {
-        jit->compile_without_load("sparse_mqa_logits", code);
+        jit->compile_without_load(name, code);
         return;
     }
-    const auto kernel = jit->compile("sparse_mqa_logits", code);
+    const auto kernel = jit->compile(name, code);
     const uint32_t data_bytes = layout::sparse_mqa_logits::kHeadDim / (is_fp4 ? 2 : 1);
-    jit->launch(kernel, {.num_blocks = static_cast<int>(num_ai_cores), .num_ubuf_bytes = layout::sparse_mqa::kSparseUBBytes},
+    const auto ub_bytes = ub_rows ? sparse_topk::kRowUBBytes : topk ? sparse_topk::kUBBytes : layout::sparse_mqa::kSparseUBBytes;
+    jit->launch(kernel, {.num_blocks = static_cast<int>(num_ai_cores), .num_ubuf_bytes = ub_bytes},
                 gm_ptr<uint8_t>{data_bytes, reinterpret_cast<uintptr_t>(q)},
                 gm_ptr<uint8_t>{data_bytes, reinterpret_cast<uintptr_t>(kv)},
                 kv_sf, sf_q,
                 gm_ptr<uint8_t>{weights_stride, reinterpret_cast<uintptr_t>(weights)},
                 gm_ptr<uint8_t>{logits_stride, reinterpret_cast<uintptr_t>(logits)},
-                metadata, num_kv_tokens);
+                metadata, num_kv_tokens, indices, partials, num_q_tokens);
 }
 
 } // namespace deep_gemm

@@ -144,9 +144,9 @@ constexpr IntraBlockEvent<0> kLinear1Full0{0}, kLinear1Empty0{0};
 // AIC/AIV1 Linear2: FIX -> MTE3 full, MTE3 -> FIX empty
 constexpr IntraBlockEvent<1> kLinear2Full{kNumEpilogueStages}, kLinear2Empty{kNumEpilogueStages};
 
-// Dispatch uses pull events 0–2 by default. Projected W4 EP8 throughput on AIV0
-// can use all five IDs below kReduceEmpty. Push depth also depends on UB space.
-constexpr uint32_t kNumPullStages = 3, kNumPrefillPullStages = 5;
+// Dispatch uses events 0–2 by default. The deeper queues use all five IDs
+// below kReduceEmpty for EP8 W4 prefill and EP16 W4A4 decode.
+constexpr uint32_t kNumPullStages = 3, kNumDeepPullStages = 5;
 constexpr uint32_t kNumCommRowsPerStep = 2;
 constexpr uint32_t kNumPushStages = 32, kNumPushStagesWithEarlyReduce = 3;
 constexpr PipeEvent<PIPE_MTE2, PIPE_MTE3> kPullFull{0};
@@ -524,10 +524,17 @@ constexpr bool kPullWithWeights = kW4Prefill<kWorkspace, kLowLatency> and not kR
 
 template <const auto& kWorkspace, bool kLowLatency, bool kBalanceDecodeRows, bool kPeerReturn, uint32_t kStages = kNumPullStages>
 struct DispatchPull {
-    static constexpr bool kBalanceDispatch = kBalanceDecodeRows or (kLowLatency and kProjectedW4EP8<kWorkspace>);
-    static constexpr bool kUnitStride = kPeerReturn and kProjectedW4EP8<kWorkspace>;
+    // The projected EP16 W4A4 helper leaves input pulls and BF16 returns on AIV1.
+    // Rotate the starting lane so one lane does not handle every expert tail.
+    static constexpr bool kEP16Dispatch = kWorkspace.config.num_ranks == 16 and
+        kAssistM2Decode<kWorkspace, kLowLatency, kBalanceDecodeRows>;
+    static constexpr bool kBalanceDispatch = kBalanceDecodeRows or kEP16Dispatch or
+        (kLowLatency and kProjectedW4EP8<kWorkspace>);
+    // With EP16 low latency the final prefix protects all routes, so the
+    // forward and return lanes can use source order without a reverse map.
+    static constexpr bool kUnitStride = kEP16Dispatch or (kPeerReturn and kProjectedW4EP8<kWorkspace>);
     // The producer and all consumers must agree on the number of counters.
-    // Split EP8 epilogues can publish all completions to the first shard.
+    // Balanced dispatch and split epilogues use the first shard.
     // The reserved workspace layout stays unchanged.
     static constexpr uint32_t kProgressShards = comm::kActiveProgressShards<
         kBalanceDispatch or kW4Prefill<kWorkspace, kLowLatency> or
@@ -585,7 +592,7 @@ struct DispatchPull {
                         src_m_step = kNumAICores * src_m_stride % expert.num_expert_tokens;
                     }
                 }
-                // Peer returns use unit stride. Valid rows never wrap within an expert.
+                // Unit stride preserves source order. Valid rows never wrap within an expert.
                 if constexpr (kUnitStride)
                     src_m_idx = expert_m_begin + m_idx_in_block;
                 else
@@ -705,7 +712,7 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
     constexpr bool kWeightPull = kPullWithWeights<kWorkspace, kLowLatency, kRMSNorm>;
     constexpr auto ub_reduce_inputs = make_reduce_buffer<kWorkspace, kRMSNorm, rmsnorm_type>(ub_nz.offset(1));
     // Pull event IDs 0-4 are free on the dequantization AIV.
-    constexpr uint32_t kWeightPullStages = kNumPrefillPullStages;
+    constexpr uint32_t kWeightPullStages = kNumDeepPullStages;
     static_assert(kWeightPullStages + kMaxReduceStages <= kNumPipeEvents);
     using Pull = DispatchPull<kWorkspace, kLowLatency, kBalanceDecodeRows, false, kWeightPullStages>;
     Pull pull{.m_idx_in_block = core_idx};
@@ -1214,8 +1221,10 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
                                           CombineReduceState<kWorkspace>& reduce,
                                           float activation_clamp, float gate_beta, float up_beta, uint32_t core_idx, const layout::SymBuffer& sym_buffer, __gm__ rmsnorm_type* rms_weight, float rms_eps) {
     constexpr auto& kConfig = kWorkspace.config;
-    constexpr uint32_t kPullDepth = kSplitM2Epilogue<kWorkspace, kLowLatency> and
-        kProjectedW4EP8<kWorkspace> ? kNumPrefillPullStages : kNumPullStages;
+    constexpr bool kDeepPull =
+        DispatchPull<kWorkspace, kLowLatency, kBalanceDecodeRows, kPeerReturn>::kEP16Dispatch or
+        (kSplitM2Epilogue<kWorkspace, kLowLatency> and kProjectedW4EP8<kWorkspace>);
+    constexpr uint32_t kPullDepth = kDeepPull ? kNumDeepPullStages : kNumPullStages;
     static_assert(kPullDepth + kMaxReduceStages <= kNumPipeEvents);
     using Pull = DispatchPull<kWorkspace, kLowLatency, kBalanceDecodeRows, kPeerReturn, kPullDepth>;
     constexpr bool kBalanceDispatch = Pull::kBalanceDispatch;
@@ -1287,7 +1296,8 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
     constexpr bool kDecodeLookup = kLowLatency and kConfig.m2_projected and kSiTUGLU;
     // When the small-row schedule ends, both W4 modes can amortize table generation.
     // Custom betas always use direct math, including on the peer-return path.
-    constexpr bool kW4DecodeLookup = kDecodeLookup and kProjectedW4EP8<kWorkspace> and not kBalanceDecodeRows;
+    constexpr bool kW4DecodeLookup = kDecodeLookup and not kBalanceDecodeRows and
+        (kProjectedW4EP8<kWorkspace> or Pull::kEP16Dispatch);
     constexpr bool kCanLookup = (kSplitEpilogue and kSiTUGLU) or kSingleLookup or kW4DecodeLookup;
     // Decode reserves 69 KiB for the two tables below the ready sentinel.
     // Early reduction also needs a 36 KiB Top-12 row, leaving seven return slots.
@@ -1813,7 +1823,9 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
         copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(ub_offsets), reinterpret_cast<__gm__ uint8_t*>(sym_buffer.offsets), 1, sizeof(ub_offsets), sizeof(ub_offsets));
         notify<PIPE_MTE2, PIPE_V>(kOffsetsFull);
         wait<PIPE_MTE2, PIPE_V>(kOffsetsFull);
-        asc_vf_call<comm::build_metadata<kWorkspace, kLowLatency, kPeerReturn>>(
+        // Use the same source ordering as DispatchPull without switching the return protocol.
+        using Pull = DispatchPull<kWorkspace, kLowLatency, kBalanceDecodeRows, kPeerReturn>;
+        asc_vf_call<comm::build_metadata<kWorkspace, kLowLatency, kPeerReturn or Pull::kUnitStride>>(
             dim3(layout::kNumDispatchThreads, 1, 1), buffer, num_tokens, rank_idx,
             core_idx, ub_offsets, cumulative_local_expert_recv_stats);
     }

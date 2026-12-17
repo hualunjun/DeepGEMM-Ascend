@@ -174,7 +174,7 @@ __simd_callee__ inline void lookup_situglu_pair(vector_bfloat16_t bits, vector_f
 
 // Linear1 epilogue: gated activation, route weighting and MX quantization
 template <bool kApplyRouteWeight, uint32_t STORE_BLOCK_M, bool kNativeFP4 = false, bool kSiTUGLU = false,
-          bool kLookup = false, bool kCustomBetas = false>
+          bool kLookup = false, bool kCustomBetas = false, bool kGroupedFP4 = false>
 __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ float8_e4m3_t* output,
                                         __ubuf__ int16_t* output_sf, __ubuf__ float* route_weights,
                                         uint32_t valid_m, float activation_clamp, float gate_beta, float up_beta, __ubuf__ float* table) {
@@ -200,6 +200,24 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
     asc_duplicate_scalar(exponent_mask, 0x7f800000u);
     asc_duplicate_scalar(inv_scale_bias, 0x7f000000u);  // (2 * 127) << 23
 
+    vector_uint32_t group_map[4];
+    vector_uint16_t mx_indices;
+    if constexpr (kGroupedFP4) {
+        vector_uint32_t group;
+        asc_shiftright_scalar(group, reinterpret_cast<vector_uint32_t&>(arange_b32), 5, pair_mask_b32);
+        #pragma unroll
+        for (uint32_t i = 0; i < 4; ++i)
+            asc_add_scalar(group_map[i], group, 2 * i, pair_mask_b32);
+        // A pair of rows writes scale pairs at offsets [0, STORE_BLOCK_M, 1, STORE_BLOCK_M + 1].
+        const auto mask16 = asc_create_mask_b16(PAT_ALL);
+        vector_uint16_t row, bit;
+        asc_arange(reinterpret_cast<vector_int16_t&>(mx_indices), 0);
+        asc_shiftright_scalar(row, mx_indices, 1, mask16);
+        asc_duplicate_scalar(bit, uint16_t(1));
+        asc_and(mx_indices, mx_indices, bit, mask16);
+        asc_mul_scalar(mx_indices, mx_indices, uint16_t(STORE_BLOCK_M), mask16);
+        asc_add(mx_indices, mx_indices, row, mask16);
+    }
     auto gate_ptr = input;
     auto up_ptr = input + layout::BLOCK_N / 2;
     auto output_ptr = reinterpret_cast<__ubuf__ uint8_t*>(output);
@@ -271,6 +289,66 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
                 if constexpr (kApplyRouteWeight)
                     asc_mul(value[pair_idx], value[pair_idx], route_weight[pair_idx / kNumPairsPerRow], pair_mask_b32);
             }
+        }
+
+        // Four 64-element vectors span two consecutive rows. Gather every fourth
+        // column so each eight-lane datablock belongs to exactly one MX32 group.
+        if constexpr (kGroupedFP4) {
+            static_assert(kNativeFP4 and kNumRowsPerIteration == 2 and kNumPairs == 4);
+            vector_uint32_t even0, odd0, even1, odd1, parts[4];
+            asc_deintlv(even0, odd0, reinterpret_cast<vector_uint32_t&>(value[0]), reinterpret_cast<vector_uint32_t&>(value[1]));
+            asc_deintlv(even1, odd1, reinterpret_cast<vector_uint32_t&>(value[2]), reinterpret_cast<vector_uint32_t&>(value[3]));
+            asc_deintlv(parts[0], parts[2], even0, even1);
+            asc_deintlv(parts[1], parts[3], odd0, odd1);
+
+            vector_uint32_t bits, mag[4];
+            #pragma unroll
+            for (uint32_t i = 0; i < 4; ++i)
+                asc_abs(reinterpret_cast<vector_float&>(mag[i]), reinterpret_cast<vector_float&>(parts[i]), pair_mask_b32);
+            asc_max(mag[0], mag[0], mag[1], pair_mask_b32);
+            asc_max(mag[2], mag[2], mag[3], pair_mask_b32);
+            asc_max(mag[0], mag[0], mag[2], pair_mask_b32);
+            asc_reduce_max_datablock(bits, mag[0], pair_mask_b32);
+            asc_max_scalar(bits, bits, 0x38d1b717u, pair_mask_b32);
+            asc_add_scalar(bits, bits, 0x003fffffu, pair_mask_b32);
+            asc_and(bits, bits, exponent_mask, pair_mask_b32);
+            asc_add_scalar(reinterpret_cast<vector_int32_t&>(bits), reinterpret_cast<vector_int32_t&>(bits),
+                           -0x01000000, pair_mask_b32);
+            asc_min_scalar(bits, bits, 0x7f000000u, pair_mask_b32);
+            // Keep activations in the original channel order. The maps
+            // broadcast one inverse to each MX32 group before BF16 rounding.
+            vector_uint32_t inv;
+            asc_sub(inv, inv_scale_bias, bits, pair_mask_b32);
+            // The first eight exponents form two SF pairs per row in the GM layout.
+            asc_shiftright_scalar(bits, bits, 23, pair_mask_b32);
+            vector_uint16_t sf16;
+            vector_uint8_t sf8;
+            asc_pack_to_low(sf16, bits);
+            asc_pack_to_low(sf8, sf16);
+            asc_scatter(reinterpret_cast<__ubuf__ uint16_t*>(output_sf) + m_idx,
+                        reinterpret_cast<vector_uint16_t&>(sf8), mx_indices, asc_create_mask_b16(PAT_VL4));
+
+            #pragma unroll
+            for (uint32_t i = 0; i < 2; ++i) {
+                vector_bfloat16_t bf[2];
+                #pragma unroll
+                for (uint32_t j = 0; j < 2; ++j) {
+                    const uint32_t part = 2 * i + j;
+                    vector_uint32_t scale;
+                    asc_gather(scale, inv, group_map[part]);
+                    asc_mul(value[part], value[part], reinterpret_cast<vector_float&>(scale), pair_mask_b32);
+                    asc_float2bfloat16_rn(bf[j], value[part], pair_mask_b32, ASC_POSITION_EVEN);
+                }
+                vector_uint16_t compact, padding;
+                asc_deintlv(compact, padding, reinterpret_cast<vector_uint16_t&>(bf[0]), reinterpret_cast<vector_uint16_t&>(bf[1]));
+                vector_fp4x2_e2m1_t fp4;
+                asc_bfloat162e2m1x2_rn(fp4, reinterpret_cast<vector_bfloat16_t&>(compact),
+                                       pair_mask_b32, ASC_DISPERSE_FIRST_QUARTER);
+                asc_storealign_pack_quarter(reinterpret_cast<__ubuf__ uint32_t*>(output_ptr),
+                                            reinterpret_cast<vector_uint32_t&>(fp4), pair_mask_b32);
+                output_ptr += layout::BLOCK_N / 4;
+            }
+            continue;
         }
 
         // Reduce amax for both 32-channel groups in each SF pair

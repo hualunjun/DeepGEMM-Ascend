@@ -1463,8 +1463,18 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
                 epi.valid_m = is_shared ? min(num_tokens - pool_block_idx * BLOCK_M, BLOCK_M) :
                     epi.expert.advance_to(buffer, pool_block_idx);
             const uint32_t stage_idx = epi.m_idx_in_block / STORE_BLOCK_M;
-            const uint32_t stage_m_begin = stage_idx * STORE_BLOCK_M;
-            const uint32_t stage_valid_m = min(STORE_BLOCK_M, epi.valid_m - stage_m_begin);
+            // On large projected EP16 prefills let AIV0 alternate half-stage
+            // quantization and writeback with independent dispatch work.
+            constexpr bool kGroupRouted = kEP16W4Prefill<kWorkspace, kLowLatency> and kCanLookup;
+            constexpr bool kSliceRouted = kAiv0 and kGroupRouted;
+            const bool group_quant = kGroupRouted and not is_shared and not custom_betas and num_tokens >= 16384;
+            const bool split_stage = kSliceRouted and group_quant;
+            const uint32_t slice_rows = split_stage ? STORE_BLOCK_M / 2 : STORE_BLOCK_M;
+            // FIX still produces a full stage. Only its first slice takes
+            // the ready event and only its last store returns the credit.
+            const uint32_t slice = split_stage ? epi.m_idx_in_block % STORE_BLOCK_M : 0;
+            const uint32_t stage_m_begin = stage_idx * STORE_BLOCK_M + slice;
+            const uint32_t stage_valid_m = min(slice_rows, epi.valid_m - stage_m_begin);
             // Load route weights and wait for FIX
             if (not is_shared) {
                 const auto route_weights = kWorkspace.routed.topk_weights.get_ptr(
@@ -1474,17 +1484,18 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
                               stage_valid_m * sizeof(float), asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
                 notify<PIPE_MTE2, PIPE_V>(kTopkFull);
             }
-            if constexpr (kAiv0)
-                wait_intra_block<PIPE_V, 0>(kLinear1Full0, stage_idx);
-            else
+            if constexpr (kAiv0) {
+                if (slice == 0)
+                    wait_intra_block<PIPE_V, 0>(kLinear1Full0, stage_idx);
+            } else
                 wait_intra_block<PIPE_V, 1>(kLinear1Full, stage_idx);
             if (not is_shared)
                 wait<PIPE_MTE2, PIPE_V>(kTopkFull);
 
             // Apply the gated activation and quantize one epilogue stage in place
-            const auto ub_input = ub_accum[stage_idx].ptr();
+            const auto ub_input = ub_accum[stage_idx].ptr() + slice * BLOCK_N;
             const auto ub_output = reinterpret_cast<__ubuf__ float8_e4m3_t*>(ub_input);
-            const auto ub_output_sf_ptr = ub_output_sf[stage_idx].ptr();
+            const auto ub_output_sf_ptr = ub_output_sf[stage_idx].ptr() + slice;
             const auto activate = [&]<bool kShared>() __aicore__ {
                 constexpr bool kFP4 = kShared ? kConfig.shared_l2_fp4() : kConfig.linear2_fp4;
                 auto route = kShared ? nullptr : ub_route_weights.ptr();
@@ -1493,6 +1504,14 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
                         vf_swiglu_quant<not kShared, STORE_BLOCK_M, kFP4, kSiTUGLU, false, true>(
                             ub_input, ub_output, ub_output_sf_ptr, route, stage_valid_m, activation_clamp,
                             gate_beta, up_beta, nullptr);
+                        return;
+                    }
+                }
+                if constexpr (kGroupRouted and not kShared and kFP4) {
+                    if (group_quant) {
+                        vf_swiglu_quant<true, STORE_BLOCK_M, true, true, true, false, true>(
+                            ub_input, ub_output, ub_output_sf_ptr, route, stage_valid_m, activation_clamp,
+                            gate_beta, up_beta, ub_table.ptr());
                         return;
                     }
                 }
@@ -1525,13 +1544,18 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
             const auto dst_sf = dst_layout.sf.get_ptr(buffer,
                 output_m_idx * num_sf_pairs + n_block_idx * kNumOutputSFPairs * BLOCK_M + stage_m_begin);
 
-            copy_ub_to_gm(dst, ub_ptr<float8_e4m3_t>(STORE_BLOCK_M, tile_bytes, ub_accum[stage_idx].addr),
+            // Each slice packs its output at the start of its own BF16 input.
+            // The two SF columns retain the stride of the original stage.
+            const auto data_addr = ub_accum[stage_idx].addr + slice * BLOCK_N * sizeof(bfloat16_t);
+            const auto sf_addr = ub_output_sf[stage_idx].addr + slice * sizeof(int16_t);
+            copy_ub_to_gm(dst, ub_ptr<float8_e4m3_t>(STORE_BLOCK_M, tile_bytes, data_addr),
                           stage_valid_m, tile_bytes, row_bytes, kWriteThroughShare);
-            copy_ub_to_gm(dst_sf, ub_output_sf[stage_idx],
+            copy_ub_to_gm(dst_sf, ub_ptr<int16_t>(kNumOutputSFPairs, STORE_BLOCK_M, sf_addr),
                           kNumOutputSFPairs, stage_valid_m, BLOCK_M * sizeof(int16_t), kWriteThroughShare);
-            if constexpr (kAiv0)
-                notify_intra_block<PIPE_MTE3, 0>(kLinear1Empty0, stage_idx);
-            else
+            if constexpr (kAiv0) {
+                if (not split_stage or slice + stage_valid_m == STORE_BLOCK_M or epi.m_idx_in_block == epi.valid_m)
+                    notify_intra_block<PIPE_MTE3, 0>(kLinear1Empty0, stage_idx);
+            } else
                 notify_intra_block<PIPE_MTE3, 1>(kLinear1Empty, stage_idx);
 
             if (epi.m_idx_in_block != epi.valid_m)

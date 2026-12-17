@@ -125,10 +125,15 @@ template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, typename rmsn
 constexpr bool kPipelineM2Combine = kSplitM2Epilogue<kWorkspace, kLowLatency> and not kRMSNorm and
     std::is_same_v<rmsnorm_type, bfloat16_t>;
 
-// AIC and both AIVs replay the same schedule. Throughput alternates
-// Linear1 waves. Decode assigns three of four routed waves to AIV0.
-template <bool kAssistDecode>
+// AIC and both AIVs replay the same wave order. In EP16 W4A4 prefill,
+// AIV0 cannot return FIX credits until it has built the routing metadata.
+// Keep shared Linear1 on AIV1 and alternate routed waves as before.
+template <bool kAssistDecode, bool kSharedOnAIV1>
 __aicore__ inline bool aiv0_owns_gemm(bool is_linear1, bool is_shared, const sched::LinearTaskState& schedule) {
+    if constexpr (kSharedOnAIV1) {
+        if (is_shared)
+            return false;
+    }
     if constexpr (kAssistDecode) {
         const auto routed = static_cast<uint32_t>(sched::BlockPhase::kLinear1) - 1;
         const uint32_t wave = schedule.task_base[routed] / kNumAICoresPerDomain;
@@ -1015,7 +1020,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
 
         constexpr bool kAssist = kAssistM2Decode<kWorkspace, kLowLatency, kBalanceDecodeRows>;
         const bool to_aiv0 = (kSplitM2Epilogue<kWorkspace, kLowLatency> or kAssist) and
-            aiv0_owns_gemm<kAssist>(is_linear1, is_shared, schedule);
+            aiv0_owns_gemm<kAssist, kEP16W4Prefill<kWorkspace, kLowLatency>>(is_linear1, is_shared, schedule);
         const auto compute = [&]<uint32_t MAD_M, bool kNativeFP4 = false, bool kFullN = false,
                                  bool kSegmented = false>() __aicore__ {
             using operand_t = std::conditional_t<kNativeFP4, float4_e2m1x2_t, float8_e4m3_t>;
@@ -1433,7 +1438,9 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
         const uint32_t pool_block_idx = epi.task_idx / num_n_blocks;
         if constexpr (kSplitEpilogue or kAssist) {
             // Only the owner consumes FIX events and publishes block progress.
-            if (kAiv0 != aiv0_owns_gemm<kAssist>(is_linear1, is_shared, epi.schedule)) {
+            const bool to_aiv0 = aiv0_owns_gemm<kAssist, kEP16W4Prefill<kWorkspace, kLowLatency>>(
+                is_linear1, is_shared, epi.schedule);
+            if (kAiv0 != to_aiv0) {
                 ++epi.num_completed_gemms;
                 epi.phase = sched::BlockPhase::kNone;
                 return;

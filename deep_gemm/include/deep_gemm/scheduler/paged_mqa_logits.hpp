@@ -30,7 +30,8 @@ __aicore__ inline PagedMQARequestInfo make_paged_mqa_request(uint32_t q, uint32_
     };
 }
 
-template <uint32_t kNumQTokensPerBlock, uint32_t SPLIT_KV, uint32_t kPageSizeValue, uint32_t kNumHeads>
+template <uint32_t kNumQTokensPerBlock, uint32_t SPLIT_KV, uint32_t kPageSizeValue, uint32_t kNumHeads,
+          bool kWholeRows = false>
 struct PagedMQALogitsScheduler {
     static constexpr uint32_t kPageSize = kPageSizeValue;
 
@@ -44,6 +45,7 @@ struct PagedMQALogitsScheduler {
     uint32_t kv_token_idx;
     uint32_t end_q_token_idx;
     uint32_t end_kv_token_idx;
+    uint32_t max_context_len;
     PagedMQARequestInfo request;
     uint32_t current_q_block_idx = 0;
 
@@ -51,14 +53,20 @@ struct PagedMQALogitsScheduler {
         uint32_t core_id, uint32_t num_q_tokens,
         __gm__ uint32_t* context_lens, __gm__ uint32_t* indices,
         __gm__ uint32_t* metadata, __gm__ uint32_t* block_table,
-        uint32_t block_table_row_stride, uint64_t kv_page_stride_bytes
+        uint32_t block_table_row_stride, uint64_t kv_page_stride_bytes, uint32_t max_context_len = 0
     ):
         num_q_tokens(num_q_tokens),
         context_lens(context_lens),
         indices(indices),
         block_table(block_table),
         block_table_row_stride(block_table_row_stride),
-        kv_page_stride_bytes(kv_page_stride_bytes) {
+        kv_page_stride_bytes(kv_page_stride_bytes), max_context_len(max_context_len) {
+        if constexpr (kWholeRows) {
+            // Keep every KV tile for a query on one AIC and its two vector subcores.
+            q_token_idx = static_cast<uint64_t>(num_q_tokens) * core_id / get_block_num();
+            end_q_token_idx = static_cast<uint64_t>(num_q_tokens) * (core_id + 1) / get_block_num();
+            return;
+        }
         const uint32_t metadata_idx = core_id * 2;
         // Metadata KV offsets are in tokens, aligned to SPLIT_KV.
         q_token_idx = metadata[metadata_idx];
@@ -74,6 +82,24 @@ struct PagedMQALogitsScheduler {
                (q_token_idx == end_q_token_idx && kv_token_idx >= end_kv_token_idx);
     }
     __aicore__ bool next_q_block(uint32_t& q_block_idx, uint32_t& kv_token_base, uint32_t& num_kv_splits) {
+        if constexpr (kWholeRows) {
+            while (q_token_idx < end_q_token_idx) {
+                const uint32_t start = q_token_idx++;
+                uint32_t length = get_kv_token_end(start);
+                const uint32_t limit = min(end_q_token_idx, start + kNumQTokensPerBlock);
+                while (q_token_idx < limit && indices[q_token_idx] == indices[start]) {
+                    length = max(length, get_kv_token_end(q_token_idx));
+                    ++q_token_idx;
+                }
+                if (!length)
+                    continue;
+                request = {start, q_token_idx - start, length, 1};
+                q_block_idx = kv_token_base = 0;
+                num_kv_splits = ceil_div(length, SPLIT_KV);
+                return true;
+            }
+            return false;
+        }
         while (!done()) {
             const uint32_t kv_token_end = request.q_token_start == end_q_token_idx ? end_kv_token_idx : request.context_len;
             if (current_q_block_idx == request.num_q_blocks) {
@@ -110,6 +136,8 @@ struct PagedMQALogitsScheduler {
         return 0;
     }
     __aicore__ uint32_t get_kv_token_end(uint32_t q_idx) const {
+        if constexpr (kWholeRows)
+            return min(max_context_len, context_lens[q_idx]);
         return context_lens[q_idx];
     }
     // NOTES: SF strides are in int16_t elements, not bytes.

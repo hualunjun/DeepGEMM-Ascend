@@ -74,8 +74,10 @@ from ._C import (
     mega_mhc,
     # Attention kernels
     fp8_fp4_mqa_logits,
+    fp8_fp4_mqa_logits_topk,
     get_paged_mqa_logits_metadata,
     fp8_fp4_paged_mqa_logits,
+    fp8_fp4_paged_mqa_logits_topk,
     get_sparse_mqa_logits_metadata,
     fp8_fp4_sparse_mqa_logits,
     # Mega kernels

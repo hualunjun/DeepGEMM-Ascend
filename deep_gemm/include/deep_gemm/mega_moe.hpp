@@ -92,6 +92,9 @@ constexpr bool kSplitM2Epilogue = not kLowLatency and kM2FreeAIV0<kWorkspace> an
      (kWorkspace.config.num_ranks == 16 and kWorkspace.config.linear1_fp4 and
       kWorkspace.config.linear2_fp4 and kWorkspace.config.shared_w8a8));
 
+template <const auto& kWorkspace, bool kLowLatency>
+constexpr bool kEP16W4Prefill = kWorkspace.config.num_ranks == 16 and kSplitM2Epilogue<kWorkspace, kLowLatency>;
+
 // After metadata AIV0 can consume routed Linear1 directly. AIV1 keeps
 // dispatch, shared Linear1, Linear2 completion and all return traffic.
 // This is local to a rank and does not change the two-AIV combine protocol.
@@ -544,6 +547,9 @@ struct DispatchPull {
     static constexpr uint32_t kProgressShards = comm::kActiveProgressShards<
         kBalanceDispatch or kW4Prefill<kWorkspace, kLowLatency> or
         kSplitM2Epilogue<kWorkspace, kLowLatency>>;
+    // Batch consecutive turns of a lane under one event. Each lane owns every
+    // 32nd row of a block, so a single strided store can retire the group.
+    static constexpr uint32_t kRowsPerStage = kEP16W4Prefill<kWorkspace, kLowLatency> ? 2u : 1u;
     static constexpr uint32_t kInputRowBytes = kWorkspace.config.hidden / (kWorkspace.config.linear1_fp4 ? 2 : 1);
 
     __gm__ uint32_t* src_m_end = nullptr;
@@ -610,8 +616,9 @@ struct DispatchPull {
         for (uint32_t step_idx = 0; step_idx < kRows and m_idx_in_block < valid_m; ++ step_idx) {
             const uint32_t row = m_idx_in_block;
             m_idx_in_block += kNumAICores;
-            const uint32_t slot = stage_idx;
-            stage_idx = (stage_idx + 1) % kStages;
+            const uint32_t in_group = step_idx % kRowsPerStage;
+            const uint32_t first_slot = stage_idx * kRowsPerStage;
+            const uint32_t slot = first_slot + in_group;
             const uint64_t pool_m_idx = static_cast<uint64_t>(pool_block_idx) * BLOCK_M + row;
             const uint64_t ring_m_idx = kConfig.get_ring_m_idx(pool_block_idx, row);
             while (src_m_idx >= src_m_end[src_rank_idx])
@@ -631,7 +638,8 @@ struct DispatchPull {
             const auto remote_base = layout::SymBuffer::map(buffer, peer, ub_offsets.ptr());
 
             // Resolve the source token
-            wait<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, slot);
+            if (in_group == 0)
+                wait<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx);
             uint64_t token_metadata = 0;
             if constexpr (kLowLatency) {
                 const auto metadata_ptr = kWorkspace.fast_src_metadata.get_ptr(buffer,
@@ -660,17 +668,22 @@ struct DispatchPull {
                           kWorkspace.input.acts.sf.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * kConfig.num_input_sf_pairs),
                           1, kConfig.num_input_sf_pairs, kConfig.num_input_sf_pairs * sizeof(int16_t),
                           kBypassInputCache ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
-            notify<PIPE_MTE2, PIPE_MTE3>(kPullFull, slot);
-
-            // Stage routed inputs
-            wait<PIPE_MTE2, PIPE_MTE3>(kPullFull, slot);
-            copy_ub_to_gm(kWorkspace.routed.l1_acts.data.get_ptr(buffer, ring_m_idx * kInputRowBytes),
-                          ub_pull_token[slot].ptr(), 1, kInputRowBytes,
-                          kInputRowBytes, kWriteThroughShare);
-            copy_ub_to_gm(kWorkspace.routed.l1_acts.sf.get_ptr(buffer, ring_m_idx * kConfig.num_input_sf_pairs),
-                          ub_pull_sf[slot].ptr(), 1, kConfig.num_input_sf_pairs,
-                          kConfig.num_input_sf_pairs * sizeof(int16_t), kWriteThroughShare);
-            notify<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, slot);
+            // Flush a partial group at either boundary so the last store also
+            // precedes this block's kDispatched publication on MTE3.
+            if (in_group + 1 == kRowsPerStage or m_idx_in_block >= valid_m or step_idx + 1 == kRows) {
+                notify<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage_idx);
+                wait<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage_idx);
+                constexpr uint32_t kStride = kRowsPerStage > 1 ? kNumAICores : 1;
+                const uint64_t start = ring_m_idx - in_group * kNumAICores;
+                copy_ub_to_gm(kWorkspace.routed.l1_acts.data.get_ptr(buffer, start * kInputRowBytes),
+                              ub_pull_token[first_slot], in_group + 1, kInputRowBytes,
+                              kStride * kInputRowBytes, kWriteThroughShare);
+                copy_ub_to_gm(kWorkspace.routed.l1_acts.sf.get_ptr(buffer, start * kConfig.num_input_sf_pairs),
+                              ub_pull_sf[first_slot], in_group + 1, kConfig.num_input_sf_pairs,
+                              kStride * kConfig.num_input_sf_pairs * sizeof(int16_t), kWriteThroughShare);
+                notify<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx);
+                stage_idx = (stage_idx + 1) % kStages;
+            }
 
             const uint64_t combine_m_idx = kConfig.get_combine_m_idx(token_topk_idx % kConfig.num_topk, src_token_idx);
 
@@ -1247,8 +1260,8 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
     // FIX accum           2  STORE_BLOCK_M * BLOCK_N * 2
     // Route weights       1  STORE_BLOCK_M * 4
     // Output SF           2  STORE_BLOCK_M * 4
-    // Pull tokens       3–5  H
-    // Pull SF           3–5  align(H/32, 32)
+    // Pull tokens  kPullSlots kInputRowBytes
+    // Pull SF      kPullSlots align(H/32, 32)
     // Peer offsets        1  num_ranks * 8
     // Progress delta      1  32: [1, 0, ..., 0] for atomic publication
     // Push tokens  variable  H * 2
@@ -1262,9 +1275,10 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
     constexpr ub_ptr<int16_t> ub_output_sf(kNumOutputSFPairs, STORE_BLOCK_M, ub_route_weights.offset(1));
 
     constexpr uint32_t kInputRowBytes = Pull::kInputRowBytes;
+    constexpr uint32_t kPullSlots = kPullDepth * Pull::kRowsPerStage;
     constexpr ub_ptr<float8_e4m3_t> ub_pull_token(1, kInputRowBytes, ub_output_sf.offset(kNumEpilogueStages));
     constexpr ub_ptr<int16_t> ub_pull_sf(1, aligned(kConfig.num_input_sf_pairs * sizeof(int16_t), kNumUBAlignmentBytes) / sizeof(int16_t),
-                                         ub_pull_token.offset(kPullDepth));
+                                         ub_pull_token.offset(kPullSlots));
 
     constexpr bool kWeightPull = kPullWithWeights<kWorkspace, kLowLatency, kRMSNorm>;
     // With split W4 epilogues, give AIV0 a full block of pulls and AIV1 a
@@ -1280,8 +1294,13 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
         (batch_fp8_returns ? ceil_div(BLOCK_M, kNumAICores) : kThroughputRows) :
         (kPeerReturn and kProjectedW4EP8<kWorkspace> ? max(4u, ceil_div(num_tokens, 64u)) : 1u);
     constexpr bool kAssist = kAssistM2Decode<kWorkspace, kLowLatency, kBalanceDecodeRows>;
-    constexpr bool kEarlyM2 = kPipelineM2Combine<kWorkspace, kLowLatency, kRMSNorm, rmsnorm_type>;
-    constexpr uint32_t kOffsetsStart = (kWeightPull or (kEarlyM2 and not kAiv0)) ? ub_pull_token.addr : ub_pull_sf.offset(kPullDepth);
+    // EP16 pairs grouped pulls on AIV0 with a deeper BF16 return queue on AIV1.
+    // Only AIV0 reduces early so AIV1 can reuse that UB for 16 in-flight rows.
+    constexpr bool kInterleave = kPipelineM2Combine<kWorkspace, kLowLatency, kRMSNorm, rmsnorm_type>;
+    constexpr bool kDeepReturn = kInterleave and not kAiv0 and kEP16W4Prefill<kWorkspace, kLowLatency>;
+    constexpr bool kEarlyM2 = kInterleave and not kDeepReturn;
+    constexpr uint32_t kOffsetsStart = (kWeightPull or (kInterleave and not kAiv0)) ?
+        ub_pull_token.addr : ub_pull_sf.offset(kPullSlots);
     constexpr ub_ptr<int64_t> ub_offsets(1, kConfig.num_ranks, aligned(kOffsetsStart, kNumUBAlignmentBytes));
 
     // Progress stays separate; push and early reduction share only the optional stages
@@ -1311,7 +1330,7 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
     constexpr uint32_t kDecodePushStages = kDecodeLookup ? 16u :
         (num_push_stages_in_ub < kNumPushStages ? num_push_stages_in_ub : kNumPushStages);
     constexpr uint32_t num_push_stages = kLowLatency ? kDecodePushStages :
-        (kEarlyM2 ? 7u : (kSplitEpilogue ? 8u : kPushDepth));
+        (kDeepReturn ? 16u : (kEarlyM2 ? 7u : (kSplitEpilogue ? 8u : kPushDepth)));
     // AIV0 never pushes rows, so its unused push area can hold the lookup table.
     constexpr uint32_t kTableStart = kSingleLookup ? kReduceEnd :
         (kEarlyM2 and kAiv0 ? ub_push_token.addr : ub_push_token.offset(num_push_stages));

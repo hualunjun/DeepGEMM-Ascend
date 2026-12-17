@@ -83,9 +83,14 @@ template <const auto& kWorkspace>
 constexpr bool kM2FreeAIV0 = kWorkspace.config.m2_projected and
     (kWorkspace.config.routed_w8a8 or kWorkspace.config.linear2_fp4);
 
+// EP16 can share the throughput epilogue only when AIC loads native
+// FP4 weights. Keep the W4A8 unpacker and the W8A8 schedule unchanged.
 template <const auto& kWorkspace, bool kLowLatency>
 constexpr bool kSplitM2Epilogue = not kLowLatency and kM2FreeAIV0<kWorkspace> and
-    kWorkspace.config.num_ranks == 8 and kWorkspace.config.num_max_tokens_per_rank >= 4096;
+    kWorkspace.config.num_max_tokens_per_rank >= 4096 and
+    (kWorkspace.config.num_ranks == 8 or
+     (kWorkspace.config.num_ranks == 16 and kWorkspace.config.linear1_fp4 and
+      kWorkspace.config.linear2_fp4 and kWorkspace.config.shared_w8a8));
 
 // After metadata AIV0 can consume routed Linear1 directly. AIV1 keeps
 // dispatch, shared Linear1, Linear2 completion and all return traffic.
@@ -145,7 +150,7 @@ constexpr IntraBlockEvent<0> kLinear1Full0{0}, kLinear1Empty0{0};
 constexpr IntraBlockEvent<1> kLinear2Full{kNumEpilogueStages}, kLinear2Empty{kNumEpilogueStages};
 
 // Dispatch uses events 0–2 by default. The deeper queues use all five IDs
-// below kReduceEmpty for EP8 W4 prefill and EP16 W4A4 decode.
+// below kReduceEmpty for EP8 W4 prefill and EP16 W4A4 prefill/decode.
 constexpr uint32_t kNumPullStages = 3, kNumDeepPullStages = 5;
 constexpr uint32_t kNumCommRowsPerStep = 2;
 constexpr uint32_t kNumPushStages = 32, kNumPushStagesWithEarlyReduce = 3;
@@ -1221,9 +1226,11 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
                                           CombineReduceState<kWorkspace>& reduce,
                                           float activation_clamp, float gate_beta, float up_beta, uint32_t core_idx, const layout::SymBuffer& sym_buffer, __gm__ rmsnorm_type* rms_weight, float rms_eps) {
     constexpr auto& kConfig = kWorkspace.config;
+    constexpr bool kSplitEpilogue = kSplitM2Epilogue<kWorkspace, kLowLatency>;
+    constexpr bool kSplitW4 = kSplitEpilogue and not kConfig.routed_w8a8;
     constexpr bool kDeepPull =
         DispatchPull<kWorkspace, kLowLatency, kBalanceDecodeRows, kPeerReturn>::kEP16Dispatch or
-        (kSplitM2Epilogue<kWorkspace, kLowLatency> and kProjectedW4EP8<kWorkspace>);
+        kSplitW4;
     constexpr uint32_t kPullDepth = kDeepPull ? kNumDeepPullStages : kNumPullStages;
     static_assert(kPullDepth + kMaxReduceStages <= kNumPipeEvents);
     using Pull = DispatchPull<kWorkspace, kLowLatency, kBalanceDecodeRows, kPeerReturn, kPullDepth>;
@@ -1260,9 +1267,9 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
                                          ub_pull_token.offset(kPullDepth));
 
     constexpr bool kWeightPull = kPullWithWeights<kWorkspace, kLowLatency, kRMSNorm>;
-    constexpr bool kSplitEpilogue = kSplitM2Epilogue<kWorkspace, kLowLatency>;
-    // When AIV0 handles pulls, return a full block per turn across the lanes.
-    constexpr uint32_t kThroughputRows = kWeightPull or (kSplitEpilogue and kProjectedW4EP8<kWorkspace>) ?
+    // With split W4 epilogues, give AIV0 a full block of pulls and AIV1 a
+    // full block of returns per turn, distributed over all 32 lanes.
+    constexpr uint32_t kThroughputRows = kWeightPull or kSplitW4 ?
         ceil_div(BLOCK_M, kNumAICores) : kNumCommRowsPerStep;
     // With split W8A8 epilogues AIV0 pulls inputs. Let AIV1 finish its
     // share of one routed block per turn near the decode crossover. The

@@ -92,7 +92,11 @@ constexpr bool kSplitM2Epilogue = not kLowLatency and kM2FreeAIV0<kWorkspace> an
 // This is local to a rank and does not change the two-AIV combine protocol.
 template <const auto& kWorkspace, bool kLowLatency, bool kBalanceDecodeRows>
 constexpr bool kAssistM2Decode = kLowLatency and kM2FreeAIV0<kWorkspace> and
-    kWorkspace.config.num_ranks == 8 and not kBalanceDecodeRows;
+    not kBalanceDecodeRows and
+    (kWorkspace.config.num_ranks == 8 or
+     // Extend the EP16 schedule to native W4A4 only. Keep W8A8 on its existing path.
+     (kWorkspace.config.num_ranks == 16 and kWorkspace.config.linear1_fp4 and
+      kWorkspace.config.linear2_fp4 and kWorkspace.config.shared_w8a8));
 
 // Each group of four Linear1 tiles publishes its own K512 range and MX scales.
 // Dispatch still sums every progress shard before reusing the input ring slot.

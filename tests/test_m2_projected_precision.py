@@ -1,4 +1,4 @@
-"""EP8 M2 regression using the projected CANN tolerances and a slot-ordered reference.
+"""EP8 and EP16 M2 regression using the projected CANN tolerances and a slot-ordered reference.
 
 torchrun --standalone --nproc-per-node=8 tests/test_m2_projected_precision.py --compare-orders
 """
@@ -139,16 +139,19 @@ def verify_dispatch(rank, buf, down, up, rw, sw, check_projection):
     """Check local decode ownership and dispatch ring reuse against throughput."""
     # Every rank selects the same template. Individual ranks can select different
     # dispatch schedules even when the local token count is zero.
-    cases = [('uneven', (0, 3, 4, 16, 17, 64, 129, 1024)[rank]),
+    # Mix the small-row schedule and the AIV0-assisted path within one EP16 group.
+    uneven = (0, 3, 4, 16, 17, 64, 129, 1024, 1, 63, 65, 96, 128, 255, 512, 960)
+    edge_rank = rank % 8
+    cases = [('uneven', uneven[rank]),
              ('masked', 256), ('hot', 2048), ('shared', 256)]
     policies = [(True, None), (False, None)]
     if check_projection:
-        cases.append(('projection_edges', (0, 2, 128, 129, 383, 384, 896, 1023)[rank]))
+        cases.append(('projection_edges', (0, 2, 128, 129, 383, 384, 896, 1023)[edge_rank]))
         policies.extend([(False, True), (True, False)])
     if buf.mma_type == W8A8:
         # Exercise different local Linear2 schedules in one group and force
         # repeated ring reuse while the segmented schedule is active.
-        cases.extend([('segment_edges', (0, 65, 511, 767, 768, 960, 1024, 1025)[rank]),
+        cases.extend([('segment_edges', (0, 65, 511, 767, 768, 960, 1024, 1025)[edge_rank]),
                       ('segment_hot', 960)])
     for case, m in cases:
         _, ids, prob = inputs(rank, m, 741, masked=case == 'masked')
@@ -287,8 +290,8 @@ def main():
     torch.npu.set_device(int(os.environ['LOCAL_RANK']))
     dist.init_process_group('hccl')
     try:
-        if dist.get_world_size() != 8:
-            parser.error('this regression requires EP8')
+        if dist.get_world_size() not in (8, 16):
+            parser.error('this regression requires EP8 or EP16')
         buf = dg.SymmBuffer(dist.group.WORLD, EXPERTS, max(CAPACITY, max(args.sizes)), TOPK, HIDDEN, INTERMEDIATE,
                             num_shared_experts=1, mma_type=MMA[args.mode], activation=args.buffer_activation, m2_projected=True)
         try:

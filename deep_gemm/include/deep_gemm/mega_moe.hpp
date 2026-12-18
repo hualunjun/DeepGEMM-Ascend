@@ -1821,8 +1821,17 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
         // Advance pull and push independently of epilogue readiness
         // Prefix-ready experts can fill the first compute wave before metadata fully retires.
         if (not kWeightPull and not kSplitEpilogue and not pull_finished and
-            (metadata_ready or (kLowLatency and pull.pool_block_idx < num_first_wave_blocks)))
-            advance_dispatch_pull();
+            (metadata_ready or (kLowLatency and pull.pool_block_idx < num_first_wave_blocks))) {
+            // Native FP4 can consume short expert blocks faster than AIV1
+            // supplies them. Allow one extra block between epilogue polls.
+            constexpr bool kPairPulls = kAssist and kConfig.num_ranks == 8 and kConfig.linear2_fp4;
+            const bool pair = kPairPulls and metadata_ready and num_tokens > 32 and num_tokens <= 256;
+            for (uint32_t i = 0; i < (pair ? 2u : 1u); ++i) {
+                advance_dispatch_pull();
+                if (pull.pool_block_idx == prev_pull_blk or pull.pool_block_idx == num_routed_m_blocks)
+                    break;
+            }
+        }
         if (metadata_ready)
             advance_combine_push();
         if constexpr (kEarlyM2) {

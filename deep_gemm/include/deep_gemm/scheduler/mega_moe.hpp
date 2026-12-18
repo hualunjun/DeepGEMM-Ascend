@@ -12,6 +12,24 @@ struct LinearTaskState {
     uint32_t task_base[static_cast<uint32_t>(BlockPhase::kDone) - 1]{};  // BlockPhase order: routed Linear1/2, then shared Linear1/2
 };
 
+// The measured range for pipelining the first rows of routed Linear2.
+constexpr uint32_t kRowPrefillMin = 28 * 1024;
+constexpr uint32_t kRowPrefillMax = 32 * 1024;
+
+// Keep dispatch, both epilogues and the cube on the same local decision.
+template <const auto& kWorkspace, bool kLowLatency>
+constexpr bool kM2RowPrefill = not kLowLatency and kWorkspace.config.m2_projected and
+    kWorkspace.config.num_ranks == 16 and kWorkspace.config.num_experts == 512 and
+    kWorkspace.config.num_shared_experts == 1 and kWorkspace.config.num_topk == 12 and
+    kWorkspace.config.hidden == 1536 and kWorkspace.config.intermediate_hidden == 1536 and
+    kWorkspace.config.linear1_fp4 and kWorkspace.config.linear2_fp4 and kWorkspace.config.shared_w8a8 and
+    kWorkspace.config.num_max_tokens_per_rank >= kRowPrefillMin;
+
+template <const auto& kWorkspace, bool kLowLatency>
+__aicore__ inline bool use_m2_row_prefill(uint32_t rows) {
+    return kM2RowPrefill<kWorkspace, kLowLatency> and rows >= kRowPrefillMin and rows <= kRowPrefillMax;
+}
+
 // Map logical M-blocks to nonempty local experts
 template <const auto& kWorkspace, bool kLowLatency, bool kSingleBlockFastPath = false>
 struct ExpertCursor {
@@ -101,6 +119,10 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
                 // Keep Linear2 fed, but avoid delaying the first returns when
                 // a few hot experts account for most assignments.
                 uint32_t lookahead = kDefaultLookahead;
+                // With six routed N tiles per domain, this keeps two Linear1
+                // waves between successive Linear2 waves in steady state.
+                if (use_m2_row_prefill<kWorkspace, kLowLatency>(num_shared_tokens))
+                    lookahead = 6 * num_local_n_blocks[0];
                 // Keep six Linear1 blocks in flight ahead of the next Linear2 wave.
                 if constexpr (not kLowLatency and kConfig.m2_projected and kConfig.num_ranks == 8 and
                               kConfig.num_max_tokens_per_rank >= 4096)

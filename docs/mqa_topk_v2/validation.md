@@ -2,6 +2,14 @@
 
 全局分支的调用方在受支持的形状上显式请求全局索引，测试覆盖 131088 的普通输出和候选输出。候选块号仍为序列内编号。本次八卡模型性能测试只覆盖相对索引版本，尚无本分支的整模吞吐与首 token 对照数据。
 
+## token 顺序与候选块编号
+
+全局模式仅对有效 token 加上本行 KV 起点，末尾用 `-1` 填充。例如行起点为 70003，局部 token 为 `[2, 9, 11]`，全局结果为 `[70005, 70012, 70014]`。同一行加固定偏移不改变顺序。普通输出和双输出的有效 token 都按位置严格递增，候选块继续使用严格递增的局部块号，尾部填 `-1`。升序约定只针对有效段。同分时选择哪些 ID 与输出按什么顺序排列是两个独立问题。
+
+未融合模型在 [Top512](https://github.com/hualunjun/Ascend-Cloud-CI/blob/d5f0ae7ffd29e89bfe091fac22071ff63505282f/deepinfer/model_executor/models/v4_modules/index_attn.py#L505-L516) 和[候选块](https://github.com/hualunjun/Ascend-Cloud-CI/blob/d5f0ae7ffd29e89bfe091fac22071ff63505282f/deepinfer/model_executor/models/v4_modules/index_attn.py#L258-L268)选择时传入 `sorted=False` 与 `sorted_index=True`，按索引升序输出。[稀疏 MQA 元数据](https://github.com/hualunjun/DeepGEMM-Ascend/blob/438f4a04a9e61e0ff1ba5d863506d7c66a5c32c2/csrc/apis/attention.hpp#L545-L556) 要求有效块号严格递增、无重复且在范围内。
+
+本分支只验证了下表中的算子和模型接入单测。[相对版八卡 TTFT](https://github.com/hualunjun/DeepGEMM-Ascend/blob/qli-qqy-final-comment/docs/mqa_topk_v2/ttft-and-order.md) 与[历史混合索引实验](https://github.com/hualunjun/DeepGEMM-Ascend/blob/qli-qqy-final-comment/docs/mqa_topk_v2/history/README.md) 分别记录其他配置，不用于推断本分支的整模耗时。
+
 ## 构建与回归
 
 本次算子分支 `438f4a0` 和模型分支 `d5f0ae7` 分别编译扩展和检查调度。运行环境为 Ascend 950DT、CANN 9.3.0、Python 3.12、torch 2.13.0、torch_npu 2.13.0。独立扩展的 SHA-256 为 `b599a05e93ddc1d1c7a95af31c4a1643487d36cddd57cdfa3c20a15372e38c0e`。

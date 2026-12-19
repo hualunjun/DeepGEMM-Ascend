@@ -576,8 +576,11 @@ struct DispatchPull {
         kSplitM2Epilogue<kWorkspace, kLowLatency>>;
     // Batch consecutive turns of a lane under one event. Each lane owns every
     // 32nd row of a block, so a single strided store can retire the group.
+    static constexpr bool kGroupProjectedFP4 = kSplitM2Epilogue<kWorkspace, kLowLatency> and
+        kWorkspace.config.num_ranks == 8 and kWorkspace.config.linear1_fp4 and
+        kWorkspace.config.linear2_fp4 and kWorkspace.config.shared_w8a8;
     static constexpr uint32_t kRowsPerStage =
-        kGroupW4A8Pulls<kWorkspace, kLowLatency> ? 4u :
+        kGroupW4A8Pulls<kWorkspace, kLowLatency> or kGroupProjectedFP4 ? 4u :
         (kSplitM2Epilogue<kWorkspace, kLowLatency> ? 2u : 1u);
     static constexpr uint32_t kInputRowBytes = kWorkspace.config.hidden / (kWorkspace.config.linear1_fp4 ? 2 : 1);
 
@@ -1570,6 +1573,16 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
             if (not is_shared)
                 notify<PIPE_V, PIPE_MTE2>(kTopkEmpty);
             notify<PIPE_V, PIPE_MTE3>(kQuantFull);
+            // MTE2/3 use their own pull buffers. Issue the next input
+            // before the quantization wait only when the replay cursor
+            // is within four Linear1 waves of the input frontier.
+            if constexpr (kAiv0 and kSplitEpilogue and kConfig.num_ranks == 8 and
+                          kConfig.linear1_fp4 and kConfig.linear2_fp4 and kConfig.shared_w8a8) {
+                constexpr uint32_t kL1Tiles = kConfig.get_num_linear1_n_blocks() / kNumLocalityDomains;
+                if (not is_shared and pull.pool_block_idx != num_routed_m_blocks and
+                    pull.pool_block_idx * kL1Tiles < epi.schedule.task_base[0] + 4 * kNumAICoresPerDomain)
+                    advance_dispatch_pull();
+            }
             wait<PIPE_V, PIPE_MTE3>(kQuantFull);
 
             const uint32_t n_block_idx = epi.task_idx % num_n_blocks;
@@ -1662,7 +1675,7 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
             const uint32_t prev_block = pull.pool_block_idx, prev_row = pull.m_idx_in_block;
             const uint32_t prev_epilogue = epi.num_completed_gemms;
             advance_epilogue(true);
-            if (pull.pool_block_idx != num_routed_m_blocks)
+            if (prev_block == pull.pool_block_idx and prev_block != num_routed_m_blocks)
                 advance_dispatch_pull();
             if (pull.pool_block_idx == num_routed_m_blocks and epi.phase == sched::BlockPhase::kDone)
                 return true;

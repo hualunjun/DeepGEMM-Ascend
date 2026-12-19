@@ -31,6 +31,49 @@ def check_prepare(buf, rank):
                 assert torch.equal(scales[:m], sf)
 
 
+def check_fused(buf, routed, shared, x, ids, prob, expected, ll):
+    m = x.size(0)
+    # A prepared input must not mask a stale read or a missed tail store.
+    views = [t[:m].view(torch.uint8) for t in (buf.x, buf.x_sf, buf.shared_l1_acts, buf.shared_l1_acts_sf)]
+    saved = [v.clone() for v in views]
+    for v in views:
+        v.fill_(123)
+    buf.topk_idx[:m].fill_(-1)
+    buf.topk_weights[:m].zero_()
+    out = torch.full_like(x, float('nan'))
+    dg.fp8_fp4_mega_moe(out, *routed, buf, *shared, activation='swiglu', activation_clamp=7.,
+                        low_latency=ll, bf16_inputs=(x, ids, prob))
+    assert torch.equal(out, expected), (buf.group.rank(), m, ll)
+    for v, ref in zip(views, saved):
+        assert torch.equal(v, ref), (buf.group.rank(), m, ll, v.shape)
+
+
+def check_replay(buf, routed, shared, gen):
+    for m, ll in ((1, True), (129, True), (4096, False), (6144, False)):
+        x = torch.randn((m, 5120), device='npu', generator=gen, dtype=torch.bfloat16)
+        logits, ids = torch.randn((m, 384), device='npu', generator=gen).topk(6)
+        prob = logits.softmax(-1)
+        out, expected = torch.empty_like(x), torch.empty_like(x)
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            dg.fp8_fp4_mega_moe(out, *routed, buf, *shared, activation_clamp=7.,
+                                low_latency=ll, bf16_inputs=(x, ids, prob))
+        for _ in range(3):
+            x.normal_(generator=gen)
+            logits, indices = torch.randn((m, 384), device='npu', generator=gen).topk(6)
+            ids.copy_(indices)
+            prob.copy_(logits.softmax(-1))
+            buf.prepare_w4_inputs(x, ids, prob)
+            dg.fp8_fp4_mega_moe(expected, *routed, buf, *shared, activation_clamp=7., low_latency=ll)
+            buf.x[:m].zero_()
+            buf.shared_l1_acts[:m].view(torch.uint8).zero_()
+            buf.topk_idx[:m].fill_(-1)
+            out.fill_(float('nan'))
+            graph.replay()
+            assert torch.equal(out, expected), (buf.group.rank(), m, ll)
+        graph.reset()
+
+
 def check_schedules(buf, rank):
     # Compare with the throughput schedule on the same data and rank-local
     # weights. Include a hot destination and mixed per-rank dispatch choices.
@@ -56,7 +99,8 @@ def check_schedules(buf, rank):
         if size in (2, 4, 16, 64):
             ids[:] = torch.arange(6, device='npu')
             ids[0, ::2] = -1
-        buf.prepare_w4_inputs(x, ids, logits.softmax(-1))
+        prob = logits.softmax(-1)
+        buf.prepare_w4_inputs(x, ids, prob)
         expected = torch.empty_like(x)
         actual = torch.empty_like(x)
         for ll, out in ((False, expected), (True, actual)):
@@ -64,6 +108,9 @@ def check_schedules(buf, rank):
             dg.fp8_fp4_mega_moe(out, *routed, buf, *local, activation='swiglu', activation_clamp=7.,
                                 low_latency=ll)
         assert torch.isfinite(actual).all() and torch.equal(expected, actual), (rank, size)
+
+        for ll in (False, True):
+            check_fused(buf, routed, local, x, ids, prob, expected, ll)
 
     # Compare wide prefill with the same rows scheduled in small batches.
     # Chunk all ranks the same number of times, including across the cutover.
@@ -104,9 +151,12 @@ def check_schedules(buf, rank):
 
         actual = prefill(slice(None))
         assert torch.isfinite(actual).all()
+        check_fused(buf, routed, local, x, ids, prob, actual, False)
         for i in range(8):
             rows = slice(m * i // 8, m * (i + 1) // 8)
             assert torch.equal(actual[rows], prefill(rows)), (rank, size, i)
+
+    check_replay(buf, routed, local, gen)
 
 
 if __name__ == '__main__':

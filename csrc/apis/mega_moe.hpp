@@ -160,6 +160,16 @@ static layout::LinearWeights check_weights(const std::tuple<torch::Tensor, torch
     return {static_cast<const uint8_t*>(weights.data_ptr()), static_cast<const int16_t*>(weights_sf.data_ptr())};
 }
 
+static bool has_plain_storage(const torch::Tensor& tensor) {
+    try {
+        const auto format = at_npu::native::get_npu_format(tensor);
+        return format == ACL_FORMAT_ND or format == ACL_FORMAT_NCHW;
+    } catch (const c10::Error&) {
+        // External storage such as from_blob can lack torch_npu format metadata.
+        return false;
+    }
+}
+
 static std::optional<torch::Tensor> fp8_fp4_mega_moe(
     const torch::Tensor& y,
     const std::tuple<torch::Tensor, torch::Tensor>& l1_weights_tuple,
@@ -179,7 +189,8 @@ static std::optional<torch::Tensor> fp8_fp4_mega_moe(
     const std::optional<torch::Tensor>& rms_weight,
     const std::optional<float>& rms_eps,
     const std::optional<bool>& low_latency,
-    const std::string& mma_type, bool shared_w8a8, float gate_beta, float up_beta, bool m2_projected
+    const std::string& mma_type, bool shared_w8a8, float gate_beta, float up_beta, bool m2_projected,
+    const std::optional<std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>>& bf16_inputs
 ) {
     // Config checks
     const auto [rm, rn, rk] = recipe;
@@ -220,6 +231,19 @@ static std::optional<torch::Tensor> fp8_fp4_mega_moe(
         DJ_HOST_ASSERT(rms_eps.has_value() and std::isfinite(rms_eps.value()) and rms_eps.value() > 0);
     }
 
+    if (bf16_inputs) {
+        DJ_HOST_ASSERT(workspace.config.deepseek_w4a4_ep8(), "BF16 input fusion requires DeepSeek EP8 W4A4 + W8A8 shared");
+        const auto& [x, ids, probs] = *bf16_inputs;
+        const auto check_input = [&](const torch::Tensor& t, int cols, at::ScalarType dtype) {
+            DJ_HOST_ASSERT(t.dim() == 2 and t.size(0) == y.size(0) and t.size(1) == cols);
+            DJ_HOST_ASSERT(t.is_contiguous() and t.scalar_type() == dtype and t.device() == y.device());
+            DJ_HOST_ASSERT(has_plain_storage(t), "BF16 input fusion requires plain ND storage");
+        };
+        check_input(x, hidden, torch::kBFloat16);
+        check_input(ids, num_topk, torch::kInt64);
+        check_input(probs, num_topk, torch::kFloat32);
+    }
+
     // Check stats counter
     const uint32_t num_experts_per_rank = num_experts / num_ranks;
     if (cumulative_local_expert_recv_stats.has_value()) {
@@ -255,6 +279,7 @@ static std::optional<torch::Tensor> fp8_fp4_mega_moe(
         .rms_weight = rms_weight.has_value() ? rms_weight->data_ptr() : nullptr,
         .rms_eps = rms_eps.value_or(0.0f),
         .low_latency = low_latency,
+        .bf16_inputs = bf16_inputs,
     });
     if (m2_projected) {
         const auto shared_offset = workspace.combine_input.offset +
@@ -296,16 +321,6 @@ static void __instantiate() {{
     const uint32_t cores = std::min(rows * 12, 2 * static_cast<uint32_t>(runtime->get_num_sms()));
     jit->launch(kernel, {.num_blocks = static_cast<int>(cores)}, projected.data_ptr(), shared.data_ptr(),
                 gate.data_ptr(), static_cast<uint64_t>(gate.stride(0)), rows, cores);
-}
-
-static bool has_plain_storage(const torch::Tensor& tensor) {
-    try {
-        const auto format = at_npu::native::get_npu_format(tensor);
-        return format == ACL_FORMAT_ND or format == ACL_FORMAT_NCHW;
-    } catch (const c10::Error&) {
-        // External storage such as from_blob can lack torch_npu format metadata.
-        return false;
-    }
 }
 
 // Return an empty optional for weights or devices that need the framework matmul.
@@ -540,7 +555,8 @@ static void register_apis(py::module_& m) {
           py::arg("activation"), py::arg("activation_clamp_opt"), py::arg("fast_math"),
           py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none(),
           py::arg("mma_type") = "fp8xfp4", py::arg("shared_w8a8") = false,
-          py::arg("gate_beta") = 10.0f, py::arg("up_beta") = 10.0f, py::arg("m2_projected") = false);
+          py::arg("gate_beta") = 10.0f, py::arg("up_beta") = 10.0f, py::arg("m2_projected") = false,
+          py::arg("bf16_inputs") = py::none());
 }
 
 } // namespace deep_gemm::mega_moe

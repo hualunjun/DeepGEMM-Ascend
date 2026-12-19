@@ -1,5 +1,7 @@
 #pragma once
 
+#include <optional>
+#include <tuple>
 #include <torch/types.h>
 
 #include <deep_gemm/layout/mega_moe.hpp>
@@ -22,6 +24,7 @@ struct MegaMoEArgs {
     void* rms_weight;
     float rms_eps;
     std::optional<bool> low_latency;
+    const std::optional<std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>>& bf16_inputs;
 };
 
 static void launch_mega_moe(const MegaMoEArgs& args) {
@@ -81,7 +84,7 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
 }}
 
 )",
@@ -89,7 +92,8 @@ static void __instantiate() {{
         config.num_topk, config.hidden, config.intermediate_hidden,
         is_low_latency, workspace.num_max_progress_blocks,
         args.y.scalar_type() == torch::kFloat32 ? "float" : "bfloat16_t",
-        args.rms_weight != nullptr, config.linear1_fp4, config.linear2_fp4, config.shared_w8a8, direct_routed_fp4, overlap_shared_dispatch, short_routed_k, config.routed_w8a8, args.situglu, config.m2_projected, balance_decode_rows, peer_return, native_pull);
+        args.rms_weight != nullptr, config.linear1_fp4, config.linear2_fp4, config.shared_w8a8, direct_routed_fp4, overlap_shared_dispatch, short_routed_k, config.routed_w8a8, args.situglu, config.m2_projected, balance_decode_rows, peer_return, native_pull,
+        args.bf16_inputs.has_value());
     if (runtime->get_dry_run()) {
         jit->compile_without_load("mega_moe", code);
         return;
@@ -99,7 +103,10 @@ static void __instantiate() {{
     const auto stream = get_current_npu_stream();
     jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores},
                 args.y.data_ptr(), args.cumulative_local_expert_recv_stats, args.weights, args.num_tokens, args.activation_clamp, args.gate_beta, args.up_beta,
-                args.sym_buffer, args.rms_weight, args.rms_eps);
+                args.sym_buffer, args.rms_weight, args.rms_eps,
+                args.bf16_inputs ? std::get<0>(*args.bf16_inputs).data_ptr() : nullptr,
+                args.bf16_inputs ? std::get<1>(*args.bf16_inputs).data_ptr() : nullptr,
+                args.bf16_inputs ? std::get<2>(*args.bf16_inputs).data_ptr() : nullptr);
 }
 
 } // namespace deep_gemm

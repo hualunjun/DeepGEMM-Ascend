@@ -17,7 +17,11 @@ __simd_vf__ inline void quantize_rows(__ubuf__ bfloat16_t* input, __ubuf__ uint8
     asc_duplicate_scalar(nan_exp, uint16_t(255));
     asc_duplicate_scalar(magnitude_mask, uint16_t(0x7fff));
     // Eight independent MX32 groups per vector. Packed exponent bytes stay in token order.
-    #pragma unroll 1
+    // Interleave four independent MX32 vectors for the grouped DeepSeek input tile.
+    constexpr uint32_t kUnroll = kCols == 4 * 5120 ? 4 : 1;
+    vector_store_unalign pending;
+    auto sf_out = reinterpret_cast<__ubuf__ uint8_t*>(scales);
+    #pragma unroll kUnroll
     for (uint32_t offset = 0; offset < kCols; offset += 256) {
         vector_bfloat16_t even, odd, inverse, inv_table;
         vector_uint16_t lo, hi, maxima, exponents, sf_index;
@@ -36,8 +40,13 @@ __simd_vf__ inline void quantize_rows(__ubuf__ bfloat16_t* input, __ubuf__ uint8
         asc_select(exponents, nan_exp, exponents, exceptional);
         vector_uint8_t sf;
         asc_pack_to_low(sf, exponents);
-        asc_add_scalar(sf_index, lane, uint16_t(offset / 64), mask);
-        asc_scatter(scales, reinterpret_cast<vector_uint16_t&>(sf), sf_index, asc_create_mask_b16(PAT_VL4));
+        if constexpr (kCols == 4 * 5120) {
+            // Append the eight adjacent MX exponent bytes without a scatter.
+            asc_storeunalign_postupdate(sf_out, pending, sf, 8);
+        } else {
+            asc_add_scalar(sf_index, lane, uint16_t(offset / 64), mask);
+            asc_scatter(scales, reinterpret_cast<vector_uint16_t&>(sf), sf_index, asc_create_mask_b16(PAT_VL4));
+        }
         math::get_ue8m0_sf_inv(inv_table, exponents);
         if constexpr (kFP4) {
             // DynamicMxQuantV3 scale_alg=0 flushes MX groups below the E2M1 range.
@@ -85,6 +94,8 @@ __simd_vf__ inline void quantize_rows(__ubuf__ bfloat16_t* input, __ubuf__ uint8
             asc_storealign(output + offset, result, bytes);
         }
     }
+    if constexpr (kCols == 4 * 5120)
+        asc_storeunalign_post(sf_out, pending, 0);
 }
 
 

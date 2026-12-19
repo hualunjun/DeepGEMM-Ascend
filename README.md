@@ -225,6 +225,52 @@ for all experts. Larger batches, strided views, int32 IDs or BF16 probabilities
 use CANN quantization and separate copies. Existing prequantized calls still work.
 See [the EP8 test](tests/test_regular_w4_ep8.py) for a runnable example.
 
+#### DeepSeek EP8 W4A4 with in-kernel input quantization
+
+Rebuild the Python extension after switching branches. Use this optional path for
+384 routed experts, Top-6, hidden size 5120, intermediate size 2304 and one
+W8A8 shared expert without projections. After HCCL initialization, pack the
+DeepSeek weights and allocate the buffer once.
+
+```python
+import torch
+import deep_gemm as dg
+
+mma = "fp4xfp4+fp4xfp4"
+routed = dg.transform_weights_for_mega_moe(*raw, mma_type=mma)
+local = dg.transform_weights_for_mega_moe(*shared, mma_type=mma)
+buf = dg.SymmBuffer(torch.distributed.group.WORLD, 384, 32768, 6, 5120, 2304,
+                    num_shared_experts=1, mma_type=mma, shared_w8a8=True)
+
+# Equal batch sizes on all eight ranks. For unequal batches choose one
+# low_latency value for the entire group before launching the operator.
+y = torch.empty_like(x)
+dg.fp8_fp4_mega_moe(y, *routed, buf, *local, activation="swiglu",
+                    activation_clamp=7., low_latency=x.size(0) <= 1024,
+                    bf16_inputs=(x, topk_idx, topk_weights))
+```
+
+Pass contiguous, plain tensors on the same NPU. The tuple contains BF16
+`x[M, 5120]`, int64 expert IDs and FP32 probabilities, both `[M, 6]`.
+Use distinct valid experts per token for low latency. A masked slot has ID
+`-1`. The shared output has unit weight. Keep graph input addresses stable
+when replaying the layer.
+
+With `bf16_inputs`, the main kernel reads routes directly and produces both
+MX32 views in the symmetric buffer (routed E2M1 with scale algorithm 0,
+shared E4M3 with algorithm 1). Skip `buf.prepare_w4_inputs` in this case.
+The buffer's route views are unchanged. To use the original path, call
+`buf.prepare_w4_inputs(x, topk_idx, topk_weights)` first and omit
+`bf16_inputs`. Call `buf.destroy()` after all ranks finish.
+
+This is an opt-in path. In EP8 tests on 950DT, M = 4096 improved both
+median and P95 latency. At M = 16384 through 32768 the external path
+was faster. Compare both entry points with your routing distribution and
+graph replay settings before enabling fusion across a batch range.
+
+Run `torchrun --standalone --nproc-per-node=8 tests/test_deepseek_w4a4_ep8.py`
+to check quantized bytes, scales, layer outputs and graph input updates.
+
 #### M2 projected MegaMoE activations
 
 Create the projected buffer with `m2_projected=True`. It defaults to SiTUGLU.

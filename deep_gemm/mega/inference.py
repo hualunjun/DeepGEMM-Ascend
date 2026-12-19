@@ -269,8 +269,14 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      rms_weight: torch.Tensor | None = None,
                      *, rms_eps: float | None = None,
                      low_latency: bool | None = None,
-                     situglu_betas: tuple[float, float] = (10.0, 10.0)) -> torch.Tensor | None:
+                     situglu_betas: tuple[float, float] = (10.0, 10.0),
+                     bf16_inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None) -> torch.Tensor | None:
     """Combine into BF16/FP32 y, optionally applying FP32 RMSNorm with matching rms_weight.
+
+    For DeepSeek EP8 W4A4 with a W8A8 shared expert, pass bf16_inputs=(x, ids, probs)
+    to quantize both input views in the main kernel. Supply contiguous BF16 [M, 5120],
+    int64 [M, 6] and FP32 [M, 6] on the same NPU. Routes are read directly, so the
+    buffer's topk views are not populated. Omit this argument to use prepared inputs.
 
     Activation defaults to the SymmBuffer configuration. For SiTUGLU the two betas
     independently bound gate and up with beta * tanh(x / beta) before MX quantization.
@@ -293,7 +299,8 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         recipe,
         sym_buffer.activation if activation is None else activation, activation_clamp,
         fast_math,
-        rms_weight, rms_eps, low_latency, sym_buffer.mma_type, sym_buffer.shared_w8a8, *situglu_betas, sym_buffer.m2_projected
+        rms_weight, rms_eps, low_latency, sym_buffer.mma_type, sym_buffer.shared_w8a8, *situglu_betas, sym_buffer.m2_projected,
+        bf16_inputs
     )
 
 

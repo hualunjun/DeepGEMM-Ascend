@@ -27,6 +27,22 @@ __aicore__ inline void quantize_regular(gm_ptr<bfloat16_t> x, uintptr_t data, ui
         PrepareInputs<true>::quantize_input<1536, 1536, kFP4>(x, data, scales, rows, lane, lanes);
 }
 
+// Process four full rows per DMA event, then drain both slots before
+// assigning up to three tail rows to separate lanes.
+template <bool kFP4>
+__aicore__ inline void quantize_prefill(gm_ptr<bfloat16_t> x, uintptr_t data, uintptr_t sf,
+                                       uint32_t rows, uint32_t lane, uint32_t lanes) {
+    using Stage = m2_prepare::PrepareInputs<true>;
+    constexpr uint32_t kWidth = 5120, kRows = 4;
+    const uint32_t groups = rows / kRows;
+    Stage::quantize_input<kWidth * kRows, kWidth * kRows, kFP4>(x, data, sf, groups, lane, lanes);
+    if (rows % kRows) {
+        const uint64_t first = groups * kRows;
+        Stage::quantize_input<kWidth, kWidth, kFP4>(x.index(first, 0), data + first * (kWidth / (kFP4 ? 2 : 1)),
+            sf + first * (kWidth / 32), rows % kRows, lane, lanes);
+    }
+}
+
 // The first lanes copy contiguous routing rows. The rest produce disjoint MX
 // formats in parallel. W4A8 needs only the FP8 view for both sets of experts.
 template <bool kDual, uint32_t kHidden, uint32_t kTopK>

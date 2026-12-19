@@ -3,6 +3,7 @@
 #include <deep_gemm/ascend.hpp>
 #include <deep_gemm/comm/mega_moe.hpp>
 #include <deep_gemm/layout/mega_moe.hpp>
+#include <deep_gemm/regular_prepare.hpp>
 #include <deep_gemm/scheduler/mega_moe.hpp>
 #include <deep_gemm/simd/mega_moe.hpp>
 
@@ -143,6 +144,8 @@ constexpr PipeEvent<PIPE_V, PIPE_MTE2> kEarlyReduceReadsDone{4};
 constexpr PipeEvent<PIPE_MTE3, PIPE_S> kCommDone{3};
 // Both AIVs notify AIC when their local workspace reads have retired
 constexpr uint32_t kCleanupReadyID = 4;
+constexpr uint32_t kInputRankReadyID = 12, kRoutedInputReadyID = 15;
+constexpr IntraBlockEvent<0> kInputReady{3};
 
 // CANN 9.2 forwards mode 12 but does not name write-through-share in its C API enum
 constexpr auto kWriteThroughShare = static_cast<asc_store_l2_cache_mode>(12);
@@ -1778,11 +1781,12 @@ template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
           bool kLowLatency, uint32_t kNumMaxProgressBlocks = 0, typename rmsnorm_type = bfloat16_t, bool kRMSNorm = false,
           bool kLinear1FP4 = false, bool kLinear2FP4 = false, bool kSharedW8A8 = false, bool kDirectRoutedFP4 = false,
           bool kOverlapSharedDispatch = false, bool kShortRoutedK = false, bool kRoutedW8A8 = false, bool kSiTUGLU = false, bool kM2Projected = false,
-          bool kBalanceDecodeRows = false, bool kPeerReturn = false, bool kNativePull = false>
+          bool kBalanceDecodeRows = false, bool kPeerReturn = false, bool kNativePull = false, bool kFuseInputs = false>
 __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ int32_t* cumulative_local_expert_recv_stats,
                                             const layout::Weights weights, uint32_t num_tokens, float activation_clamp, float gate_beta, float up_beta,
                                             layout::SymBuffer sym_buffer,
-                                            __gm__ rmsnorm_type* rms_weight, float rms_eps) {
+                                            __gm__ rmsnorm_type* rms_weight, float rms_eps,
+                                            __gm__ bfloat16_t* x, __gm__ const int64_t* ids, __gm__ const float* probs) {
     static constexpr layout::Workspace kWorkspace{
         {kNumRanks, kNumExperts, kNumSharedExperts, kNumMaxTokensPerRank, kNumTopk, kHidden, kIntermediateHidden, kLinear1FP4, kLinear2FP4, kSharedW8A8, kRoutedW8A8, kM2Projected}, kNumMaxProgressBlocks};
     constexpr auto& kConfig = kWorkspace.config;
@@ -1817,8 +1821,13 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
                   not kDirectRoutedFP4 and not kOverlapSharedDispatch and not kRMSNorm and
                   not kShortRoutedK and not kSiTUGLU and std::is_same_v<rmsnorm_type, bfloat16_t>));
 
+    static_assert(not kFuseInputs or kConfig.deepseek_w4a4_ep8());
+
     // AIC clears controls while AIV finishes vector computation and output stores.
     if ASCEND_IS_AIC {
+        // The shared GEMM can read local FP8 before metadata completes.
+        if constexpr (kFuseInputs)
+            wait_intra_block<PIPE_MTE2, 0>(kInputReady);
         aic_gemm_pipeline<kWorkspace, kLowLatency, kDirectRoutedFP4, kOverlapSharedDispatch, kShortRoutedK, kBalanceDecodeRows,
                           kPeerReturn, kNativePull>(buffer, num_tokens, rank_idx, weights, core_idx);
         return;
@@ -1828,6 +1837,44 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     const uint32_t subblock_idx = static_cast<uint32_t>(asc_get_sub_block_id());
     const uint32_t aiv_idx = 2 * core_idx + subblock_idx;
 
+    // Start shared Linear1 during routed quantization for middle-sized
+    // prefills. At high loads keep both AIVs on quantization until done.
+    const bool overlap_quant = kFuseInputs and not kLowLatency and num_tokens >= 4096 and num_tokens < 16384;
+    if constexpr (kFuseInputs) {
+        const gm_ptr<bfloat16_t> source(kHidden, reinterpret_cast<uintptr_t>(x));
+        const auto base = static_cast<uintptr_t>(sym_buffer.base);
+        const auto routed = base + kWorkspace.input.acts.data.offset;
+        const auto routed_sf = base + kWorkspace.input.acts.sf.offset;
+        const auto shared = base + kWorkspace.shared_l1_acts.data.offset;
+        const auto shared_sf = base + kWorkspace.shared_l1_acts.sf.offset;
+        if (overlap_quant)
+            quantize_prefill<false>(source, shared, shared_sf, num_tokens, aiv_idx, kNumAIVs);
+        else if (num_tokens >= 128) {
+            if (subblock_idx == 0)
+                quantize_prefill<true>(source, routed, routed_sf, num_tokens, core_idx, kNumAICores);
+            else
+                quantize_prefill<false>(source, shared, shared_sf, num_tokens, core_idx, kNumAICores);
+        } else if (subblock_idx == 0)
+            quantize_regular<true, kHidden>(source, routed, routed_sf, num_tokens, core_idx, kNumAICores);
+        else
+            quantize_regular<false, kHidden>(source, shared, shared_sf, num_tokens, core_idx, kNumAICores);
+
+        // The shared GEMM needs all local FP8 rows, independent of dispatch.
+        asc_sync_inter_arrive(PIPE_MTE3, kInputRankReadyID);
+        asc_sync_inter_wait(PIPE_S, kInputRankReadyID);
+        if (subblock_idx == 0)
+            notify_intra_block<PIPE_S, 0>(kInputReady);
+        if (overlap_quant) {
+            // AIV1 can serve shared Linear1 immediately. AIV0 must finish
+            // every FP4 store before publishing any routes to other ranks.
+            if (subblock_idx == 0)
+                quantize_prefill<true>(source, routed, routed_sf, num_tokens, core_idx, kNumAICores);
+            asc_sync_inter_arrive(PIPE_MTE3, kRoutedInputReadyID);
+            if (subblock_idx == 0)
+                asc_sync_inter_wait(PIPE_S, kRoutedInputReadyID);
+        }
+    }
+
     // Launch metadata before initializing the later reduction state.
     alignas(32) __ubuf__ int64_t ub_offsets[kNumRanks];
     if (subblock_idx == 0) {
@@ -1836,7 +1883,9 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
         wait<PIPE_MTE2, PIPE_V>(kOffsetsFull);
         asc_vf_call<comm::build_metadata<kWorkspace, kLowLatency, kPeerReturn>>(
             dim3(layout::kNumDispatchThreads, 1, 1), buffer, num_tokens, rank_idx,
-            core_idx, ub_offsets, cumulative_local_expert_recv_stats);
+            core_idx, kFuseInputs ? ids : kWorkspace.input.topk_idx.get_ptr(buffer),
+            kFuseInputs ? probs : kWorkspace.input.topk_weights.get_ptr(buffer),
+            ub_offsets, cumulative_local_expert_recv_stats);
     }
 
     // Both AIVs own round-robin tokens and reduce as their producers finish
@@ -1879,6 +1928,8 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
         aiv_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, kOverlapSharedDispatch, kSiTUGLU, kBalanceDecodeRows, kPeerReturn, kNativePull>(
             buffer, output, num_tokens, rank_idx, reduce, activation_clamp, gate_beta, up_beta, core_idx, sym_buffer, rms_weight, rms_eps);
     }
+    if (overlap_quant and subblock_idx == 1)
+        asc_sync_inter_wait(PIPE_S, kRoutedInputReadyID);
     // Handoff read retirement without waiting for the final output stores.
     asc_sync_block_arrive(PIPE_MTE2, kCleanupReadyID);
 

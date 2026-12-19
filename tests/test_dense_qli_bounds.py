@@ -67,6 +67,14 @@ def test_relative_dense_bounds():
         _case(*case)
 
 
+def test_global_dense_bounds():
+    assert dg._C.mqa_topk_global_max_seqlen_k == 131088
+    for case in [(131088, 8, 135, True), (131088, 16, 13, False), (65544, 0, 135, True),
+                 (65536, 0, 7, False), (131088, 0, 7, True)]:
+        _case(*case, global_ids=True)
+
+
 if __name__ == '__main__':
     torch.set_num_threads(2)
     test_relative_dense_bounds()
+    test_global_dense_bounds()

@@ -288,8 +288,8 @@ static torch::Tensor mqa_logits_forward(
                                                    max_seqlen_k, topk, candidate_block_size);
     if (return_global_indices) {
         DJ_HOST_ASSERT(kSelect && is_fp4 && num_heads == 32 && head_dim == 128 && topk == 512 &&
-                       max_seqlen_k <= 131072 && kv_data.size(0) <= INT32_MAX,
-                       "Global MQA indices require MXFP4 H32 D128 K512 and per-request KV length <= 131072");
+                       max_seqlen_k <= 131088 && kv_data.size(0) <= INT32_MAX,
+                       "Global MQA indices require MXFP4 H32 D128 K512 and per-request KV length <= 131088");
     }
     const MQALogitsDesc desc = {
         .is_fp4 = is_fp4,
@@ -574,6 +574,7 @@ and active core count used to prepare it.
           py::arg("max_seqlen_k"));
     m.attr("mqa_topk_supports_candidates") = true;
     m.attr("mqa_topk_supports_global_indices") = true;
+    m.attr("mqa_topk_global_max_seqlen_k") = 131088;
     m.def("fp8_fp4_mqa_logits_topk", fp8_fp4_mqa_logits_topk, R"doc(
 Select sequence-local token positions padded with INT_MAX by default. Optional candidate_blocks is a separate int32
 output for ascending block IDs, padded with -1. Each block uses its maximum BF16
@@ -582,7 +583,7 @@ For MXFP4 H32 D128 K512, return_global_indices=True adds each row's start to
 valid token IDs and pads with -1. Ties follow DeepSelect. Block IDs stay local.
 The caller must provide 0 <= start <= end <= packed_K and end-start <= max_seqlen_k.
 Dense candidate selection accepts a per-row bound of 131088 even for larger packed K.
-Global output requires max_seqlen_k <= 131072.
+Global output requires max_seqlen_k <= 131088, including scheduler headroom.
 )doc",
           py::arg("q"), py::arg("kv"), py::arg("weights"),
           py::arg("cu_seq_len_k_start"), py::arg("cu_seq_len_k_end"),

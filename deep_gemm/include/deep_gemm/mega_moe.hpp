@@ -83,6 +83,14 @@ constexpr bool kM2Prefill = not kLowLatency and kWorkspace.config.m2_projected a
 template <const auto& kWorkspace, bool kLowLatency>
 constexpr bool kW4Prefill = kM2Prefill<kWorkspace, kLowLatency> and not kWorkspace.config.routed_w8a8;
 
+// Reclaim routed output slots independently of the peer-ready prefix.
+// Publish twice per prefix batch without changing the ring capacity.
+template <const auto& kWorkspace, bool kLowLatency>
+constexpr uint32_t kReclaimMBlocks =
+    kW4Prefill<kWorkspace, kLowLatency> and kWorkspace.config.num_ranks == 8 and
+    kWorkspace.config.linear1_fp4 and kWorkspace.config.linear2_fp4 and kWorkspace.config.shared_w8a8
+        ? kNumCompletionMBlocks / 2 : kNumCompletionMBlocks;
+
 // W4A8 interleaves pulls with weight expansion. EP8 keeps two separately
 // signaled rows per turn, while EP4 and EP16 group four rows per event.
 template <const auto& kWorkspace, bool kLowLatency>
@@ -1169,7 +1177,8 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                             continue;
 
                         if (first_rows and n_idx == 0 and block_phase == sched::BlockPhase::kLinear2 and pool_block_idx >= kConfig.get_num_ring_blocks()) {
-                            const uint32_t block_end = ceil_div(pool_block_idx - kConfig.get_num_ring_blocks() + 1, kNumCompletionMBlocks) * kNumCompletionMBlocks;
+                            constexpr uint32_t kBatch = kReclaimMBlocks<kWorkspace, kLowLatency>;
+                            const uint32_t block_end = ceil_div(pool_block_idx - kConfig.get_num_ring_blocks() + 1, kBatch) * kBatch;
                             comm::wait_for_block<kWorkspace, kProgressShards>(buffer, rank_idx, layout::kCombineSent,
                                                              num_shared_m_blocks + block_end - 1, kNumAICores);
                         }
@@ -1777,7 +1786,7 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
 
             // Enqueue completion publication after this batch's stores, including empty row owners
             if ((not kLowLatency or num_routed_m_blocks > kConfig.get_num_ring_blocks()) and
-                (push.pool_block_idx % kNumCompletionMBlocks == 0 or (not kLowLatency and push.pool_block_idx == num_routed_m_blocks)))
+                (push.pool_block_idx % kReclaimMBlocks<kWorkspace, kLowLatency> == 0 or (not kLowLatency and push.pool_block_idx == num_routed_m_blocks)))
                 publish_block_progress(layout::kCombineSent, num_shared_m_blocks + push.pool_block_idx - 1);
         }
     };
@@ -1825,7 +1834,22 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
             // Native FP4 can consume short expert blocks faster than AIV1
             // supplies them. Allow one extra block between epilogue polls.
             constexpr bool kPairPulls = kAssist and kConfig.num_ranks == 8 and kConfig.linear2_fp4;
-            const bool pair = kPairPulls and metadata_ready and num_tokens > 32 and num_tokens <= 256;
+            bool pair = kPairPulls and metadata_ready and num_tokens > 32 and num_tokens <= 256;
+            if constexpr (kPairPulls and kConfig.linear1_fp4 and kConfig.shared_w8a8) {
+                // The replay cursor already includes the wave being polled. Borrow
+                // one more pull only if that wave or its successor needs input.
+                constexpr uint32_t kL1Tiles = kConfig.get_num_linear1_n_blocks() / kNumLocalityDomains;
+                constexpr uint32_t kL2Tiles = kConfig.get_num_linear2_n_blocks() / kNumLocalityDomains;
+                const bool short_input = (prev_pull_blk + 1) * kL1Tiles <
+                    epi.schedule.task_base[0] + kNumAICoresPerDomain;
+                const bool push_behind = epi.schedule.task_base[1] >
+                    prev_push_blk * kL2Tiles + 2 * kNumAICoresPerDomain;
+                // Respect pending FIX stages and keep the normal return turn.
+                if (metadata_ready and num_tokens > 256 and num_tokens <= 1024 and
+                    short_input and not push_behind and epi.m_idx_in_block == 0 and
+                    epi.num_completed_gemms == prev_epi_done)
+                    pair = true;
+            }
             for (uint32_t i = 0; i < (pair ? 2u : 1u); ++i) {
                 advance_dispatch_pull();
                 if (pull.pool_block_idx == prev_pull_blk or pull.pool_block_idx == num_routed_m_blocks)

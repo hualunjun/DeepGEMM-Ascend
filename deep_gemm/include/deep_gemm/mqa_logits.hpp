@@ -173,7 +173,7 @@ template <
     uint32_t kNumQStages, uint32_t kNumKVStages,
     uint32_t kPageSize,
     bool kUseAscendKVLayout,
-    typename MakeScheduler, uint32_t kPool = 0, bool kWholeRows = false
+    typename MakeScheduler, uint32_t kPool = 0, bool kWholeRows = false, bool kGroupSix = false
 >
 __aicore__ inline void mqa_logits_core_impl(
     gm_ptr<uint8_t, Major::K> q,
@@ -221,8 +221,14 @@ __aicore__ inline void mqa_logits_core_impl(
     constexpr l1_ptr<int16_t> l1_sf_kv(SPLIT_KV, kSFPairs, l1_sf_q.offset(kNumQStages));
     constexpr l0a_ptr<qk_dtype_t> l0a(MAD_M_PADDED, kHeadDim);
     constexpr l0b_ptr<qk_dtype_t> l0b(SPLIT_KV, kHeadDim);
+    // Two 512 x 128 FP4 tiles fit in L0B. Stage the next split while the
+    // current one supplies the two single-query MADs on a shared KV page.
+    constexpr bool kPagedTopKFP4 = kTopK && kWholeRows && kIsFP4 && kNumHeads == 32 &&
+                                   kHeadDim == 128 && kPageSize == 64 && !kUseAscendKVLayout;
+    constexpr bool kSingleQueryFP4 = kPagedTopKFP4 && kNumQTokensPerTile == 1;
     constexpr uint32_t kNumL0BStages =
-        ((kIsPaged and kUseAscendKVLayout) or (!kIsFP4 and SPLIT_KV == 256)) and l0b.offset(2) <= L0BSizeBytes ? 2 : 1;
+        (kSingleQueryFP4 || (kIsPaged && kUseAscendKVLayout) || (!kIsFP4 && SPLIT_KV == 256)) &&
+        l0b.offset(2) <= L0BSizeBytes ? 2 : 1;
 
     // Reuse L0A operands across KV splits.
     constexpr uint32_t kNumL0AStages = 4;
@@ -250,9 +256,18 @@ __aicore__ inline void mqa_logits_core_impl(
     constexpr ub_ptr<bfloat16_t> ub_logits_head(1, asc_get_vf_len() / sizeof(bfloat16_t), ub_logits.offset(kTopK ? 1 : 2 * kNumScoreStages));
     constexpr ub_ptr<int16_t> ub_sf_kv(kSFUBRows, kSFPairs, ub_logits_head.offset(1));
 
-    using TopKWorkspace = paged_topk::Workspace<kTopK ? kPool : 1>;
+    // For independent decode rows, the AIV prefetching SF also supplies the
+    // first page pair. Its data has exactly the same lifetime as the SF slot.
+    constexpr bool kCanStagePair = kPagedTopKFP4 && kNumQTokensPerTile == 2 && SPLIT_KV == 512;
+    constexpr uint32_t kPairRows = 2 * kPageSize;
+    constexpr ub_ptr<uint8_t> ub_pair(kCanStagePair ? kPairRows : 0, kKVDataBytesPerToken,
+                                     ub_sf_kv.offset(kNumSFUBStages));
+    constexpr auto kWorkspaceOffset = ub_pair.offset(kNumSFUBStages);
+    constexpr uint32_t kPoolRows = kGroupSix ? 3 : 2;
+    using TopKWorkspace = paged_topk::Workspace<kTopK ? kPool : 1, kPoolRows>;
+    static_assert(!kGroupSix || (kTopK && !kWholeRows && kNumHeads == 32 && MAD_M == 64));
     static_assert(!kTopK || (kIsPaged && kNumQTokensPerTile <= 2 && kPool >= sparse_topk::kMaxK + SPLIT_KV));
-    static_assert(!kTopK || ub_sf_kv.offset(kNumSFUBStages) + sizeof(TopKWorkspace) <= kUBBudgetBytes);
+    static_assert(!kTopK || kWorkspaceOffset + sizeof(TopKWorkspace) <= kUBBudgetBytes);
 
     // Reserve flags 0/2 for the two fused score slots and flag 1 for exit.
     constexpr uint32_t kSFIntraFlagBase = 3;
@@ -263,7 +278,22 @@ __aicore__ inline void mqa_logits_core_impl(
     static_assert(ub_sf_kv.offset(kNumSFUBStages) <= kUBBudgetBytes, "Dynamic UB overflow");
     static_assert(!kIsPaged or kSFIntraFlagBase + kNumKVStages <= 16, "Scale flag overflow");
 
+    const auto stage_first_pair = [&](const PagedMQARequestInfo& request, uint32_t tokens) __aicore__ {
+        return kCanStagePair && logits.stride_outer == sparse_topk::kSmallK &&
+               request.num_q_tokens == 1 && tokens == SPLIT_KV;
+    };
     auto scheduler = make_scheduler(block_idx);
+    // With one query per AIV, one request can span several AICs even though
+    // each AIC only sees one Q block. Check the two boundaries once, before
+    // copying the scheduler for scale prefetch. Mixed requests keep their hints.
+    bool shared_pages = false;
+    if constexpr (kSingleQueryFP4) {
+        const auto begin = scheduler.q_token_idx, end = scheduler.end_q_token_idx;
+        const auto ids = scheduler.indices;
+        if (logits.stride_outer == sparse_topk::kSmallK && scheduler.request.num_q_tokens == end - begin)
+            shared_pages = (begin && ids[begin - 1] == ids[begin]) ||
+                           (end < scheduler.num_q_tokens && ids[end - 1] == ids[end]);
+    }
     const gm_ptr<int16_t, Major::MN> sf_q_t(scheduler.get_q_sf_stride(), reinterpret_cast<uintptr_t>(sf_q));
     const gm_ptr<qk_dtype_t, Major::K> q_t(q.stride_outer, q.addr, q.stride_batch);
     const gm_ptr<qk_dtype_t, Major::K> kv_t(kv.stride_outer, kv.addr, kv.stride_batch);
@@ -285,12 +315,21 @@ __aicore__ inline void mqa_logits_core_impl(
         uint32_t q_stage_idx = 0, l0a_stage_idx = 0;
         uint32_t kv_stage_idx = 0;
         uint32_t cd_stage_idx = 0, num_active_tiles = 0;
+        // Six queries use four MADs (2, 2, 1, 1). Alternate the owner so
+        // both AIVs keep three rows and share a single traversal of the KV shard.
+        const auto tile_base = [&](uint32_t tile) __aicore__ {
+            return kGroupSix && tile >= 2 ? (tile + 2) * kNumHeads : tile * MAD_M;
+        };
+        const auto tile_height = [&](uint32_t tile) __aicore__ {
+            return kGroupSix && tile >= 2 ? kNumHeads : MAD_M;
+        };
         uint32_t owner_stage[2] = {};
         while (scheduler.next_q_block(q_block_idx, kv_token_base, num_kv_splits)) {
             const uint32_t q_base = scheduler.get_q_base(q_block_idx);
             const uint32_t num_q_tokens_in_block = scheduler.get_num_q_tokens_in_block(q_block_idx);
             const uint32_t num_qh_rows_in_block = num_q_tokens_in_block * kNumHeads;
-            const uint32_t num_qh_tiles_in_block = ceil_div(num_qh_rows_in_block, MAD_M);
+            const uint32_t num_qh_tiles_in_block = kGroupSix && num_q_tokens_in_block > 4 ?
+                num_q_tokens_in_block - 2 : ceil_div(num_qh_rows_in_block, MAD_M);
 
             asc_sync_wait(PIPE_MTE1, PIPE_MTE2, event_t(kQEventBase + q_stage_idx));
             if constexpr (MAD_M == MAD_M_PADDED) {
@@ -324,9 +363,9 @@ __aicore__ inline void mqa_logits_core_impl(
             for (uint32_t stage_idx = 0; stage_idx < num_l0a_stages; ++ stage_idx)
                 asc_sync_wait(PIPE_M, PIPE_MTE1, event_t(kNumL0BStages + (l0a_stage_idx + stage_idx) % kNumL0AStages));
             for (uint32_t qh_tile_idx = 0; qh_tile_idx < num_qh_tiles_in_block; ++ qh_tile_idx) {
-                const uint32_t qh_base = qh_tile_idx * MAD_M;
-                const uint32_t qh_padded_base = qh_tile_idx * MAD_M_PADDED;
-                const uint32_t num_m_rows = min(MAD_M, num_qh_rows_in_block - qh_base);
+                const uint32_t qh_base = tile_base(qh_tile_idx);
+                const uint32_t qh_padded_base = kGroupSix ? qh_base : qh_tile_idx * MAD_M_PADDED;
+                const uint32_t num_m_rows = min(tile_height(qh_tile_idx), num_qh_rows_in_block - qh_base);
                 const auto l0a_tile = l0a[(l0a_tile_base + qh_tile_idx) % kNumQHTilesPerBlock].as_mad_aligned(num_m_rows, kHeadDim);
                 copy_l1_to_l0a(l0a_tile, l1q[q_stage_idx], qh_padded_base, 0);
                 copy_l1_to_l0a_mx(l0a_tile, l1_sf_q[q_stage_idx], qh_padded_base, 0, kHeadDim);
@@ -334,8 +373,8 @@ __aicore__ inline void mqa_logits_core_impl(
             asc_sync_notify(PIPE_MTE1, PIPE_M, q_ready_event_idx);
 
             // Skip score tiles outside all query ranges.
-            const auto is_tile_active = [&](uint32_t q_tile_base, uint32_t kv_idx, uint32_t kv_end) __aicore__ -> bool {
-                for (uint32_t q_idx = q_tile_base; q_idx < min(q_tile_base + kNumQTokensPerTile, num_q_tokens_in_block); ++ q_idx) {
+            const auto is_tile_active = [&](uint32_t q_tile_base, uint32_t count, uint32_t kv_idx, uint32_t kv_end) __aicore__ -> bool {
+                for (uint32_t q_idx = q_tile_base; q_idx < min(q_tile_base + count, num_q_tokens_in_block); ++ q_idx) {
                     const uint32_t row = q_base + q_idx;
                     if constexpr (kIsPaged) {
                         if (kv_idx < scheduler.context_lens[row])
@@ -353,6 +392,7 @@ __aicore__ inline void mqa_logits_core_impl(
                 const uint32_t kv_idx = scheduler.get_kv_token_offset(kv_token_base, kv_split_idx);
                 const uint32_t actual_kv = scheduler.get_num_kv_block_tokens(kv_token_base, kv_split_idx);
                 const uint32_t issued_n = aligned(actual_kv, kNumVecElems);
+                bool staged_pair = false;
                 asc_sync_wait(PIPE_MTE1, PIPE_MTE2, event_t(kKVEventBase + kv_stage_idx));
                 if constexpr (kIsPaged and kUseAscendKVLayout) {
                     if (actual_kv < issued_n)
@@ -362,7 +402,7 @@ __aicore__ inline void mqa_logits_core_impl(
                     fill_mn_tail_block(l1kv[kv_stage_idx], actual_kv, issued_n);
                 }
                 if constexpr (kIsPaged) {
-                    const asc_load_l2_cache_mode kv_load_hint = scheduler.has_multiple_q_blocks()
+                    const asc_load_l2_cache_mode kv_load_hint = shared_pages || scheduler.has_multiple_q_blocks()
                         ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM : asc_load_l2_cache_mode::NOTALLOC_KEEP;
                     const uint32_t num_pages = ceil_div(actual_kv, kPageSize);
                     if constexpr (kIsPaged and kUseAscendKVLayout) {
@@ -370,7 +410,8 @@ __aicore__ inline void mqa_logits_core_impl(
                         asc_set_gm2l1_loop1_stride(0, 0);
                         asc_set_gm2l1_loop2_stride(0, 0);
                     }
-                    for (uint32_t compact_page = 0; compact_page < num_pages; compact_page += 2) {
+                    staged_pair = stage_first_pair(scheduler.request, actual_kv);
+                    for (uint32_t compact_page = staged_pair ? 2u : 0u; compact_page < num_pages; compact_page += 2) {
                         uint32_t first_page, page_gap;
                         const uint32_t num_batch = scheduler.get_physical_page_batch(
                             kv_token_base, kv_split_idx, compact_page, num_pages, first_page, page_gap);
@@ -413,8 +454,12 @@ __aicore__ inline void mqa_logits_core_impl(
                                       0, 0, ceil_div(issued_n, kPageSize), kPageSize * kSFPairs * sizeof(int16_t) / 32,
                                       kKVPageBytes / 32, kPageSize * kSFPairs * sizeof(int16_t) / 32);
                 } else {
+                    // A single SF credit covers both writes. Only the assisted
+                    // split has to wait before reading the data plane.
+                    if (staged_pair)
+                        wait_intra_block(PIPE_MTE1, (kv_stage_idx ^ 1u) & 1u, kSFIntraFlagBase + kv_stage_idx);
                     copy_l1_to_l0b(l0b_tile, l1kv[kv_stage_idx], 0, 0);
-                    if constexpr (kIsPaged and !kUseAscendKVLayout)
+                    if (kIsPaged && !kUseAscendKVLayout && !staged_pair)
                         wait_intra_block(PIPE_MTE1, (kv_stage_idx ^ 1u) & 1u, kSFIntraFlagBase + kv_stage_idx);
                     copy_l1_to_l0b_mx(l0b_tile, l1_sf_kv[kv_stage_idx], 0, 0, kHeadDim);
                     if constexpr (kIsPaged and !kUseAscendKVLayout)
@@ -424,15 +469,15 @@ __aicore__ inline void mqa_logits_core_impl(
                 asc_sync_wait(PIPE_MTE1, PIPE_M, event_t(kv_stage_idx % kNumL0BStages));
 
                 for (uint32_t qh_tile_idx = 0; qh_tile_idx < num_qh_tiles_in_block; ++ qh_tile_idx) {
-                    const uint32_t qh_base = qh_tile_idx * MAD_M;
-                    const uint32_t q_tile_base = qh_base / kNumHeads;
-                    if (!is_tile_active(q_tile_base, kv_idx, kv_idx + actual_kv))
+                    const uint32_t qh_base = tile_base(qh_tile_idx);
+                    const uint32_t height = tile_height(qh_tile_idx);
+                    if (!is_tile_active(qh_base / kNumHeads, height / kNumHeads, kv_idx, kv_idx + actual_kv))
                         continue;
 
-                    const uint32_t num_m_rows = min(MAD_M, num_qh_rows_in_block - qh_base);
+                    const uint32_t num_m_rows = min(height, num_qh_rows_in_block - qh_base);
                     const auto l0c_tile = l0c[cd_stage_idx].as_mad_aligned(num_m_rows, issued_n);
                     // Keep each row on the same AIV for the entire KV stream.
-                    const uint32_t accum_owner = kTopK ? qh_tile_idx :
+                    const uint32_t accum_owner = kTopK ? (qh_tile_idx & 1u) :
                         ((num_active_tiles + kNumScoreStages - 1u) / kNumScoreStages) & 1u;
                     const uint32_t accum_stage_idx = kTopK ? (owner_stage[accum_owner]++ & 1u) :
                         (num_active_tiles ? (num_active_tiles - 1u) % kNumScoreStages : 0);
@@ -487,6 +532,7 @@ __aicore__ inline void mqa_logits_core_impl(
         auto sf_scheduler = scheduler;
         uint32_t sf_q_block_idx = 0, sf_kv_token_base = 0, num_sf_splits = 0, sf_split_idx = 0;
         uint32_t sf_num_pages[kNumSFUBStages] = {};
+        bool sf_has_pair[kNumSFUBStages] = {};
         struct QBlockInfo {
             PagedMQARequestInfo request;
             uint32_t q_block_idx, kv_token_base, num_splits;
@@ -511,8 +557,8 @@ __aicore__ inline void mqa_logits_core_impl(
 
                 // Both AIVs advance; only the owner loads SF.
                 const uint32_t kv_split_idx = sf_split_idx++;
-                const uint32_t num_pages = ceil_div(
-                    sf_scheduler.get_num_kv_block_tokens(sf_kv_token_base, kv_split_idx), kPageSize);
+                const uint32_t tokens = sf_scheduler.get_num_kv_block_tokens(sf_kv_token_base, kv_split_idx);
+                const uint32_t num_pages = ceil_div(tokens, kPageSize);
                 const auto pages = sf_scheduler.block_table +
                     static_cast<uint64_t>(sf_scheduler.request.q_token_start) * sf_scheduler.block_table_row_stride +
                     sf_scheduler.get_kv_token_offset(sf_kv_token_base, kv_split_idx) / kPageSize;
@@ -523,13 +569,20 @@ __aicore__ inline void mqa_logits_core_impl(
                 if (sub_id != ((kv_stage_idx ^ 1u) & 1u))
                     return;
                 sf_num_pages[sf_stage_idx] = num_pages;
-                const asc_load_l2_cache_mode sf_load_hint = sf_scheduler.has_multiple_q_blocks()
+                const bool staged_pair = stage_first_pair(sf_scheduler.request, tokens);
+                sf_has_pair[sf_stage_idx] = staged_pair;
+                const asc_load_l2_cache_mode sf_load_hint = shared_pages || sf_scheduler.has_multiple_q_blocks()
                     ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM : asc_load_l2_cache_mode::NOTALLOC_KEEP;
                 asc_sync_wait(PIPE_MTE3, PIPE_MTE2, event_t(kSFLoadEventIdx + sf_stage_idx));
                 for (uint32_t compact_page = 0; compact_page < num_pages; compact_page += 2) {
                     uint32_t first_page, page_gap;
                     const uint32_t num_batch = sf_scheduler.get_physical_page_batch(
                         sf_kv_token_base, kv_split_idx, compact_page, num_pages, first_page, page_gap);
+                    if (staged_pair && !compact_page) {
+                        const auto src = (kv_t + sf_scheduler.get_kv_page_offset_bytes(first_page)).template ptr<uint8_t>();
+                        copy_gm_to_ub(ub_pair[sf_stage_idx].ptr(), src, 2, kPageSize * kKVDataBytesPerToken,
+                                      page_gap * sf_scheduler.kv_page_stride_bytes, sf_load_hint);
+                    }
                     const auto sf_page_src = reinterpret_cast<__gm__ int16_t*>(
                         reinterpret_cast<uintptr_t>(sf_kv) + sf_scheduler.get_kv_page_offset_bytes(first_page));
                     copy_gm_to_ub(ub_sf_kv[sf_stage_idx].ptr() + compact_page * kPageSize * kSFPairs,
@@ -553,6 +606,15 @@ __aicore__ inline void mqa_logits_core_impl(
                 asc_sync_notify(PIPE_V, PIPE_MTE3, event_t(kSFStoreEventBase + sf_stage_idx));
                 asc_sync_wait(PIPE_V, PIPE_MTE3, event_t(kSFStoreEventBase + sf_stage_idx));
                 wait_intra_block(PIPE_MTE3, sub_id, kSFIntraFlagBase + kv_stage_idx);
+                if (kCanStagePair && sf_has_pair[sf_stage_idx]) {
+                    // Each 64-byte MXFP4 row has two 32-byte NZ fragments.
+                    // Skip one source block per burst, writing rows 0..127
+                    // of each plane. AIC fills the disjoint rows 128..511.
+                    auto dst = l1kv[kv_stage_idx].template ptr<uint8_t>();
+                    auto src = ub_pair[sf_stage_idx].ptr();
+                    asc_copy_ub2l1(dst, src, kPairRows, 1, 1, 0);
+                    asc_copy_ub2l1(dst + SPLIT_KV * 32, src + 32, kPairRows, 1, 1, 0);
+                }
                 asc_copy_ub2l1(l1_sf_kv[kv_stage_idx].ptr(), ub_sf_kv[sf_stage_idx].ptr(),
                                num_pages * kPageSize * kSFPairs * sizeof(int16_t));
                 set_intra_block(PIPE_MTE3, sub_id, kSFIntraFlagBase + kv_stage_idx);
@@ -607,7 +669,7 @@ __aicore__ inline void mqa_logits_core_impl(
         for (uint32_t i = 0; i < kNumWeightTiles; ++ i)
             weight_queries[i] = 0xffffffffu;
 
-        auto* top = reinterpret_cast<__ubuf__ TopKWorkspace*>(ub_sf_kv.offset(kNumSFUBStages));
+        auto* top = reinterpret_cast<__ubuf__ TopKWorkspace*>(kWorkspaceOffset);
         const paged_topk::Output out{reinterpret_cast<__gm__ int32_t*>(logits.addr), partials,
                                       static_cast<uint32_t>(logits.stride_outer)};
         if constexpr (kTopK) {
@@ -717,19 +779,32 @@ __aicore__ inline void mqa_logits_core_impl(
             const uint32_t num_tiles = ceil_div(num_q_tokens * kNumHeads, MAD_M);
             // Both AIVs still run SF prefetch, including the one without Q rows.
             const uint32_t first = sub_id * kNumQTokensPerTile;
-            const uint32_t owned = first < num_q_tokens ? min(num_q_tokens - first, kNumQTokensPerTile) : 0;
+            const uint32_t initial = first < num_q_tokens ? min(num_q_tokens - first, kNumQTokensPerTile) : 0;
+            // Map local pool slots to request offsets [0,1,4] and [2,3,5].
+            const uint32_t owned = initial + (kGroupSix && num_q_tokens > 4 + sub_id);
+            const auto row_offset = [&](uint32_t i) __aicore__ {
+                return kGroupSix && i == 2 ? 4u + sub_id : first + i;
+            };
             bool resident = false;
+            bool compact = false;
             if constexpr (kTopK) {
                 if (owned) {
-                    if constexpr (kWholeRows)
-                        resident = out.k == sparse_topk::kSmallK &&
-                                   scheduler.request.context_len <= paged_topk::kResident;
+                    if constexpr (kWholeRows) {
+                        const auto length = scheduler.request.context_len;
+                        resident = out.k == sparse_topk::kSmallK && length <= paged_topk::kResident;
+                        compact = !resident && out.k == sparse_topk::kSmallK && length <= paged_topk::kCompactLimit;
+                    }
                     asc_sync_wait(PIPE_V, PIPE_MTE2, EVENT_ID1);
-                    asc_copy_gm2ub_align(ub_weights.ptr(), weights.index(q_base + first, 0).ptr(), owned,
+                    asc_copy_gm2ub_align(ub_weights.ptr(), weights.index(q_base + (kGroupSix ? 0 : first), 0).ptr(),
+                                         kGroupSix ? num_q_tokens : owned,
                                          kNumHeads * sizeof(bfloat16_t), 0, 0, false, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM,
                                          weights.stride_outer * sizeof(bfloat16_t), kWeightStride * sizeof(bfloat16_t));
-                    if (!resident)
-                        sparse_topk::reset(top->rows);
+                    if (compact) {
+                        sparse_topk::reset(top->compact[0]);
+                        if (scheduler.scan_start)
+                            sparse_topk::reset(top->compact[1]);
+                    } else if (!resident)
+                        sparse_topk::reset<kPoolRows>(top->rows);
                     asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
                     asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
                 }
@@ -752,29 +827,45 @@ __aicore__ inline void mqa_logits_core_impl(
                 }
 
                 if constexpr (kTopK) {
-                    bool active = false;
-                    for (uint32_t i = 0; i < owned; ++i)
-                        active |= kv_idx < scheduler.get_kv_token_end(q_base + first + i);
-                    if (active) {
-                        const uint32_t stage = num_active_tiles++ & 1u;
-                        wait_intra_block(PIPE_V, sub_id, 2 * stage);
-                        mqa_logits_reduce_queries<kPageSize, kNumQTokensPerTile, kNumHeads, SPLIT_KV>(
-                            ub_accum[stage].ptr(), ub_weights.ptr(), ub_logits.ptr(), 0, owned, issued_n, reversed_pairs);
-                        // The pool reads only the reduced, reordered lines. FIX can
-                        // refill this slot while V is selecting logical columns.
-                        set_intra_block(PIPE_V, sub_id, 2 * stage);
-                        for (uint32_t i = 0; i < owned; ++i) {
-                            const uint32_t end = scheduler.get_kv_token_end(q_base + first + i);
-                            if (kv_idx >= end)
-                                continue;
-                            auto src = reinterpret_cast<__ubuf__ uint16_t*>(ub_logits.ptr() + i * SPLIT_KV);
-                            if (resident)
-                                paged_topk::append<SPLIT_KV>(top->keys[i] + kv_idx, src);
-                            else
-                                sparse_topk::update<kPool, true, SPLIT_KV>(top->rows[i], top->scratch,
-                                    src, kv_idx, out.k, min(actual_kv, end - kv_idx));
+                    const auto consume_tile = [&](uint32_t start, uint32_t take) __aicore__ {
+                        bool active = false;
+                        for (uint32_t i = start; i < start + take; ++i)
+                            active |= kv_idx < scheduler.get_kv_token_end(q_base + row_offset(i));
+                        if (active) {
+                            const uint32_t stage = num_active_tiles++ & 1u;
+                            const uint32_t weight_offset = kGroupSix ? row_offset(start) * kWeightStride : 0;
+                            wait_intra_block(PIPE_V, sub_id, 2 * stage);
+                            mqa_logits_reduce_queries<kPageSize, kNumQTokensPerTile, kNumHeads, SPLIT_KV>(
+                                ub_accum[stage].ptr(), ub_weights.ptr() + weight_offset,
+                                ub_logits.ptr(), 0, take, issued_n, reversed_pairs);
+                            // The pool reads only the reduced, reordered lines. FIX can
+                            // refill this slot while V is selecting logical columns.
+                            set_intra_block(PIPE_V, sub_id, 2 * stage);
+                            for (uint32_t i = start; i < start + take; ++i) {
+                                const uint32_t end = scheduler.get_kv_token_end(q_base + row_offset(i));
+                                if (kv_idx >= end)
+                                    continue;
+                                auto src = reinterpret_cast<__ubuf__ uint16_t*>(ub_logits.ptr() + (i - start) * SPLIT_KV);
+                                if (resident)
+                                    paged_topk::append<SPLIT_KV>(top->keys[i] + kv_idx, src);
+                                else if (compact) {
+                                    // SMQA packs the valid count and logical column into one range.
+                                    const auto range = (min(actual_kv, end - kv_idx) << 16) | kv_idx;
+                                    const bool suffix = scheduler.scan_start && kv_idx >= scheduler.scan_start;
+                                    if (scheduler.scan_start && !kv_idx)
+                                        sparse_topk::finish(top->compact[1][i], top->scratch, out.k);
+                                    sparse_topk::update<paged_topk::kCompactPool, true, SPLIT_KV>(
+                                        top->compact[suffix][i], top->scratch, src, range, out.k);
+                                } else
+                                    sparse_topk::update<kPool, true, SPLIT_KV>(top->rows[i], top->scratch,
+                                        src, kv_idx, out.k, min(actual_kv, end - kv_idx));
+                            }
                         }
-                    }
+                    };
+                    consume_tile(0, initial);
+                    if constexpr (kGroupSix)
+                        if (owned > initial)
+                            consume_tile(initial, 1);
                 } else {
                     // The logits-only path batches score transfers and defers GM stores.
                     for (uint32_t tile_idx = 0; tile_idx < (drain ? 1u : num_tiles); ++ tile_idx) {
@@ -814,12 +905,19 @@ __aicore__ inline void mqa_logits_core_impl(
                 if (owned)
                     asc_sync_notify(PIPE_V, PIPE_MTE2, EVENT_ID1);
                 for (uint32_t i = 0; i < owned; ++i) {
-                    const uint32_t row = q_base + first + i;
+                    const uint32_t row = q_base + row_offset(i);
                     const uint32_t end = scheduler.get_kv_token_end(row);
                     if (kv_token_base >= end)
                         continue;
                     if (resident) {
                         sparse_topk::select_row(top->keys[i], top->scratch, top->packed, end);
+                        paged_topk::store(out, row, top->packed);
+                    } else if (compact) {
+                        auto& pool = top->compact[0][i];
+                        sparse_topk::finish(pool, top->scratch, out.k);
+                        if (scheduler.scan_start)
+                            paged_topk::merge_segments(pool, top->compact[1][i], top->scratch);
+                        paged_topk::pack<false>(top->packed, pool.keys, pool.columns, nullptr, out.k);
                         paged_topk::store(out, row, top->packed);
                     } else {
                         paged_topk::finish_row<kWholeRows>(out, row, *top, i);
@@ -889,7 +987,7 @@ template <
     uint32_t kPageSize,
     uint32_t SPLIT_KV, uint32_t kMadM, uint32_t kNumCDStages,
     uint32_t kNumQStages, uint32_t kNumKVStages,
-    bool kUseAscendKVLayout, uint32_t kPool, bool kWholeRows
+    bool kUseAscendKVLayout, uint32_t kPool, bool kWholeRows, bool kGroupSix = false
 >
 __global__ __mix__(1, 2) void paged_mqa_logits_impl(
     uint32_t num_q_tokens,
@@ -909,17 +1007,37 @@ __global__ __mix__(1, 2) void paged_mqa_logits_impl(
     const auto kv = fused_kv;
     const auto sf_kv = (fused_kv + kPageSize * fused_kv.stride_outer).template ptr<int16_t>();
 
-    constexpr uint32_t kNumQTokensPerBlock = kPool ? 2 * kMadM / kNumHeads :
+    constexpr uint32_t kNumQTokensPerBlock = kGroupSix ? 6 : kPool ? 2 * kMadM / kNumHeads :
         8 * (kMadM <= 64 ? kMadM : 64) / kNumHeads;
     const auto make_scheduler = [&](uint32_t core_id) __aicore__ {
-        auto scheduler = PagedMQALogitsScheduler<kNumQTokensPerBlock, SPLIT_KV, kPageSize, kNumHeads, kWholeRows>(
+        auto scheduler = PagedMQALogitsScheduler<kNumQTokensPerBlock, SPLIT_KV, kPageSize, kNumHeads, kWholeRows, kGroupSix>(
             core_id, num_q_tokens, context_lens, indices, metadata, block_table,
             block_table_row_stride, kv_page_stride_bytes);
+        if constexpr (kWholeRows) {
+            // A forked decode batch has distinct request IDs but often shares
+            // physical pages. A matching first page is a scheduling hint only.
+            // Keep one scan origin for the entire core (including SF lookahead).
+            const auto& r = scheduler.request;
+            if (logits.stride_outer == sparse_topk::kSmallK && !scheduler.done() &&
+                r.q_token_start + r.num_q_tokens == scheduler.end_q_token_idx &&
+                r.context_len >= paged_topk::kResident && r.context_len <= paged_topk::kCompactLimit) {
+                const uint32_t first = r.q_token_start;
+                const uint32_t peer = first ? 0 : num_q_tokens - 1;
+                if (context_lens[peer] && context_lens[first] &&
+                    block_table[static_cast<uint64_t>(first) * block_table_row_stride] ==
+                    block_table[static_cast<uint64_t>(peer) * block_table_row_stride]) {
+                    // Leave at least a full split in the suffix of the shortest
+                    // causal row. Prefix/suffix selection keeps original KV IDs.
+                    const auto full = min(context_lens[first], r.context_len) / SPLIT_KV;
+                    scheduler.scan_start = core_id * full / get_block_num() * SPLIT_KV;
+                }
+            }
+        }
         return scheduler;
     };
     mqa_logits_core_impl<kIsFP4, kNumHeads, kHeadDim, SPLIT_KV, kMadM, kNumCDStages,
                          kNumQStages, kNumKVStages,
-                         kPageSize, kUseAscendKVLayout, decltype(make_scheduler), kPool, kWholeRows>(
+                         kPageSize, kUseAscendKVLayout, decltype(make_scheduler), kPool, kWholeRows, kGroupSix>(
         q, kv, sf_q, sf_kv, weights, logits, make_scheduler, partials, metadata);
 }
 

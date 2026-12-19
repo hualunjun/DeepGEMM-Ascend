@@ -10,12 +10,12 @@ import torch
 import torch_npu  # noqa: F401
 
 import deep_gemm as dg
+from pmqa_topk_golden import PAD, select
 from test_attention import quantize_mqa_tensor
 
-PAD = torch.iinfo(torch.int32).max
 
-
-def inputs(requests, page=64, ascend=False, fp4=True, heads=32, dim=128, ties=False, seed=123, cache=None):
+def inputs(requests, page=64, ascend=False, fp4=True, heads=32, dim=128, ties=False, seed=123, cache=None,
+           shared_prefix_pages=0):
     torch.manual_seed(seed)
     lengths = torch.tensor([n for req in requests for n in req], dtype=torch.int32).view(-1, 1)
     ids = torch.tensor([i for i, req in enumerate(requests) for _ in req], dtype=torch.int32)
@@ -26,6 +26,9 @@ def inputs(requests, page=64, ascend=False, fp4=True, heads=32, dim=128, ties=Fa
     # A padded row stride and a nonmonotonic physical page map.
     table = torch.empty((rows, pages + 3), dtype=torch.int32)
     table[:, :pages] = torch.randperm(num_pages, dtype=torch.int32).view(-1, pages)[ids.long()]
+    if shared_prefix_pages:
+        assert 0 < shared_prefix_pages <= pages
+        table[:, :shared_prefix_pages] = table[:1, :shared_prefix_pages].clone()
     q, qs, _ = quantize_mqa_tensor(torch.randn(rows, 1, heads, dim, dtype=torch.bfloat16), fp4)
     weights = torch.randn(rows, heads + 4, dtype=torch.bfloat16)
     if ties:
@@ -59,20 +62,22 @@ def check(args, k, ascend=False):
         take = min(n, k)
         assert (actual[row, take:] == PAD).all(), (row, n, actual[row])
         if take:
-            ref = torch.argsort(logits[row, :n].float(), descending=True, stable=True)[:take].sort().values
-            assert torch.equal(actual[row, :take], ref), (row, n, k, actual[row, :take], ref)
+            # Compare valid scores from unfused PMQA, including signed-zero ties.
+            ref = select(logits[row, :n].tolist(), k)
+            assert actual[row].tolist() == ref, (row, n, k, actual[row], ref)
     return actual
 
 
-def smoke():
+def smoke(idle_card=None):
     for requests in ([[0], [7, 67, 514, 4099], [1007]], [[4050, 4099, 4100]] * 16):
+        wait_for_idle(idle_card)
         args = inputs(requests)
         check(args, 512)
         print('PASS', len(args[3]), args[6], flush=True)
 
 
-def regression():
-    smoke()
+def regression(idle_card=None):
+    smoke(idle_card)
     cases = [
         ([[0], [0, 0]], {}, (1, 511)),
         ([[9, 127, 255, 256, 257], [512], [513]], {}, (1, 7, 127, 511, 512, 4096)),
@@ -82,6 +87,55 @@ def regression():
         ([[0], [127], [513, 2051]] * 9, {}, (1, 255, 1024, 4096)),
         ([[131072] * 33], {}, (512, 4096)),
         ([[1, 127, 512, 513, 16383, 16384]] * 8, {}, (512,)),
+        # B8 S6 shares pages across cores. Exercise both request boundaries,
+        # different lengths within a pair, and the independent-request fallback.
+        ([[16384] * 6] * 8, {}, (512,)),
+        ([[1, 511, 512, 8193, 14336, 16383]] * 8, dict(ties=True), (512,)),
+        ([[14336]] * 48, {}, (512,)),
+        ([[16384] * 48], {}, (512,)),
+        # Split-KV six-query blocks. Both half tiles can become inactive
+        # independently. Include a short final block and K fallbacks.
+        ([[32768] * 6] * 8, {}, (512,)),
+        ([[0, 511, 512, 513, 8193, 32771]] * 8, {}, (511, 512, 513)),
+        ([[1, 513, 16385, 32768, 65536, 65537]] * 8, dict(ties=True), (512,)),
+        ([[0], [511, 513], [1, 2, 65537], [7, 63, 127, 513, 8193],
+          [1, 513, 1023, 1024, 16385, 65536, 65541]] * 2, {}, (512,)),
+        # Change from six-row to four-row blocks inside one batch.
+        ([[0, 511, 512, 8193, 32769, 65537], [512, 513, 65539],
+          [1, 8192, 16384, 32769, 65539, 65541, 65546]] * 3, {}, (512,)),
+        ([[32769] * 48], {}, (512,)),
+        ([[32769]] * 48, {}, (512,)),
+        # Independent decode rows. Alternate AIV-assisted full splits and
+        # AIC-only tails, including across requests in the same SF pipeline.
+        ([[32768]] * 96, {}, (512,)),
+        ([[0], [511], [512], [513], [32767], [32768], [32769], [33791]] * 12, {}, (512,)),
+        ([[511], [530, 32768], [32768], [1], [32769]] * 16, {}, (511, 512, 513)),
+        ([[32768] * 6] * 16, {}, (512,)),
+        # Forked Decode: distinct request IDs share a prefix. Lengths move
+        # within a core and the last split can be visited before the wrap.
+        ([[32846 + b + i // 2 for i in range(6)] for b in range(16)],
+         dict(shared_prefix_pages=511), (512,)),
+        ([[32767, 32768, 32769, 32770, 32771, 32772]] * 16,
+         dict(shared_prefix_pages=511, ties=True), (512,)),
+        # A single matching first page is only a hint. All other pages
+        # diverge, including the partial last page.
+        ([[8193, 8194, 8703]] * 32, dict(shared_prefix_pages=1), (512,)),
+        ([[65533, 65534, 65535]] * 32, dict(shared_prefix_pages=2), (512,)),
+        # T=96 keeps whole-row ownership on 32 cores, including at the
+        # 16-bit column boundary. Mix partial splits and rows shorter than K.
+        ([[0, 511, 8192], [1, 8192, 8193], [513, 9729, 16384], [0, 65535, 65536],
+          [512, 65536, 65537], [1, 2, 8193], [127, 513, 65535], [0, 0, 16383]] * 4, {}, (512,)),
+        ([[511, 8193, 16384]] * 32, dict(ties=True), (512,)),
+        ([[8193, 9217, 16383]] * 32, dict(page=128, ascend=True), (512,)),
+        # Shared pages, including a non-power-of-two split count and equal
+        # scores across the wrap. The earliest logical columns must win.
+        ([[10240] * 96], dict(ties=True), (512,)),
+        ([[16384] * 96], {}, (512,)),
+        # FP8 uses 256-token splits. With 33 splits a rotated prefix can
+        # contain only 256 columns, so its padding must lose to valid scores.
+        ([[8448] * 96], dict(fp4=False), (512,)),
+        ([[65536] * 96], {}, (512,)),
+        ([[16385] * 96], {}, (512,)),
         ([[8192, 16384, 16385, 32769, 65541, 65548]] * 8, {}, (512,)),
         ([[0, 63, 512, 16383, 16384]] * 20, dict(ties=True), (512,)),
         ([[65537] * 96], {}, (512,)),
@@ -92,6 +146,7 @@ def regression():
         ([[1, 67, 4099]], dict(heads=64, page=128), (63, 4096)),
     ]
     for requests, options, ks in cases:
+        wait_for_idle(idle_card)
         args = inputs(requests, **options)
         for k in ks:
             check(args, k, options.get('ascend', False))
@@ -229,4 +284,4 @@ if __name__ == '__main__':
     if options.bench or options.profile:
         benchmark(options)
     else:
-        regression()
+        regression(options.idle_card)

@@ -143,6 +143,13 @@ static void launch_paged_mqa_logits(
     void* indices, void* metadata,
     uint32_t topk, bool whole_rows, void* partials
 ) {
+    // Long split-KV requests can reuse a KV tile across three queries per AIV.
+    // The device scheduler still cuts each block at the request boundary.
+    const uint32_t cores = config.launch_options.num_blocks.value();
+    const bool group_six = topk == 512 && !whole_rows && desc.is_fp4 && !use_ascend_kv_layout &&
+        desc.num_heads == 32 && desc.head_dim == 128 && desc.page_size == 64 &&
+        config.mad_m == 64 && config.split_kv == 512 &&
+        desc.num_q_tokens >= cores && desc.num_q_tokens < 2 * cores;
     const auto code = std::format(R"(
 #include <deep_gemm/mqa_logits.hpp>
 
@@ -152,7 +159,7 @@ static void __instantiate() {{
         {}, {}, {}, {},
         {}, {}, {},
         {}, {},
-        {}, {}, {}>);
+        {}, {}, {}, {}>);
 }}
 )",
         desc.is_fp4 ? "true" : "false",
@@ -165,7 +172,7 @@ static void __instantiate() {{
         config.num_q_stages,
         config.num_kv_stages,
         use_ascend_kv_layout ? "true" : "false",
-        topk ? 5120u : 0u, whole_rows ? "true" : "false");
+        group_six ? 4608u : (topk ? 5120u : 0u), whole_rows ? "true" : "false", group_six ? "true" : "false");
     const auto name = topk ? "paged_mqa_logits_topk" : "paged_mqa_logits";
     if (runtime->get_dry_run()) {
         jit->compile_without_load(name, code);

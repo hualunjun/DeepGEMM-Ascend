@@ -75,6 +75,8 @@ of `fp8_fp4_sparse_mqa_logits` and stream reduced scores through UB.
 [`paged_mqa_logits_topk`](docs/paged_mqa_logits_topk.md) uses the cache and
 metadata of `fp8_fp4_paged_mqa_logits` and returns ascending INT32 logical
 token indices for each query. Short rows are padded with `INT32_MAX`.
+See the [optimization notes and measurements](docs/pmqa_topk/README.md)
+and the [CPU reference](tests/pmqa_topk_golden.py).
 
 ### Utilities
 

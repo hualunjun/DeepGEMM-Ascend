@@ -11,11 +11,17 @@ using sparse_topk::Pool;
 
 // With the full row in UB its array offsets are the token indices. This
 // path never generates, squeezes or gathers per-token index vectors.
-inline constexpr uint32_t kResident = 16384;
-template <uint32_t Capacity>
+inline constexpr uint32_t kResident = sparse_topk::kRowCapacity;
+inline constexpr uint32_t kCompactPool = sparse_topk::kSmallPool;
+inline constexpr uint32_t kCompactLimit = 1u << 16;
+using CompactRow = Pool<kCompactPool>;
+static_assert(kCompactPool >= 2 * sparse_topk::kSmallK);
+template <uint32_t Capacity, uint32_t Rows>
 struct Workspace {
     union {
-        Pool<Capacity, true> rows[2];
+        Pool<Capacity, true> rows[Rows];
+        // [logical prefix/suffix][query]. A linear scan only uses the prefix.
+        CompactRow compact[2][2];
         uint16_t keys[2][kResident];
     };
     uint16_t scratch[kMaxK];
@@ -44,6 +50,25 @@ struct Output {
     }
 };
 
+// A wrapped scan visits the suffix first. Keep the two thresholds independent,
+// then concatenate the winners in column order to resolve ties and emit sorted indices.
+__simd_vf__ inline void merge_segments(__ubuf__ CompactRow& prefix, __ubuf__ CompactRow& suffix,
+                                      __ubuf__ uint16_t* scratch) {
+    constexpr uint32_t k = sparse_topk::kSmallK;
+    const auto all = asc_create_mask_b16(PAT_ALL);
+    #pragma unroll
+    for (uint32_t i = 0; i < k; i += 128) {
+        vector_uint16_t keys, columns;
+        asc_loadalign(keys, suffix.keys + i);
+        asc_loadalign(columns, suffix.columns + i);
+        asc_storealign(prefix.keys + k + i, keys, all);
+        asc_storealign(prefix.columns + k + i, columns, all);
+    }
+    asc_mem_bar(VST_VLD);
+    sparse_topk::rebuild(prefix, scratch, 2 * k, k);
+}
+
+template <bool Wide = true>
 __simd_vf__ inline void pack(__ubuf__ int32_t* dst, __ubuf__ uint16_t* keys,
                              __ubuf__ uint16_t* columns, __ubuf__ uint16_t* upper, uint32_t k) {
     auto all = asc_create_mask_b16(PAT_ALL);
@@ -57,7 +82,10 @@ __simd_vf__ inline void pack(__ubuf__ int32_t* dst, __ubuf__ uint16_t* keys,
         asc_loadalign(key, keys + i);
         asc_gt_scalar(valid, key, uint16_t(0), all);
         asc_loadalign(lo, columns + i);
-        asc_loadalign(hi, upper + i);
+        if constexpr (Wide)
+            asc_loadalign(hi, upper + i);
+        else
+            asc_duplicate_scalar(hi, uint16_t(0), all);
         asc_select(lo, lo, pad_lo, valid);
         asc_select(hi, hi, pad_hi, valid);
         asc_intlv(first, second, lo, hi);
@@ -86,8 +114,8 @@ __aicore__ inline void store(const Output& out, uint32_t row, __ubuf__ int32_t* 
     fence<PIPE_MTE3, PIPE_V>();
 }
 
-template <bool WholeRows, uint32_t Capacity>
-__aicore__ inline void finish_row(const Output& out, uint32_t row, __ubuf__ Workspace<Capacity>& ub,
+template <bool WholeRows, uint32_t Capacity, uint32_t Rows>
+__aicore__ inline void finish_row(const Output& out, uint32_t row, __ubuf__ Workspace<Capacity, Rows>& ub,
                                    uint32_t local) {
     auto& pool = ub.rows[local];
     sparse_topk::finish(pool, ub.scratch, out.k);

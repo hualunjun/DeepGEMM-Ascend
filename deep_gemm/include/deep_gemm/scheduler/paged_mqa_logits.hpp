@@ -15,7 +15,14 @@ __host_aicore__ constexpr uint32_t mqa_request_context_len(uint32_t q, uint32_t 
     return context_lens[q + count - 1];
 }
 
-template <uint32_t kNumQTokensPerBlock>
+// Reuse a single KV traversal when a request fits in six rows. For
+// longer requests four-row blocks avoid the two half-height MADs.
+template <uint32_t MaxRows, bool GroupSix>
+__aicore__ constexpr uint32_t paged_q_block_rows(uint32_t count) {
+    return GroupSix && count > MaxRows ? 4u : MaxRows;
+}
+
+template <uint32_t kNumQTokensPerBlock, bool kGroupSix = false>
 __aicore__ inline PagedMQARequestInfo make_paged_mqa_request(uint32_t q, uint32_t num_q_tokens,
                                                              __gm__ uint32_t* context_lens,
                                                              __gm__ uint32_t* indices) {
@@ -26,12 +33,12 @@ __aicore__ inline PagedMQARequestInfo make_paged_mqa_request(uint32_t q, uint32_
         .q_token_start=q,
         .num_q_tokens=count,
         .context_len=mqa_request_context_len(q, count, context_lens),
-        .num_q_blocks=ceil_div(count, kNumQTokensPerBlock),
+        .num_q_blocks=ceil_div(count, paged_q_block_rows<kNumQTokensPerBlock, kGroupSix>(count)),
     };
 }
 
 template <uint32_t kNumQTokensPerBlock, uint32_t SPLIT_KV, uint32_t kPageSizeValue, uint32_t kNumHeads,
-          bool kWholeRows = false>
+          bool kWholeRows = false, bool kGroupSix = false>
 struct PagedMQALogitsScheduler {
     static constexpr uint32_t kPageSize = kPageSizeValue;
 
@@ -46,6 +53,7 @@ struct PagedMQALogitsScheduler {
     uint32_t end_q_token_idx;
     uint32_t end_kv_token_idx;
     PagedMQARequestInfo request;
+    uint32_t scan_start = 0;
     uint32_t current_q_block_idx = 0;
 
     __aicore__ PagedMQALogitsScheduler(
@@ -75,7 +83,7 @@ struct PagedMQALogitsScheduler {
             end_kv_token_idx = metadata[metadata_idx + 3];
         }
         if (!done())
-            request = make_paged_mqa_request<kNumQTokensPerBlock>(
+            request = make_paged_mqa_request<kNumQTokensPerBlock, kGroupSix>(
                 q_token_idx, kWholeRows ? end_q_token_idx : num_q_tokens, context_lens, indices);
     }
 
@@ -101,20 +109,22 @@ struct PagedMQALogitsScheduler {
             q_token_idx = request.q_token_start + request.num_q_tokens;
             kv_token_idx = 0;
             if (!done())
-                request = make_paged_mqa_request<kNumQTokensPerBlock>(
+                request = make_paged_mqa_request<kNumQTokensPerBlock, kGroupSix>(
                     q_token_idx, kWholeRows ? end_q_token_idx : num_q_tokens, context_lens, indices);
         }
         return false;
     }
 
     __aicore__ uint32_t get_q_base(uint32_t q_block_idx) const {
-        return request.q_token_start + q_block_idx * kNumQTokensPerBlock;
+        return request.q_token_start + q_block_idx *
+            paged_q_block_rows<kNumQTokensPerBlock, kGroupSix>(request.num_q_tokens);
     }
     __aicore__ uint32_t get_num_q_tokens_in_block(uint32_t q_block_idx) const {
-        return min(kNumQTokensPerBlock, request.num_q_tokens - q_block_idx * kNumQTokensPerBlock);
+        const auto rows = paged_q_block_rows<kNumQTokensPerBlock, kGroupSix>(request.num_q_tokens);
+        return min(rows, request.num_q_tokens - q_block_idx * rows);
     }
     __aicore__ bool has_multiple_q_blocks() const {
-        return request.num_q_tokens > kNumQTokensPerBlock;
+        return request.num_q_blocks > 1;
     }
     // KV token bounds use global query indices.
     __aicore__ uint32_t get_kv_token_begin(uint32_t) const {
@@ -128,7 +138,15 @@ struct PagedMQALogitsScheduler {
         return num_q_tokens * kNumHeads;
     }
     __aicore__ uint32_t get_kv_token_offset(uint32_t kv_token_base, uint32_t split_idx) const {
-        return kv_token_base + split_idx * SPLIT_KV;
+        uint32_t offset = kv_token_base + split_idx * SPLIT_KV;
+        if constexpr (kWholeRows) {
+            // Rotate split IDs, never individual tokens. The last split may
+            // be partial even when it is visited in the middle of the scan.
+            offset += scan_start;
+            if (offset >= request.context_len)
+                offset -= ceil_div(request.context_len, SPLIT_KV) * SPLIT_KV;
+        }
+        return offset;
     }
     __aicore__ uint32_t get_num_kv_block_tokens(uint32_t kv_token_base, uint32_t split_idx) const {
         const uint32_t offset = get_kv_token_offset(kv_token_base, split_idx);

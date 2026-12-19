@@ -237,9 +237,9 @@ __simd_callee__ inline void rebuild(__ubuf__ Pool<Capacity, Wide>& pool, __ubuf_
     asc_mem_bar(VST_VLD);
 }
 
-template <uint32_t Capacity, bool Wide>
+template <uint32_t Count = 2, uint32_t Capacity, bool Wide>
 __simd_vf__ inline void reset(__ubuf__ Pool<Capacity, Wide>* pools) {
-    for (uint32_t i = 0; i < 2; ++i) {
+    for (uint32_t i = 0; i < Count; ++i) {
         pools[i].state.size = 0;
         pools[i].state.bytes = 0;
         pools[i].state.threshold = 0;

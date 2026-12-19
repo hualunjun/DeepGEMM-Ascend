@@ -150,6 +150,10 @@ Grouped GEMM for DeepSeek MoE experts (FP8×FP4, BF16 output). `#Groups` is the 
 
 ### MQA Logits
 
+QLI v2 · [Code and tiling](docs/mqa_topk_v2/implementation.md) · [FullQ model results](docs/mqa_topk_v2/fullq/README.md) · [Golden checks](docs/mqa_topk_v2/golden.md)
+
+For fused token TopK and optional candidate blocks, see [MQA TopK Prefill on Ascend 950](docs/mqa_topk_prefill.md) for the API, kernel timings, and candidate selection measurements.
+
 MQA scoring for the DeepSeek Lightning Indexer. The kernel is FIX-pipe bound rather than compute bound, saturating the FIX pipe at 99% utilization.
 
 | Type | Format | #Q Tokens | #K Tokens | #Heads | Dim | Latency (us) | Computation (TFLOPS) | Memory bandwidth (GB/s) |

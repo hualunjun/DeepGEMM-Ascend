@@ -1,0 +1,4 @@
+﻿kind,S1,packed_K,steps,candidates,baseline_us,unfused_full_us,global_us,local_us,global_speedup,global_reduction_pct,full_over_global,local_speedup,global_exact,local_exact
+single,8192,131072,0,0,11447.104,11447.104,11447.242,,0.99999,-0.0012,0.99999,,True,
+single,4096,131072,0,0,5811.4615,5811.4615,5815.6345,,0.99928,-0.0718,0.99928,,True,
+single,2048,131072,0,0,2933.945,2933.945,2933.585,,1.00012,0.0123,1.00012,,True,

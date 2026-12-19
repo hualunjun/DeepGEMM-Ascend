@@ -1,5 +1,7 @@
 # 稠密 Prefill MQA + TopK · 相对索引
 
+[模型实测](validation.md) · [TTFT 与索引顺序](ttft-and-order.md) · [历史 FullQ 和混合索引对照](history/README.md)
+
 本页对应 [DeepGEMM-Ascend 的 qli-qqy-final](https://github.com/hualunjun/DeepGEMM-Ascend/commit/6bdf2f39dfbca5862dc6ec173a17e5c460864bd9) 和 [Ascend-Cloud-CI 的 qli-qqy](https://github.com/hualunjun/Ascend-Cloud-CI/commit/775eccf252bbf02ce9eca079bcf93c613a8b2a98)。所有稠密 Prefill 层均使用相对 token ID。模型在调用结束后统一加回起点。支持两种 ABI 的扩展会收到显式的 `return_global_indices=False`，旧扩展仍沿用默认相对输出。
 
 ## 输入、选分与输出

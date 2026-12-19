@@ -1,0 +1,11 @@
+case,mode,shapes,rows,exact_rows,row_match_pct,overlap_pct,replaced,mean_replaced,median,p95,p99,max_replaced,score_bad_rows,non_cutoff_rows
+paired_4096,local_token,1,128,128,100.0,100.0,0,0.0,0,0,0,0,0,0
+paired_4096,global_token,1,128,128,100.0,100.0,0,0.0,0,0,0,0,0,0
+paired_50176,local_token,1,128,13,10.15625,99.456787,356,2.78125,3,6,7,8,0,0
+paired_50176,global_token,1,128,128,100.0,100.0,0,0.0,0,0,0,0,0,0
+dense,local_token,11,45056,4579,10.16291,99.445044,128021,2.84138,3,7,9,13,0,0
+dense,global_token,11,45056,45056,100.0,100.0,0,0.0,0,0,0,0,0,0
+source,local_token,11,2154,2154,100.0,100.0,0,0.0,0,0,0,0,0,0
+source,local_block,11,2154,2154,100.0,100.0,0,0.0,0,0,0,0,0,0
+source,global_token,11,2154,2154,100.0,100.0,0,0.0,0,0,0,0,0,0
+source,global_block,11,2154,2154,100.0,100.0,0,0.0,0,0,0,0,0,0

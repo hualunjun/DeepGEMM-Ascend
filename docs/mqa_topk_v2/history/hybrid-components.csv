@@ -1,0 +1,16 @@
+run,kind,component,calls,total_us,us_per_step
+U,ordinary,transpose_q,6144,14716.306,229.942
+U,ordinary,transpose_k,6144,21430.679,334.854
+U,ordinary,logits,6144,1551680.325,24245.005
+U,ordinary,select512,6144,101761.961,1590.031
+U,source,transpose_q,250,621.418,9.71
+U,source,transpose_k,250,1143.005,17.859
+U,source,logits,250,116654.854,1822.732
+U,source,block_max,500,2879.076,44.986
+U,source,select_block,250,3005.279,46.957
+U,source,select512,250,3154.559,49.29
+H,ordinary,transpose_q,192,1084.39,16.944
+H,ordinary,transpose_k,192,844.645,13.198
+H,ordinary,fused,192,453114.459,7079.913
+H,ordinary,post,576,4073.301,63.645
+H,source,fused,64,24051.612,375.806

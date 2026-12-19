@@ -337,6 +337,21 @@ __aicore__ inline void stage_row(__ubuf__ uint16_t* row_keys, __ubuf__ bfloat16_
         stage_row_vf<false, InputKeys>(dst, src, count);
 }
 
+// Every visible block fits. Generate int32 indices and -1 pads directly.
+__simd_vf__ inline void pack_all_blocks(__ubuf__ int32_t* dst, uint32_t valid, uint32_t k) {
+    const auto all = asc_create_mask_b32(PAT_ALL);
+    vector_int32_t pad;
+    asc_duplicate_scalar(pad, int32_t(-1), all);
+    uint32_t remaining = k;
+    #pragma unroll 4
+    for (uint32_t off = 0; off < k; off += 64) {
+        vector_int32_t id, value;
+        asc_arange(id, int32_t(off));
+        asc_select(value, id, pad, asc_update_mask_b32(valid));
+        asc_storealign(dst + off, value, asc_update_mask_b32(remaining));
+    }
+}
+
 template <bool Select, bool NegativePad = false, bool Permuted = false, bool Filtered = false>
 __simd_vf__ inline void pack_row(__ubuf__ uint16_t* keys, __ubuf__ uint16_t* positions,
                                  __ubuf__ int32_t* dst, uint32_t count, uint32_t k, __ubuf__ PageOrder* order = nullptr) {
@@ -377,7 +392,12 @@ __aicore__ inline void prepare_row(__ubuf__ uint16_t* row_keys, __ubuf__ uint16_
                                    __ubuf__ PageOrder* order = nullptr) {
     const uint32_t warmup = k <= 512 ? 2u : (k <= 1024 ? 3u : 4u);
     if (MatchPages && count > warmup * 2048) {
-        build_page_order(order, row_keys, count, warmup);
+        if constexpr (Filtered) {
+            ascendc_assert(count <= 16384 && k == 512, "Cached MQA requires Top512 and at most eight pages");
+            build_cached_order(order, row_keys, count);
+        } else {
+            build_page_order(order, row_keys, count, warmup);
+        }
         pack_row<true, NegativePad, true, Filtered>(row_keys, positions, packed, count, k, order);
     } else if (count > k) {
         pack_row<true>(row_keys, positions, packed, count, k);

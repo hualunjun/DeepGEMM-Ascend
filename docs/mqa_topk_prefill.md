@@ -1,5 +1,7 @@
 # Ascend 950DT 上的 MQA Logits + TopK 融合与候选块双输出
 
+后续版本见 [v2 优化分析与 45 组实测](mqa_topk_v2/README.md) 和 [Golden 校验说明](mqa_topk_v2/golden.md)。
+
 本次移植以 [hualunjun/main 的 fd5d22d](https://github.com/hualunjun/DeepGEMM-Ascend/commit/fd5d22d85e17d6b47bab5587a53cde4a7c3c7cf7) 为起点。该提交只有对应的 MQA logits 接口。性能基线采用已支持候选块双输出的 [liuaimu/DeepGEMM-Ascend 的 ddb72cd](https://github.com/liuaimu/DeepGEMM-Ascend/commit/ddb72cd6b1f6420950f212db777d026c97f88f85)。下文“原版”均指这个融合版本，“新版”指本分支。两个版本都执行融合 TopK。
 
 ## 主要结果

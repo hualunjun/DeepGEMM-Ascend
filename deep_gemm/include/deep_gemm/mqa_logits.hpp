@@ -923,6 +923,24 @@ __aicore__ inline void mqa_logits_core_impl(
             num_score_tiles = 0;
         };
 
+        const auto load_group_weights = [&](uint32_t base, uint32_t rows) __aicore__ {
+            asc_sync_notify(PIPE_V, PIPE_MTE2, EVENT_ID1);
+            asc_sync_wait(PIPE_V, PIPE_MTE2, EVENT_ID1);
+            asc_copy_gm2ub_align(ub_weights.ptr(), weights.index(base, 0).ptr(), rows,
+                                 kNumHeads * sizeof(bfloat16_t), 0, 0, false, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM,
+                                 weights.stride_outer * sizeof(bfloat16_t), kWeightStride * sizeof(bfloat16_t));
+            asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        };
+        // The cached dense scheduler is cyclic, without split tails. Pair every
+        // issued load with one wait, even if a short group skips all scores.
+        const auto prefetch_cached_weights = [&]() __aicore__ {
+            if constexpr (kCachedCandidates) {
+                const auto next = scheduler.current_q_block_idx;
+                if (next < scheduler.num_q_blocks)
+                    load_group_weights(scheduler.get_q_base(next), scheduler.get_num_q_tokens_in_block(next));
+            }
+        };
+        prefetch_cached_weights();
         bool drain = false;
         while (!drain) {
             if constexpr (kVectorPageSF) {
@@ -944,15 +962,13 @@ __aicore__ inline void mqa_logits_core_impl(
             if constexpr (kCachedCandidates)
                 if (!drain && num_kv_splits <= 1)
                     num_kv_splits = 0;
-            if constexpr (kBoundedDense) {
+            if constexpr (kCachedCandidates) {
+                if (!drain)
+                    asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
+            } else if constexpr (kBoundedDense) {
                 // Weights are invariant across all KV splits of this query group.
                 if (!drain && num_kv_splits) {
-                    asc_sync_notify(PIPE_V, PIPE_MTE2, EVENT_ID1);
-                    asc_sync_wait(PIPE_V, PIPE_MTE2, EVENT_ID1);
-                    asc_copy_gm2ub_align(ub_weights.ptr(), weights.index(q_base, 0).ptr(), num_q_tokens,
-                                         kNumHeads * sizeof(bfloat16_t), 0, 0, false, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM,
-                                         weights.stride_outer * sizeof(bfloat16_t), kWeightStride * sizeof(bfloat16_t));
-                    asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
+                    load_group_weights(q_base, num_q_tokens);
                     asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
                 }
             }
@@ -1058,6 +1074,10 @@ __aicore__ inline void mqa_logits_core_impl(
                     }
                 }
             } else if constexpr (kCompact) {
+                // The last reduction has released the weights. Overlap the
+                // next MTE2 load with this group's selection and writeback.
+                if (!drain)
+                    prefetch_cached_weights();
                 auto* rows = reinterpret_cast<__ubuf__ uint16_t*>(kSelectionOffset);
                 auto* positions = reinterpret_cast<__ubuf__ uint16_t*>(kPositionsOffset);
                 auto* packed = reinterpret_cast<__ubuf__ int32_t*>(kPackedOffset);
@@ -1083,8 +1103,8 @@ __aicore__ inline void mqa_logits_core_impl(
                             const auto local = (tile / 2) * kNumQTokensPerTile + r;
                             mqa_topk::prepare_row<false, true, true>(row, positions, packed + local * topk,
                                                                      count, topk, order);
-                            mqa_topk::pack_row<false, true>(nullptr, nullptr, reinterpret_cast<__ubuf__ int32_t*>(row),
-                                                            ceil_div(count, kCandidateBlock), block_topk);
+                            mqa_topk::pack_all_blocks(reinterpret_cast<__ubuf__ int32_t*>(row),
+                                                      ceil_div(count, kCandidateBlock), block_topk);
                         } else {
                             auto* dst = indices + static_cast<uint64_t>(q_idx) * logits.stride_outer;
                             mqa_topk::finish_row(row, positions, packed, dst, min(count, kRowCapacity), topk);

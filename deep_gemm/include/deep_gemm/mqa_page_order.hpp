@@ -21,6 +21,51 @@ __simd_callee__ inline uint32_t score_bits(uint16_t key) {
     return (key & 0x8000u) ? key : (key ^ 0x7fffu);
 }
 
+// The cached dense path holds at most eight pages and always warms up
+// two. For size = pages - 2 in [1, 6], 65521 is congruent to 1 modulo size.
+// Replace the runtime divisions in the affine walk with constant divisors.
+template <uint32_t Size>
+__simd_callee__ inline void cached_priorities(__ubuf__ PageOrder* order, uint32_t seed) {
+    static_assert(1 <= Size && Size <= 6 && 65521u % Size == 1u % Size);
+    constexpr uint32_t step = Size - (65537u % Size);
+    // Add a multiple of Size that covers every possible low half.
+    constexpr uint32_t bias = (65535u / Size + 1u) * Size;
+    const uint32_t x = bias + 2 * (seed >> 16) - (seed & 65535u);
+    // Fixed-point remainder. With R = 2^20, d = ceil(R / Size),
+    // x*(d*Size - R) < R, so floor(((x*d) mod R)*Size / R) == x % Size.
+    // Only the low 20 product bits are needed, even if uint32_t wraps.
+    constexpr uint32_t radix = 1u << 20;
+    constexpr uint32_t inv = (radix + Size - 1) / Size;
+    static_assert((bias + 2 * 65535u) * (Size - 1) < radix);
+    uint32_t page = (((x * inv) & (radix - 1)) * Size) >> 20;
+    #pragma unroll
+    for (uint32_t i = 0; i < Size; ++i) {
+        order->priority[page] = uint16_t(i + (i != 0));
+        page += step;
+        if (page >= Size)
+            page -= Size;
+    }
+    order->priority[Size] = Size + 1;
+    order->priority[Size + 1] = 1;
+}
+
+__simd_vf__ inline void build_cached_order(__ubuf__ PageOrder* order, __ubuf__ uint16_t* keys,
+                                           uint32_t count) {
+    asc_mem_bar(VST_LD);
+    const uint32_t pages = (count + 2047) >> 11;
+    const uint32_t seed = (score_bits(keys[0]) | (score_bits(keys[1]) << 16)) ^ count;
+    switch (pages) {
+        case 3: cached_priorities<1>(order, seed); break;
+        case 4: cached_priorities<2>(order, seed); break;
+        case 5: cached_priorities<3>(order, seed); break;
+        case 6: cached_priorities<4>(order, seed); break;
+        case 7: cached_priorities<5>(order, seed); break;
+        case 8: cached_priorities<6>(order, seed); break;
+    }
+    order->tail = (count - 2048 + 127) & ~127u;
+    order->pages = pages;
+}
+
 // Build the inverse permutation once, before the first online compaction.
 // In the block selector the seed instead comes from the reduced block scores.
 __simd_vf__ inline void build_page_order(__ubuf__ PageOrder* order, __ubuf__ uint16_t* keys,

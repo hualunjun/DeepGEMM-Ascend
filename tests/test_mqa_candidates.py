@@ -286,3 +286,26 @@ def test_packed_candidate_tail(rows):
     tokens = deep_gemm.fp8_fp4_mqa_logits_topk(
         *args, topk=512, candidate_blocks=blocks, candidate_block_size=8, return_global_indices=True)
     check_deepselect(tokens, blocks, scores, lengths.npu(), 8, starts.npu())
+
+
+@pytest.mark.parametrize("size,width", [(8, 2056), (16, 1032), (8, 4096)])
+def test_cached_candidate_page_order(size, width):
+    """Check all cached page counts, tie priorities and a partial vector of block IDs."""
+    torch.manual_seed(147)
+    keys = 16384
+    # Include the warmup boundary and both sides of each subsequent 2K page.
+    lengths = [0, 1, 511, 512, 513]
+    for page in range(2, 9):
+        lengths.extend(page * 2048 + d for d in (-129, -128, -1, 0, 1, 127) if page * 2048 + d <= keys)
+    # Cross a complete scheduling wave and leave one partial group.
+    lengths = torch.tensor(lengths * 4 + [keys], dtype=torch.int32)
+    rows = lengths.numel()
+    start = torch.minimum(torch.arange(rows, dtype=torch.int32) % 17, keys - lengths)
+    (q, kv, weights, *_), _ = make_case(rows, keys, 32, 128, 512, fp4=True)
+    weights[rows // 2:].zero_()
+    args = q, kv, weights, start.npu(), (start + lengths).npu(), keys
+    blocks = torch.full((rows, width), -77, device="npu", dtype=torch.int32)
+    tokens = deep_gemm.fp8_fp4_mqa_logits_topk(*args, topk=512, candidate_blocks=blocks,
+                                               candidate_block_size=size)
+    scores = deep_gemm.fp8_fp4_mqa_logits(*args)
+    check_deepselect(tokens, blocks, scores, lengths.npu(), size)

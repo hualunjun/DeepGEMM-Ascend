@@ -1,5 +1,7 @@
 # Sparse MQA Logits TopK 融合算子
 
+[优化点、CPU golden、96 组单算子数据与 Prefill 98K 实测](smqa_topk/README.md)
+
 ## 接口
 
 ```python

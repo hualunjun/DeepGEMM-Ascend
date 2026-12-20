@@ -131,7 +131,9 @@ def check_schedules(buf, rank):
     for size in (4097, 6144, 6145, 6146, (4096, 4097, 6143, 6144, 8192, 12288, 16384, 32768),
                  (6143, 6144, 6145, 8193, 16385, 20480, 24576, 32767),
                  (8191, 8192, 8193, 8194, 8195, 12287, 12288, 12289),
-                 (16383, 16384, 16385, 20481, 24577, 28671, 28673, 32766), 32768):
+                 (16383, 16384, 16385, 20481, 24577, 28671, 28673, 32766),
+                 # The 6K tail can split a shared Linear1 wave. Straddle both policy boundaries.
+                 (20479, 20480, 20481, 24575, 25344, 28671, 28672, 28673), 32768):
         m = size[rank] if isinstance(size, tuple) else size
         x = torch.randn((m, 5120), device='npu', dtype=torch.bfloat16, generator=gen)
         logits, ids = torch.randn((m, 384), device='npu', generator=gen).topk(6)

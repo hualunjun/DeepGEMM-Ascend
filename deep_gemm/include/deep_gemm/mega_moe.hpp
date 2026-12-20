@@ -147,10 +147,16 @@ constexpr uint32_t kCleanupReadyID = 4;
 constexpr uint32_t kInputRankReadyID = 12, kRoutedInputReadyID = 15;
 constexpr IntraBlockEvent<0> kInputReady{3}, kSharedTailReady{5};
 
-// 4096 DeepSeek rows are 16 M blocks x 18 N tiles, exactly nine
-// shared Linear1 tasks per core. Release only complete waves.
+// For DeepSeek, 4096 rows give 16 M blocks x 18 N tiles, or
+// nine shared Linear1 tasks per core.
 constexpr uint32_t kInputWaveRows = 4096;
 __aicore__ inline uint32_t shared_input_prefix(uint32_t rows) {
+    // On 20K-28K prefills, limit the AIV0-only tail to 24 full blocks
+    // plus the partial block. Both AIVs quantize the rest before Cube
+    // starts, reducing contention during shared Linear1.
+    constexpr uint32_t kTailBlocks = 24;
+    if (rows >= 5 * kInputWaveRows and rows <= 7 * kInputWaveRows)
+        return (rows / BLOCK_M - kTailBlocks) * BLOCK_M;
     return rows >= 2 * kInputWaveRows ? ceil_div(rows, 3 * kInputWaveRows) * kInputWaveRows : rows;
 }
 
@@ -953,6 +959,8 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
     uint32_t sf_stage_idx = 0;
     uint32_t num_issued_gemms = 0;
     const uint32_t prefix = kStageInputs ? shared_input_prefix(num_tokens) : num_tokens;
+    // Round down to complete waves. If a wave straddles the prefix,
+    // every core waits before loading any tile in that wave.
     const uint32_t early_tasks = prefix < num_tokens ?
         prefix / BLOCK_M * kConfig.get_num_shared_linear1_n_blocks() / kNumAICores : ~0u;
     bool routed_l1b_initialized = false;

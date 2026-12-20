@@ -50,7 +50,7 @@ def check_fused(buf, routed, shared, x, ids, prob, expected, ll):
 
 def check_replay(buf, routed, shared, gen):
     for m, ll in ((1, True), (129, True), (256, True), (768, True), (4096, False),
-                  (6144, False), (8192, False), (16385, False), (32768, False)):
+                  (6144, False), (8192, False), (16385, False), (24577, False), (27648, False), (32768, False)):
         x = torch.randn((m, 5120), device='npu', generator=gen, dtype=torch.bfloat16)
         logits, ids = torch.randn((m, 384), device='npu', generator=gen).topk(6)
         prob = logits.softmax(-1)
@@ -132,7 +132,7 @@ def check_schedules(buf, rank):
                  (6143, 6144, 6145, 8193, 16385, 20480, 24576, 32767),
                  (8191, 8192, 8193, 8194, 8195, 12287, 12288, 12289),
                  (16383, 16384, 16385, 20481, 24577, 28671, 28673, 32766),
-                 # The 6K tail can split a shared Linear1 wave. Straddle both policy boundaries.
+                 # Straddle the staged quantization boundaries, including partial shared Linear1 waves.
                  (20479, 20480, 20481, 24575, 25344, 28671, 28672, 28673), 32768):
         m = size[rank] if isinstance(size, tuple) else size
         x = torch.randn((m, 5120), device='npu', dtype=torch.bfloat16, generator=gen)

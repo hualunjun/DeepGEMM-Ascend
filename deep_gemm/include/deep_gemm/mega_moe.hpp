@@ -151,12 +151,10 @@ constexpr IntraBlockEvent<0> kInputReady{3}, kSharedTailReady{5};
 // nine shared Linear1 tasks per core.
 constexpr uint32_t kInputWaveRows = 4096;
 __aicore__ inline uint32_t shared_input_prefix(uint32_t rows) {
-    // On 20K-28K prefills, limit the AIV0-only tail to 24 full blocks
-    // plus the partial block. Both AIVs quantize the rest before Cube
-    // starts, reducing contention during shared Linear1.
-    constexpr uint32_t kTailBlocks = 24;
+    // Keep one 4096-row wave plus any partial block on AIV0.
+    // This bounds the overlap with shared Linear1 on large EP8 prefills.
     if (rows >= 5 * kInputWaveRows and rows <= 7 * kInputWaveRows)
-        return (rows / BLOCK_M - kTailBlocks) * BLOCK_M;
+        return (rows - kInputWaveRows) / BLOCK_M * BLOCK_M;
     return rows >= 2 * kInputWaveRows ? ceil_div(rows, 3 * kInputWaveRows) * kInputWaveRows : rows;
 }
 

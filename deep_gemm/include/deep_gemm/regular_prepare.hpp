@@ -27,19 +27,20 @@ __aicore__ inline void quantize_regular(gm_ptr<bfloat16_t> x, uintptr_t data, ui
         PrepareInputs<true>::quantize_input<1536, 1536, kFP4>(x, data, scales, rows, lane, lanes);
 }
 
-// Process four full rows per DMA event, then drain both slots before
+// Process four full rows per DMA event, then drain the slots before
 // assigning up to three tail rows to separate lanes.
-template <bool kFP4>
+template <bool kFP4, bool kDual = false>
 __aicore__ inline void quantize_prefill(gm_ptr<bfloat16_t> x, uintptr_t data, uintptr_t sf,
-                                       uint32_t rows, uint32_t lane, uint32_t lanes) {
+                                       uint32_t rows, uint32_t lane, uint32_t lanes,
+                                       uintptr_t shared = 0, uintptr_t shared_sf = 0) {
     using Stage = m2_prepare::PrepareInputs<true>;
     constexpr uint32_t kWidth = 5120, kRows = 4;
     const uint32_t groups = rows / kRows;
-    Stage::quantize_input<kWidth * kRows, kWidth * kRows, kFP4>(x, data, sf, groups, lane, lanes);
+    Stage::quantize_input<kWidth * kRows, kWidth * kRows, kFP4, kDual>(x, data, sf, groups, lane, lanes, shared, shared_sf);
     if (rows % kRows) {
         const uint64_t first = groups * kRows;
-        Stage::quantize_input<kWidth, kWidth, kFP4>(x.index(first, 0), data + first * (kWidth / (kFP4 ? 2 : 1)),
-            sf + first * (kWidth / 32), rows % kRows, lane, lanes);
+        Stage::quantize_input<kWidth, kWidth, kFP4, kDual>(x.index(first, 0), data + first * (kWidth / (kFP4 ? 2 : 1)),
+            sf + first * (kWidth / 32), rows % kRows, lane, lanes, shared + first * kWidth, shared_sf + first * (kWidth / 32));
     }
 }
 

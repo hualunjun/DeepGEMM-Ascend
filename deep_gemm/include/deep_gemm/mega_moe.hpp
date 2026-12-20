@@ -145,7 +145,14 @@ constexpr PipeEvent<PIPE_MTE3, PIPE_S> kCommDone{3};
 // Both AIVs notify AIC when their local workspace reads have retired
 constexpr uint32_t kCleanupReadyID = 4;
 constexpr uint32_t kInputRankReadyID = 12, kRoutedInputReadyID = 15;
-constexpr IntraBlockEvent<0> kInputReady{3};
+constexpr IntraBlockEvent<0> kInputReady{3}, kSharedTailReady{5};
+
+// 4096 DeepSeek rows are 16 M blocks x 18 N tiles, exactly nine
+// shared Linear1 tasks per core. Release only complete waves.
+constexpr uint32_t kInputWaveRows = 4096;
+__aicore__ inline uint32_t shared_input_prefix(uint32_t rows) {
+    return rows >= 2 * kInputWaveRows ? ceil_div(rows, 3 * kInputWaveRows) * kInputWaveRows : rows;
+}
 
 // CANN 9.2 forwards mode 12 but does not name write-through-share in its C API enum
 constexpr auto kWriteThroughShare = static_cast<asc_store_l2_cache_mode>(12);
@@ -897,7 +904,7 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
 
 // AIC: shared and routed GEMMs
 template <const auto& kWorkspace, bool kLowLatency, bool kDirectRoutedFP4, bool kOverlapSharedDispatch, bool kShortRoutedK,
-          bool kBalanceDecodeRows, bool kPeerReturn, bool kNativePull>
+          bool kBalanceDecodeRows, bool kPeerReturn, bool kNativePull, bool kStageInputs>
 __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx,
                                          const layout::Weights& weights, uint32_t core_idx) {
     constexpr auto& kConfig = kWorkspace.config;
@@ -945,6 +952,9 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
     uint32_t l1_stage_idx = 0;
     uint32_t sf_stage_idx = 0;
     uint32_t num_issued_gemms = 0;
+    const uint32_t prefix = kStageInputs ? shared_input_prefix(num_tokens) : num_tokens;
+    const uint32_t early_tasks = prefix < num_tokens ?
+        prefix / BLOCK_M * kConfig.get_num_shared_linear1_n_blocks() / kNumAICores : ~0u;
     bool routed_l1b_initialized = false;
     uint32_t l0a_stage_idx = 0, l0b_stage_idx = 0;
     bool wait_before_l0a_load = true;
@@ -964,6 +974,14 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
             num_routed_m_blocks = asc_load_dev(routed_m_block_count_ptr) & layout::kCountValueMask;
             metadata_ready = true;
             continue;
+        }
+
+        if constexpr (kStageInputs) {
+            // The scheduler issues shared Linear1 before any other phase.
+            // Block the first load beyond the prefix, including its MX scales.
+            static_assert((kInputWaveRows / BLOCK_M * kConfig.get_num_shared_linear1_n_blocks()) % kNumAICores == 0);
+            if (num_issued_gemms == early_tasks)
+                wait_intra_block<PIPE_MTE2, 0>(kSharedTailReady);
         }
 
         // Decode the GEMM task
@@ -1829,7 +1847,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
         if constexpr (kFuseInputs)
             wait_intra_block<PIPE_MTE2, 0>(kInputReady);
         aic_gemm_pipeline<kWorkspace, kLowLatency, kDirectRoutedFP4, kOverlapSharedDispatch, kShortRoutedK, kBalanceDecodeRows,
-                          kPeerReturn, kNativePull>(buffer, num_tokens, rank_idx, weights, core_idx);
+                          kPeerReturn, kNativePull, kFuseInputs and kNativePull>(buffer, num_tokens, rank_idx, weights, core_idx);
         return;
     }
 
@@ -1837,9 +1855,11 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     const uint32_t subblock_idx = static_cast<uint32_t>(asc_get_sub_block_id());
     const uint32_t aiv_idx = 2 * core_idx + subblock_idx;
 
-    // Start shared Linear1 during routed quantization for middle-sized
-    // prefills. At high loads keep both AIVs on quantization until done.
-    const bool overlap_quant = kFuseInputs and not kLowLatency and num_tokens >= 4096 and num_tokens < 16384;
+    // Use all AIVs for the first FP8 rows. Native-pull prefill can
+    // generate both formats from one BF16 load and release a prefix.
+    const bool overlap_quant = kFuseInputs and not kLowLatency and num_tokens >= kInputWaveRows and
+                               (kNativePull or num_tokens < 16384);
+    const uint32_t prefix = kFuseInputs and kNativePull ? shared_input_prefix(num_tokens) : num_tokens;
     if constexpr (kFuseInputs) {
         const gm_ptr<bfloat16_t> source(kHidden, reinterpret_cast<uintptr_t>(x));
         const auto base = static_cast<uintptr_t>(sym_buffer.base);
@@ -1847,8 +1867,10 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
         const auto routed_sf = base + kWorkspace.input.acts.sf.offset;
         const auto shared = base + kWorkspace.shared_l1_acts.data.offset;
         const auto shared_sf = base + kWorkspace.shared_l1_acts.sf.offset;
-        if (overlap_quant)
-            quantize_prefill<false>(source, shared, shared_sf, num_tokens, aiv_idx, kNumAIVs);
+        if (prefix < num_tokens)
+            quantize_prefill<true, true>(source, routed, routed_sf, prefix, aiv_idx, kNumAIVs, shared, shared_sf);
+        else if (overlap_quant)
+            quantize_prefill<false>(source, shared, shared_sf, prefix, aiv_idx, kNumAIVs);
         else if (num_tokens >= 128) {
             if (subblock_idx == 0)
                 quantize_prefill<true>(source, routed, routed_sf, num_tokens, core_idx, kNumAICores);
@@ -1859,19 +1881,30 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
         else
             quantize_regular<false, kHidden>(source, shared, shared_sf, num_tokens, core_idx, kNumAICores);
 
-        // The shared GEMM needs all local FP8 rows, independent of dispatch.
+        // AIC can start from the published FP8 rows. AIV1 handles the
+        // shared epilogue while AIV0 finishes input preparation.
         asc_sync_inter_arrive(PIPE_MTE3, kInputRankReadyID);
         asc_sync_inter_wait(PIPE_S, kInputRankReadyID);
         if (subblock_idx == 0)
             notify_intra_block<PIPE_S, 0>(kInputReady);
         if (overlap_quant) {
-            // AIV1 can serve shared Linear1 immediately. AIV0 must finish
-            // every FP4 store before publishing any routes to other ranks.
-            if (subblock_idx == 0)
-                quantize_prefill<true>(source, routed, routed_sf, num_tokens, core_idx, kNumAICores);
+            if (subblock_idx == 0) {
+                if (prefix < num_tokens) {
+                    const uint64_t offset = static_cast<uint64_t>(prefix) * kHidden;
+                    quantize_prefill<true, true>(source.index(prefix, 0), routed + offset / 2, routed_sf + offset / 32,
+                        num_tokens - prefix, core_idx, kNumAICores, shared + offset, shared_sf + offset / 32);
+                } else {
+                    quantize_prefill<true>(source, routed, routed_sf, num_tokens, core_idx, kNumAICores);
+                }
+            }
+            // No route may be published until all FP4 stores are visible.
+            // The same barrier covers FP8 tail stores before waking AIC.
             asc_sync_inter_arrive(PIPE_MTE3, kRoutedInputReadyID);
-            if (subblock_idx == 0)
+            if (subblock_idx == 0) {
                 asc_sync_inter_wait(PIPE_S, kRoutedInputReadyID);
+                if (prefix < num_tokens)
+                    notify_intra_block<PIPE_S, 0>(kSharedTailReady);
+            }
         }
     }
 

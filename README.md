@@ -263,10 +263,15 @@ The buffer's route views are unchanged. To use the original path, call
 `buf.prepare_w4_inputs(x, topk_idx, topk_weights)` first and omit
 `bf16_inputs`. Call `buf.destroy()` after all ranks finish.
 
-This is an opt-in path. In EP8 tests on 950DT, M = 4096 improved both
-median and P95 latency. At M = 16384 through 32768 the external path
-was faster. Compare both entry points with your routing distribution and
-graph replay settings before enabling fusion across a batch range.
+For DeepSeek EP8 high-throughput SwiGLU with BF16 output, no RMSNorm and
+at least 8192 local tokens, the fused native-pull kernel reads each BF16
+tile once for both formats. The first group of rows is one third of M
+rounded up to a multiple of 4096. Shared Linear1 starts on those FP8 rows
+while AIV0 quantizes the remaining rows. Dispatch waits for all FP4 stores.
+This scheduling change does not apply to the low-latency template.
+
+Keep fusion opt-in. Compare both entry points using your own routes and
+graph replay settings, including P95 when tail latency matters.
 
 Run `torchrun --standalone --nproc-per-node=8 tests/test_deepseek_w4a4_ep8.py`
 to check quantized bytes, scales, layer outputs and graph input updates.

@@ -49,7 +49,8 @@ def check_fused(buf, routed, shared, x, ids, prob, expected, ll):
 
 
 def check_replay(buf, routed, shared, gen):
-    for m, ll in ((1, True), (129, True), (4096, False), (6144, False)):
+    for m, ll in ((1, True), (129, True), (256, True), (768, True), (4096, False),
+                  (6144, False), (8192, False), (16385, False), (32768, False)):
         x = torch.randn((m, 5120), device='npu', generator=gen, dtype=torch.bfloat16)
         logits, ids = torch.randn((m, 384), device='npu', generator=gen).topk(6)
         prob = logits.softmax(-1)
@@ -58,19 +59,32 @@ def check_replay(buf, routed, shared, gen):
         with torch.npu.graph(graph):
             dg.fp8_fp4_mega_moe(out, *routed, buf, *shared, activation_clamp=7.,
                                 low_latency=ll, bf16_inputs=(x, ids, prob))
-        for _ in range(3):
+        for step in range(3):
             x.normal_(generator=gen)
+            if step == 1:
+                # Exercise zero groups and distinct MX exponents around the handoff.
+                x[::4, :32] = 0
+                x[1::4, 32:64] *= 0.03125
+                x[2::4, 64:96] *= 8
             logits, indices = torch.randn((m, 384), device='npu', generator=gen).topk(6)
             ids.copy_(indices)
             prob.copy_(logits.softmax(-1))
             buf.prepare_w4_inputs(x, ids, prob)
             dg.fp8_fp4_mega_moe(expected, *routed, buf, *shared, activation_clamp=7., low_latency=ll)
-            buf.x[:m].zero_()
-            buf.shared_l1_acts[:m].view(torch.uint8).zero_()
+            views = [t[:m].view(torch.uint8) for t in (buf.x, buf.x_sf, buf.shared_l1_acts, buf.shared_l1_acts_sf)]
+            saved = [v.clone() for v in views]
+            for v in views:
+                v.fill_(123)
             buf.topk_idx[:m].fill_(-1)
             out.fill_(float('nan'))
             graph.replay()
             assert torch.equal(out, expected), (buf.group.rank(), m, ll)
+            for v, ref in zip(views, saved):
+                assert torch.equal(v, ref), (buf.group.rank(), m, ll, v.shape)
+            # A second replay must also preserve inputs that are still live in cache.
+            out.fill_(float('nan'))
+            graph.replay()
+            assert torch.equal(out, expected), (buf.group.rank(), m, ll, step)
         graph.reset()
 
 
@@ -115,7 +129,9 @@ def check_schedules(buf, rank):
     # Compare wide prefill with the same rows scheduled in small batches.
     # Chunk all ranks the same number of times, including across the cutover.
     for size in (4097, 6144, 6145, 6146, (4096, 4097, 6143, 6144, 8192, 12288, 16384, 32768),
-                 (6143, 6144, 6145, 8193, 16385, 20480, 24576, 32767), 32768):
+                 (6143, 6144, 6145, 8193, 16385, 20480, 24576, 32767),
+                 (8191, 8192, 8193, 8194, 8195, 12287, 12288, 12289),
+                 (16383, 16384, 16385, 20481, 24577, 28671, 28673, 32766), 32768):
         m = size[rank] if isinstance(size, tuple) else size
         x = torch.randn((m, 5120), device='npu', dtype=torch.bfloat16, generator=gen)
         logits, ids = torch.randn((m, 384), device='npu', generator=gen).topk(6)

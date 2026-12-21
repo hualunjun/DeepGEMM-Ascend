@@ -148,6 +148,9 @@ def verify_dispatch(rank, buf, down, up, rw, sw, check_projection):
     if check_projection:
         cases.append(('projection_edges', (0, 2, 128, 129, 383, 384, 896, 1023)[edge_rank]))
         policies.extend([(False, True), (True, False)])
+    if dist.get_world_size() == 8 and buf.mma_type == MMA['w4a4']:
+        # Cross both local Linear1 ownership boundaries within one EP group.
+        cases.append(('routed_l1_edges', (16, 127, 128, 129, 639, 640, 641, 1024)[rank]))
     if buf.mma_type == W8A8:
         # Exercise different local Linear2 schedules in one group and force
         # repeated ring reuse while the segmented schedule is active.

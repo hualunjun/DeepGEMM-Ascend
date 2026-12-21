@@ -150,13 +150,15 @@ constexpr bool kPipelineM2Combine = kSplitM2Epilogue<kWorkspace, kLowLatency> an
 // AIC and both AIVs replay the same wave order. In split prefill,
 // AIV0 cannot return FIX credits until it has built the routing metadata.
 // Keep shared Linear1 on AIV1 and alternate routed waves as before.
-template <bool kAssistDecode, bool kSharedOnAIV1>
+template <bool kAssistDecode, bool kSharedOnAIV1, bool kAiv0AllRoutedL1>
 __aicore__ inline bool aiv0_owns_gemm(bool is_linear1, bool is_shared, const sched::LinearTaskState& schedule) {
     if constexpr (kSharedOnAIV1) {
         if (is_shared)
             return false;
     }
     if constexpr (kAssistDecode) {
+        if constexpr (kAiv0AllRoutedL1)
+            return is_linear1 and not is_shared;
         const auto routed = static_cast<uint32_t>(sched::BlockPhase::kLinear1) - 1;
         const uint32_t wave = schedule.task_base[routed] / kNumAICoresPerDomain;
         return is_linear1 and not is_shared and (wave & 3u) < 3u;
@@ -936,7 +938,8 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
 }
 
 // AIC: shared and routed GEMMs
-template <const auto& kWorkspace, bool kLowLatency, bool kDirectRoutedFP4, bool kOverlapSharedDispatch, bool kShortRoutedK, bool kBalanceDecodeRows>
+template <const auto& kWorkspace, bool kLowLatency, bool kDirectRoutedFP4, bool kOverlapSharedDispatch, bool kShortRoutedK,
+          bool kBalanceDecodeRows, bool kAiv0AllRoutedL1>
 __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx,
                                          const layout::Weights& weights, uint32_t core_idx) {
     constexpr auto& kConfig = kWorkspace.config;
@@ -1050,7 +1053,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
 
         constexpr bool kAssist = kAssistM2Decode<kWorkspace, kLowLatency, kBalanceDecodeRows>;
         const bool to_aiv0 = (kSplitM2Epilogue<kWorkspace, kLowLatency> or kAssist) and
-            aiv0_owns_gemm<kAssist, kSplitM2Epilogue<kWorkspace, kLowLatency>>(is_linear1, is_shared, schedule);
+            aiv0_owns_gemm<kAssist, kSplitM2Epilogue<kWorkspace, kLowLatency>, kAiv0AllRoutedL1>(is_linear1, is_shared, schedule);
         const auto compute = [&]<uint32_t MAD_M, bool kNativeFP4 = false, bool kFullN = false,
                                  bool kSegmented = false, bool kRowTile = false>(uint32_t row_begin = 0) __aicore__ {
             const uint32_t rows_in_tile = kRowTile ? (row_begin == 0 ? kFirstRows : valid_m - kFirstRows) : valid_m;
@@ -1290,7 +1293,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
 
 // In split mode AIV0 pulls tokens, AIV1 returns results, and both process Linear1.
 template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, bool kOverlapSharedDispatch, bool kSiTUGLU,
-          bool kBalanceDecodeRows, bool kPeerReturn, bool kAiv0 = false, typename rmsnorm_type>
+          bool kBalanceDecodeRows, bool kPeerReturn, bool kAiv0AllRoutedL1, bool kAiv0 = false, typename rmsnorm_type>
 __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
                                           uint32_t num_tokens, uint32_t rank_idx,
                                           CombineReduceState<kWorkspace>& reduce,
@@ -1481,7 +1484,7 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
         const uint32_t pool_block_idx = epi.task_idx / num_n_blocks;
         if constexpr (kSplitEpilogue or kAssist) {
             // Only the owner consumes FIX events and publishes block progress.
-            const bool to_aiv0 = aiv0_owns_gemm<kAssist, kSplitM2Epilogue<kWorkspace, kLowLatency>>(
+            const bool to_aiv0 = aiv0_owns_gemm<kAssist, kSplitM2Epilogue<kWorkspace, kLowLatency>, kAiv0AllRoutedL1>(
                 is_linear1, is_shared, epi.schedule);
             if (kAiv0 != to_aiv0) {
                 ++epi.num_completed_gemms;
@@ -1913,7 +1916,7 @@ template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
           bool kLowLatency, uint32_t kNumMaxProgressBlocks = 0, typename rmsnorm_type = bfloat16_t, bool kRMSNorm = false,
           bool kLinear1FP4 = false, bool kLinear2FP4 = false, bool kSharedW8A8 = false, bool kDirectRoutedFP4 = false,
           bool kOverlapSharedDispatch = false, bool kShortRoutedK = false, bool kRoutedW8A8 = false, bool kSiTUGLU = false, bool kM2Projected = false,
-          bool kBalanceDecodeRows = false, bool kPeerReturn = false>
+          bool kBalanceDecodeRows = false, bool kPeerReturn = false, bool kAiv0AllRoutedL1 = false>
 __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ int32_t* cumulative_local_expert_recv_stats,
                                             const layout::Weights weights, uint32_t num_tokens, float activation_clamp, float gate_beta, float up_beta,
                                             layout::SymBuffer sym_buffer,
@@ -1922,6 +1925,8 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
         {kNumRanks, kNumExperts, kNumSharedExperts, kNumMaxTokensPerRank, kNumTopk, kHidden, kIntermediateHidden, kLinear1FP4, kLinear2FP4, kSharedW8A8, kRoutedW8A8, kM2Projected}, kNumMaxProgressBlocks};
     constexpr auto& kConfig = kWorkspace.config;
     static_assert(not kBalanceDecodeRows or (kM2Projected and kLowLatency));
+    static_assert(not kAiv0AllRoutedL1 or (kAssistM2Decode<kWorkspace, kLowLatency, kBalanceDecodeRows> and
+                  kNumRanks == 8 and kLinear1FP4 and kLinear2FP4 and kSharedW8A8));
     static_assert(not kM2FreeAIV0<kWorkspace> or kRoutedW8A8 or kDirectRoutedFP4);
     static_assert(kWorkspace.num_max_progress_blocks >= kConfig.get_num_max_progress_blocks());
 
@@ -1950,7 +1955,8 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
 
     // AIC clears controls while AIV finishes vector computation and output stores.
     if ASCEND_IS_AIC {
-        aic_gemm_pipeline<kWorkspace, kLowLatency, kDirectRoutedFP4, kOverlapSharedDispatch, kShortRoutedK, kBalanceDecodeRows>(buffer, num_tokens, rank_idx, weights, core_idx);
+        aic_gemm_pipeline<kWorkspace, kLowLatency, kDirectRoutedFP4, kOverlapSharedDispatch, kShortRoutedK, kBalanceDecodeRows, kAiv0AllRoutedL1>(
+            buffer, num_tokens, rank_idx, weights, core_idx);
         return;
     }
 
@@ -1993,7 +1999,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
 
         if constexpr (kSplitM2Epilogue<kWorkspace, kLowLatency> or
                       kAssistM2Decode<kWorkspace, kLowLatency, kBalanceDecodeRows>)
-            aiv_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, kOverlapSharedDispatch, kSiTUGLU, kBalanceDecodeRows, kPeerReturn, true>(
+            aiv_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, kOverlapSharedDispatch, kSiTUGLU, kBalanceDecodeRows, kPeerReturn, kAiv0AllRoutedL1, true>(
                 buffer, output, num_tokens, rank_idx, reduce, activation_clamp, gate_beta, up_beta, core_idx, sym_buffer, rms_weight, rms_eps);
         if constexpr (not kDirectRoutedFP4 and not kRoutedW8A8)
             aiv0_weight_pipeline<kWorkspace, kLowLatency, kRMSNorm, kOverlapSharedDispatch, kShortRoutedK, kBalanceDecodeRows>(
@@ -2008,7 +2014,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
             asc_sync_inter_wait(PIPE_V, kCombinePushRetiredID);
     } else {
         // AIV1: epilogue, communication, and early reduction
-        aiv_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, kOverlapSharedDispatch, kSiTUGLU, kBalanceDecodeRows, kPeerReturn>(
+        aiv_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, kOverlapSharedDispatch, kSiTUGLU, kBalanceDecodeRows, kPeerReturn, kAiv0AllRoutedL1>(
             buffer, output, num_tokens, rank_idx, reduce, activation_clamp, gate_beta, up_beta, core_idx, sym_buffer, rms_weight, rms_eps);
     }
     // Handoff read retirement without waiting for the final output stores.

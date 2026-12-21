@@ -64,11 +64,15 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
     const bool balance_decode_rows = config.m2_projected and is_low_latency and args.num_tokens <= small_rows;
     const bool peer_return = projected_ep8 and is_low_latency and args.num_tokens > small_rows and
         args.num_tokens <= (w4_ep8 ? 1024u : 128u);
+    // Free AIV1 for dispatch and BF16 returns only in the measured M2 decode range.
+    // The choice is local to this rank and shared by the AIC and both AIVs.
+    const bool aiv0_all_routed_l1 = projected_ep8 and is_low_latency and args.situglu and
+        config.linear1_fp4 and fp4_routed_fp8_shared and args.num_tokens >= 128 and args.num_tokens <= 640;
     const auto code = std::format(R"(
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
 }}
 
 )",
@@ -76,7 +80,7 @@ static void __instantiate() {{
         config.num_topk, config.hidden, config.intermediate_hidden,
         is_low_latency, workspace.num_max_progress_blocks,
         args.y.scalar_type() == torch::kFloat32 ? "float" : "bfloat16_t",
-        args.rms_weight != nullptr, config.linear1_fp4, config.linear2_fp4, config.shared_w8a8, direct_routed_fp4, overlap_shared_dispatch, short_routed_k, config.routed_w8a8, args.situglu, config.m2_projected, balance_decode_rows, peer_return);
+        args.rms_weight != nullptr, config.linear1_fp4, config.linear2_fp4, config.shared_w8a8, direct_routed_fp4, overlap_shared_dispatch, short_routed_k, config.routed_w8a8, args.situglu, config.m2_projected, balance_decode_rows, peer_return, aiv0_all_routed_l1);
     if (runtime->get_dry_run()) {
         jit->compile_without_load("mega_moe", code);
         return;

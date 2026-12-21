@@ -152,6 +152,8 @@ def verify_dispatch(rank, buf, down, up, rw, sw, check_projection):
         # Exercise different local Linear1 schedules and both route-copy tails.
         # Short decode shares a buffer with both adjacent schedules across ranks.
         cases.append(('short_decode', (1, 4, 6, 12, 24, 31, 32, 33)[rank]))
+        # Cover each 8-lane group, empty peers and reuse of the same count slots.
+        cases.extend([('short_hot', 32), ('short_shared', 6), ('short_masked', 24)])
         cases.append(('decode_edges', (3, 4, 8, 9, 32, 33, 64, 65)[rank]))
         cases.append(('route_edges', (96, 256, 257, 383, 384, 385, 512, 513)[rank]))
         cases.append(('routed_l1_edges', (16, 127, 128, 129, 640, 641, 768, 769)[rank]))
@@ -165,16 +167,24 @@ def verify_dispatch(rank, buf, down, up, rw, sw, check_projection):
         cases.extend([('segment_edges', (0, 65, 511, 767, 768, 960, 1024, 1025)[edge_rank]),
                       ('segment_hot', 960)])
     for case, m in cases:
-        _, ids, prob = inputs(rank, m, 741, masked=case == 'masked')
+        _, ids, prob = inputs(rank, m, 741, masked=case in ('masked', 'short_masked'))
         if case in ('hot', 'segment_hot'):
             ids.copy_(torch.arange(TOPK, device=ids.device).expand(m, TOPK))
-        if case == 'shared':
+        if case == 'short_hot':
+            hot = torch.tensor([0, 15, 16, 31, 32, 47, 48, 63, 64, 80, 96, 112], device=ids.device)
+            ids.copy_(hot.expand(m, TOPK))
+        if case in ('shared', 'short_shared'):
             ids.fill_(-1)
         x = torch.randn(m, 3072, generator=torch.Generator().manual_seed(741 + rank),
                         dtype=torch.bfloat16).npu()
         gates = torch.cat((prob, torch.full_like(prob[:, :1], 0.125)), dim=1)
         expected = ids.cpu().flatten()
         counts = expected[expected >= 0].bincount(minlength=EXPERTS).int().npu()
+        by_source = None
+        if case.startswith('short_'):
+            peers = [torch.empty_like(counts) for _ in range(dist.get_world_size())]
+            dist.all_gather(peers, counts)
+            by_source = torch.stack(peers).chunk(dist.get_world_size(), dim=1)[rank].contiguous()
         dist.all_reduce(counts)
         local = counts.chunk(dist.get_world_size())[rank]
         first = None
@@ -186,6 +196,8 @@ def verify_dispatch(rank, buf, down, up, rw, sw, check_projection):
             align()
             assert output.shape == x.shape and output.isfinite().all(), (case, rank, low)
             assert torch.equal(stats, local), (case, rank, low)
+            if by_source is not None:
+                assert torch.equal(buf.expert_recv_count, by_source), (case, rank, low, 'source counts')
             if first is not None:
                 assert torch.equal(output, first), (case, rank, low, projection, 'template mismatch')
             first = output.clone()

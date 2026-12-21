@@ -149,7 +149,9 @@ def verify_dispatch(rank, buf, down, up, rw, sw, check_projection):
         cases.append(('projection_edges', (0, 2, 128, 129, 383, 384, 896, 1023)[edge_rank]))
         policies.extend([(False, True), (True, False)])
     if dist.get_world_size() == 8 and buf.mma_type == MMA['w4a4']:
-        # Cross both local Linear1 ownership boundaries within one EP group.
+        # Exercise different local Linear1 schedules and both route-copy tails.
+        cases.append(('decode_edges', (3, 4, 8, 9, 32, 33, 64, 65)[rank]))
+        cases.append(('route_edges', (96, 256, 257, 383, 384, 385, 512, 513)[rank]))
         cases.append(('routed_l1_edges', (16, 127, 128, 129, 640, 641, 768, 769)[rank]))
         # Mix single- and two-row dispatch, including tails and both range boundaries.
         cases.append(('dispatch_pair_edges', (639, 640, 641, 642, 1023, 1024, 1025, 1026)[rank]))

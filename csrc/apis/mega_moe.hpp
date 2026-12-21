@@ -323,10 +323,11 @@ static bool m2_wide_projection_tile(int64_t rows, int64_t n) {
     return padded_work(384) <= padded_work(256);
 }
 
-// A 384-column tile gives four down-projection columns and eight up-projection
-// columns. Eight M tiles fit in one or two waves respectively on 32 cores.
-// Choose the smallest 16-row multiple that covers the input in those waves.
-static const char* m2_compact_projection_tile(int64_t rows) {
+// On 32 cores, use one wave for down projection and two for up projection.
+// Four 96-row tiles need 8/16 N tiles. Eight 96- or 112-row tiles need 4/8.
+static const char* m2_compact_projection_tile(int64_t rows, bool down) {
+    if (rows <= 4 * 96)
+        return down ? "96, 192, 384, 96, 96, 128" : "96, 192, 384, 96, 192, 64";
     return rows <= 8 * 96 ? "96, 384, 256, 96, 128, 128" : "112, 384, 256, 112, 128, 128";
 }
 
@@ -336,7 +337,7 @@ static std::optional<torch::Tensor> m2_project_and_add_shared(const torch::Tenso
                                                              bool compact_projection) {
     const auto rows = routed.size(0);
     const bool prefill = rows >= 4096 and rows <= 32768;
-    DJ_HOST_ASSERT(routed.dim() == 2 and routed.size(1) == 1536 and ((rows > 0 and rows <= 64) or (rows > 128 and rows <= 32768)));
+    DJ_HOST_ASSERT(routed.dim() == 2 and routed.size(1) == 1536 and rows > 0 and rows <= 32768);
     DJ_HOST_ASSERT(weight.dim() == 2 and weight.size(0) == 3072 and weight.size(1) == 1536);
     DJ_HOST_ASSERT(shared.dim() == 2 and shared.size(0) == rows and shared.size(1) == 3072);
     DJ_HOST_ASSERT(gate.dim() == 1 and gate.size(0) == rows and
@@ -356,7 +357,7 @@ static std::optional<torch::Tensor> m2_project_and_add_shared(const torch::Tenso
     if (prefill or rows > 128) {
         const bool wide = rows < 1024 ? rows >= 768 : m2_wide_projection_tile(rows, 3072);
         const auto tile = prefill ? "256, 256, 256, 128, 128, 128" :
-                          compact_projection ? m2_compact_projection_tile(rows) :
+                          compact_projection ? m2_compact_projection_tile(rows, false) :
                           wide ? "128, 384, 256, 128, 128, 128" : "128, 256, 256, 128, 128, 128";
         const auto code = std::format(R"(
 #include <deep_gemm/m2_prefill_output.hpp>
@@ -390,10 +391,10 @@ static void __instantiate() {{
 #include <deep_gemm/m2_project_output.hpp>
 namespace deep_gemm::mega_moe {{
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&m2_project_output<{}>);
+    auto p = reinterpret_cast<void*>(&m2_project_output<{}, {}>);
 }}
 }}
-)", gate.scalar_type() == at::kFloat ? "float" : "bfloat16_t");
+)", gate.scalar_type() == at::kFloat ? "float" : "bfloat16_t", rows <= 64 ? 64 : 128);
     if (runtime->get_dry_run()) {
         jit->compile_without_load("m2_project_output", code);
         return result;
@@ -438,11 +439,12 @@ static void m2_prepare_inputs(const torch::Tensor& x, const torch::Tensor& down,
                        (ids.scalar_type() == at::kInt or ids.scalar_type() == at::kLong));
         DJ_HOST_ASSERT(gates.device() == x.device() and gates.dim() == 2 and gates.size(0) == rows and
                        gates.size(1) == 13 and (gates.scalar_type() == at::kBFloat16 or gates.scalar_type() == at::kFloat));
-        if (rows * 4 <= 2 * cores and ids.stride(1) == 1 and gates.stride(1) == 1 and
+        const bool batch_routes = decode and fp4 and rows > 8 and rows <= 8 * (2 * cores);
+        if ((rows * 4 <= 2 * cores or batch_routes) and ids.stride(1) == 1 and gates.stride(1) == 1 and
             has_plain_storage(ids) and has_plain_storage(gates)) {
-            route_task = std::format("m2_prepare::CopyRoutes<{}, {}>, ",
+            route_task = std::format("m2_prepare::CopyRoutes<{}, {}, {}>, ",
                                      ids.scalar_type() == at::kInt ? "int32_t" : "int64_t",
-                                     gates.scalar_type() == at::kFloat ? "float" : "uint16_t");
+                                     gates.scalar_type() == at::kFloat ? "float" : "uint16_t", batch_routes);
             route_args = {ptr(ids), ptr(gates), ptr(dst_ids), ptr(dst_weights),
                           static_cast<uintptr_t>(ids.stride(0)), static_cast<uintptr_t>(gates.stride(0))};
         } else {
@@ -458,7 +460,7 @@ static void m2_prepare_inputs(const torch::Tensor& x, const torch::Tensor& down,
         std::format("PrepareInputs<{}, {}>", rows >= 32, fp4);
     const bool wide = medium and (rows < 1024 ? rows >= 768 : m2_wide_projection_tile(rows, 1536));
     const auto tile = prefill ? "256, 256, 256, 128, 128, 128" :
-                      compact_projection and medium and cores == 32 ? m2_compact_projection_tile(rows) :
+                      compact_projection and decode and cores == 32 ? m2_compact_projection_tile(rows, true) :
                       wide ? "128, 384, 256, 128, 128, 128" :
                       medium ? "128, 256, 256, 128, 128, 128" : "128, 64, 512, 128, 64, 128";
     const auto code = std::format(R"(

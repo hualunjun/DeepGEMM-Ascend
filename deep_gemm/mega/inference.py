@@ -310,6 +310,8 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
     stream waits for the shared input before dispatch. Alternatively, set
     fused_input_prepare=True to run both branches in one mixed Cube/Vector kernel.
     For 1 to 8 local tokens, spare vector cores also stage the Top-12 routes.
+    With EP8 W4A4 SiTUGLU, BF16 projections and low_latency=True for both
+    the core and projections, the fused path can stage up to 512 rows.
     """
     if not sym_buffer.m2_projected or sym_buffer.handle is None:
         raise ValueError("expected a live projected M2 symmetric buffer")
@@ -361,12 +363,13 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
         caller_stream = torch.npu.current_stream(x.device)
         # Fork before down projection; the side stream also observes the previous buffer use.
         shared_input_stream.wait_stream(caller_stream)
-    # At 641 rows the 128x256 projection grid spills into an extra wave on 32 cores.
-    compact_projection = (640 < m <= 896 and fused_input_prepare and bf16_up and
-                          low_latency is True and low_latency_projection is True and
-                          sym_buffer.linear1_fp4 and activation == 'situglu' and sym_buffer.group.size() == 8)
+    w4a4_decode = (fused_input_prepare and bf16_up and low_latency is True and
+                   low_latency_projection is True and sym_buffer.linear1_fp4 and
+                   activation == 'situglu' and sym_buffer.group.size() == 8)
+    # The 128x256 up-projection grid spills into another wave at 257 and 641 rows.
+    compact_projection = w4a4_decode and (256 < m <= 384 or 640 < m <= 896)
     routes = None
-    if fused_input_prepare and 1 <= m <= 8:
+    if fused_input_prepare and 1 <= m <= (512 if w4a4_decode else 8):
         routes = (topk_ids, gates, sym_buffer.topk_idx[:m], sym_buffer.topk_weights[:m])
     else:
         sym_buffer.topk_idx[:m].copy_(topk_ids)
@@ -392,6 +395,7 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
         return torch.empty_like(x, memory_format=torch.contiguous_format)
     prefill_sum = 4096 <= m <= 32768 and low_latency is not True
     decode_sum = ((2 <= m <= 64 and low_latency_projection is not False) or
+                  (64 < m <= 128 and w4a4_decode) or
                   (128 < m < 1024 and low_latency_projection is True))
     if bf16_up and (decode_sum or 1024 <= m < 4096 or prefill_sum):
         output = _C._m2_project_and_add_shared(routed, up_projection, shared, gates[:, 12],

@@ -58,17 +58,19 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
     // M2 validates Top-12, 512 experts and a single shared expert when building the workspace.
     const bool projected_ep8 = config.m2_projected and config.num_ranks == 8;
     const bool w4_ep8 = projected_ep8 and not config.routed_w8a8;
-    // Native FP4 splits Linear1 between AIVs after the small-row schedule.
-    // Packed W4A8 can switch to per-peer BF16 returns earlier.
-    const uint32_t small_rows = w4_ep8 ? (config.linear2_fp4 ? 16u : 3u) : 64u;
+    const bool projected_w4a4_decode = projected_ep8 and is_low_latency and args.situglu and
+        config.linear1_fp4 and fp4_routed_fp8_shared;
+    // Keep row balancing for sparse decode. AIV1 can start per-peer BF16
+    // returns at four rows for W4A8 and for AIV0-assisted W4A4.
+    const uint32_t small_rows = !w4_ep8 ? 64u : (projected_w4a4_decode or !config.linear2_fp4 ? 3u : 16u);
     const bool balance_decode_rows = config.m2_projected and is_low_latency and args.num_tokens <= small_rows;
     const bool peer_return = projected_ep8 and is_low_latency and args.num_tokens > small_rows and
         args.num_tokens <= (w4_ep8 ? 1024u : 128u);
     // Free AIV1 for dispatch and BF16 returns only in the measured M2 decode range.
     // The choice is local to this rank and shared by the AIC and both AIVs.
-    const bool projected_w4a4_decode = projected_ep8 and is_low_latency and args.situglu and
-        config.linear1_fp4 and fp4_routed_fp8_shared;
-    const bool aiv0_all_routed_l1 = projected_w4a4_decode and args.num_tokens >= 128 and args.num_tokens <= 768;
+    const bool aiv0_all_routed_l1 = projected_w4a4_decode and
+        ((args.num_tokens > small_rows and args.num_tokens <= 32) or
+         (args.num_tokens > 64 and args.num_tokens <= 768));
     // Pair AIV1 pulls before handing part of routed Linear1 back to AIV1 at larger M.
     const bool pair_decode_rows = projected_w4a4_decode and args.num_tokens > 640 and args.num_tokens <= 1024;
     const auto code = std::format(R"(

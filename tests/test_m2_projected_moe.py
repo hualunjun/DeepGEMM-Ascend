@@ -118,17 +118,27 @@ def check_fused_input_quantization():
 
     # A padded ID row includes masked experts. The last gate belongs to the
     # shared expert and must never spill into the next routed row.
-    dst_ids = torch.empty((2, 12), device=x.device, dtype=torch.int64)
+    check_route_copy(w, 2, fp4=False, decode=False)
+    for m in (2, 9, 65, 511, 512, 513):
+        check_route_copy(w, m, fp4=True, decode=True)
+
+
+def check_route_copy(w, m, *, fp4, decode):
+    x = w.new_zeros((m, 3072))
+    scratch = w.new_zeros((m, 1536))
+    actual = (*quantize(scratch, fp4), *quantize(x))
+    dst_ids = torch.empty((m, 12), device=x.device, dtype=torch.int64)
     dst_weights = torch.empty_like(dst_ids, dtype=torch.float32)
     for id_dtype in (torch.int32, torch.int64):
-        ids = torch.arange(-1, 25, device=x.device, dtype=id_dtype).reshape(2, 13)[:, :12]
+        ids = torch.arange(-1, m * 13 - 1, device=x.device, dtype=id_dtype).reshape(m, 13)[:, :12]
         for gate_dtype in (torch.bfloat16, torch.float32):
-            gates = torch.arange(26, device=x.device, dtype=torch.float32).reshape(2, 13).to(gate_dtype)
-            for src_ids, src_gates in ((ids, gates), (ids.contiguous(), gates[:1].expand(2, -1)),
+            gates = torch.arange(m * 13, device=x.device, dtype=torch.float32).reshape(m, 13).to(gate_dtype)
+            for src_ids, src_gates in ((ids, gates), (ids.contiguous(), gates[:1].expand(m, -1)),
                                        (ids, gates.T.contiguous().T)):
                 dst_ids.fill_(-2)
                 dst_weights.fill_(-1)
-                dg._C._m2_prepare_inputs(x, w, *actual, scratch, (src_ids, src_gates, dst_ids, dst_weights))
+                routes = (src_ids, src_gates, dst_ids, dst_weights)
+                dg._C._m2_prepare_inputs(x, w, *actual, scratch, routes, decode)
                 assert torch.equal(dst_ids, src_ids.long())
                 assert torch.equal(dst_weights, src_gates[:, :12].float())
 
@@ -144,7 +154,7 @@ def run(args):
         check_shared_sum()
         if args.bf16_up and dg.get_num_sms() == 32:
             # Cover both N tile widths, partial M tiles and the prefill boundary.
-            for m in (17, 1024, 1025, 2049, 4095, 4097):
+            for m in (17, 65, 128, 1024, 1025, 2049, 4095, 4097):
                 check_bf16_output_projection(m)
         if args.fused_inputs:
             check_fused_input_quantization()

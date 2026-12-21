@@ -17,12 +17,13 @@ __simd_vf__ inline void vf_weight_projection_strip(__ubuf__ bfloat16_t* routed, 
     }
 }
 
-template <typename gate_t>
+template <typename gate_t, uint32_t kMaxRows>
 __global__ __mix__(1, 2) void m2_project_output(__gm__ bfloat16_t* routed, __gm__ bfloat16_t* weight,
                                               __gm__ bfloat16_t* shared, __gm__ gate_t* gates,
                                               __gm__ bfloat16_t* output, uint64_t gate_stride, uint32_t rows) {
     asc_init();
-    constexpr uint32_t kMaxRows = 64, kCols = 96, kHidden = 1536, kOutput = 3072;
+    static_assert(kMaxRows == 64 || kMaxRows == 128);
+    constexpr uint32_t kCols = 96, kHidden = 1536, kOutput = 3072;
     constexpr uint32_t kBlockK = 512, kMadK = 128, kStages = 2;
     static_assert(kNumAICores * kCols == kOutput);
 

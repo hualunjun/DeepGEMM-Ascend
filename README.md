@@ -265,10 +265,12 @@ The buffer's route views are unchanged. To use the original path, call
 
 For DeepSeek EP8 high-throughput SwiGLU with BF16 output, no RMSNorm and
 at least 8192 local tokens, the fused native-pull kernel reads each BF16
-tile once for both formats. The first group of rows is one third of M
-rounded up to a multiple of 4096. Shared Linear1 starts on those FP8 rows
-while AIV0 quantizes the remaining rows. Dispatch waits for all FP4 stores.
-This scheduling change does not apply to the low-latency template.
+tile once for both formats. Shared Linear1 starts on the first FP8 rows
+while AIV0 quantizes the remaining rows. For `16384 <= M < 32768`, AIV0
+handles the final 4096 rows plus any partial 256-row block. At other
+sizes in this path, the first group covers one third of M rounded up
+to a multiple of 4096. Dispatch waits for all FP4 stores. This schedule
+does not apply to the low-latency template.
 
 Keep fusion opt-in. Compare both entry points using your own routes and
 graph replay settings, including P95 when tail latency matters.

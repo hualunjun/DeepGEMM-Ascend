@@ -152,8 +152,8 @@ constexpr IntraBlockEvent<0> kInputReady{3}, kSharedTailReady{5};
 constexpr uint32_t kInputWaveRows = 4096;
 __aicore__ inline uint32_t shared_input_prefix(uint32_t rows) {
     // Keep one 4096-row wave plus any partial block on AIV0.
-    // This bounds the overlap with shared Linear1 on large EP8 prefills.
-    if (rows >= 5 * kInputWaveRows and rows <= 7 * kInputWaveRows)
+    // Bound the overlap with shared Linear1, keeping the 32K schedule unchanged.
+    if (rows >= 4 * kInputWaveRows and rows < 8 * kInputWaveRows)
         return (rows - kInputWaveRows) / BLOCK_M * BLOCK_M;
     return rows >= 2 * kInputWaveRows ? ceil_div(rows, 3 * kInputWaveRows) * kInputWaveRows : rows;
 }

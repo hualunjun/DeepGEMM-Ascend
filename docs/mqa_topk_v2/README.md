@@ -70,4 +70,4 @@ python3 tests/test_dense_qli_bounds.py
 python3 tests/golden_mqa_topk.py --device npu --s1 9 --s2 8193 --start 70003
 ```
 
-[Golden 参考及输入生成](golden.md) · [边界测试](../../tests/test_dense_qli_bounds.py) · [模型接入](https://github.com/hualunjun/Ascend-Cloud-CI/blob/qli-qqy-comment/doc/qli-fullq.md)。见 [模型对照与逐形状结果](validation.md)。
+[Golden 校验指南](golden.md) · [CPU 逐行说明](golden_cpu.md) · [NPU 逐行说明](golden_npu.md) · [实测记录](golden_validation.md) · [边界测试](../../tests/test_dense_qli_bounds.py) · [模型接入](https://github.com/hualunjun/Ascend-Cloud-CI/blob/qli-qqy-comment/doc/qli-fullq.md)。见 [模型对照与逐形状结果](validation.md)。

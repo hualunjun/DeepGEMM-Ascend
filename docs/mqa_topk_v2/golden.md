@@ -6,22 +6,33 @@
 |---|---|---|
 | 没有 NPU，想从量化输入复现公式、排序和块号 | [CPU Golden](../../tests/golden_mqa_topk_cpu.py) | [量化、反量化、分数、页序和输出逐行说明](golden_cpu.md) |
 | 在设备上生成未融合参考或对照融合算子 | [NPU Golden](../../tests/golden_mqa_topk_npu.py) | [设备布局、阈值、DeepSelect 和交叉验证逐行说明](golden_npu.md) |
+| 不依赖 DeepSelect，独立生成 NPU 分数和三路索引 | [QBMM 小算子 NPU Golden](../../tests/golden_mqa_topk_npu_basic.py) | [数据布局、逐头乘加、并列选择及逐行说明](golden_npu_basic.md) |
+| 复核小算子选择、跨批偏移与末块 | [3 个 CPU 单测和 2 个 NPU 测试](../../tests/test_golden_mqa_topk_npu_basic.py) | [小算子实测记录](golden_validation.md#小算子-npu-golden) |
 | 检查手算结果、空行、同分与反例 | [7 个 CPU 单测](../../tests/test_golden_mqa_topk.py) | [实测记录](golden_validation.md) |
 
 ## 运行
 
-从仓库根目录执行。两份脚本均使用 Python 3.10 或更高版本，请保留断言。CPU 版只需 PyTorch。NPU 版还需配置 CANN、torch_npu、当前版本的 DeepGEMM，以及带 Ascend 后端的 [DeepSelect · e90f113](https://github.com/deepseek-ai/DeepSelect/tree/e90f113014a2b8ad49082ecc4829c4511b1e9c13)。按实际空闲设备设置 ASCEND_RT_VISIBLE_DEVICES，进程内默认用逻辑 0 号卡。
+从仓库根目录执行。三份脚本均使用 Python 3.10 或更高版本，请保留断言。CPU 版只需 PyTorch。两份 NPU 脚本都需要 CANN 和 torch_npu。按具体用途选择依赖。
+
+- **QBMM 小算子版**使用 `--reference-only` 时可独立生成，默认对照模式还需要当前版本的 DeepGEMM。
+- **未融合 MQA + DeepSelect 版**始终需要当前版本的 DeepGEMM 和带 Ascend 后端的 [DeepSelect · e90f113](https://github.com/deepseek-ai/DeepSelect/tree/e90f113014a2b8ad49082ecc4829c4511b1e9c13)。
+
+按实际空闲设备设置 ASCEND_RT_VISIBLE_DEVICES，进程内默认用逻辑 0 号卡。
 
 ```bash
 python3 tests/test_golden_mqa_topk.py -v
 python3 tests/golden_mqa_topk_cpu.py --save cpu.pt
+python3 tests/golden_mqa_topk_npu_basic.py --reference-only --save basic.pt
+python3 tests/golden_mqa_topk_npu_basic.py --s1 4096 --s2 131072
 python3 tests/golden_mqa_topk_npu.py --save npu.pt
 python3 tests/golden_mqa_topk_npu.py --reference-only --save unfused.pt
 python3 tests/golden_mqa_topk_npu.py --s1 8 --s2 4097 --width 8 --ties
 python3 tests/golden_mqa_topk_npu.py --s1 7 --s2 131088 --start 70003
 ```
 
-默认 NPU 命令先跑未融合参考，通过 CPU 交叉检查后，再分别调用两条待测路径。加上 `--reference-only` 会跳过融合调用。两种命令的保存内容都来自参考路径。若没有安装 DeepSelect，仍可使用[旧入口](../../tests/golden_mqa_topk.py)的 `--device npu`，这会用设备计算分数、CPU 做选择并核对融合输出，日志打印 `selector=cpu`。原来的 `--device cpu` 同样保留。
+小算子版先独立计算，再检查未融合 MQA 的 BF16 分数和两条融合调用的输出。未融合 MQA + DeepSelect 版先做 CPU 交叉检查，再对照融合输出。两份 NPU 脚本均可用 `--reference-only` 跳过融合调用。此时小算子版也跳过未融合 MQA，原未融合版仍会做 CPU 交叉检查。保存的索引始终来自各自的参考路径。
+
+若没有安装 DeepSelect，仍可使用[旧入口](../../tests/golden_mqa_topk.py)的 `--device npu`，这会用设备计算分数、CPU 做选择并核对融合输出，日志打印 `selector=cpu`。原来的 `--device cpu` 同样保留。
 
 | 参数 | 默认值 | 作用 |
 |---|---:|---|
@@ -54,7 +65,7 @@ block[b]   = max(score[i, b*size : min((b+1)*size, n)])
 | token_only | int32 [S1,512] | 普通层参考，尾部为 INT32_MAX |
 | tokens | int32 [S1,512] | 双输出的 token 参考，尾部为 INT32_MAX |
 | blocks | int32 [S1,width] | 双输出的局部块号，尾部为 −1 |
-| start、max_seqlen_k、block_size、width、source | 标量或字符串 | 生成配置和分数来源，source 为 cpu 或 npu |
+| start、max_seqlen_k、block_size、width、source | 标量或字符串 | 生成配置和分数来源，source 为 cpu、npu 或 npu_basic |
 
 用下面的命令读取文件。若希望恢复物理 token 下标，只对有效 token 加上对应的 starts。块号永远保留局部坐标。
 
@@ -69,8 +80,9 @@ print(data["token_only"][0, :8], physical[0, :8], data["blocks"][0, :8])
 
 ## 如何判断正确性
 
+- **小算子版**直接按 16 位编码逐项比较所有有效 BF16 分数，再与两条融合路径核对全部索引，容差为零。以下两项 CPU 交叉检查由未融合 MQA + DeepSelect 版默认执行。
 - **分数**。CPU 对实际字节反量化，用 FP32 计算参考分数 x。NPU 未融合分数为 y。在所有有效列上计算 `sum((x-y)^2) / sum(x^2+y^2)`，分母为零时取 0，要求小于 5e-4。无效列不得参与比较。
 - **选择**。以同一份 BF16 设备分数为输入，CPU 稳定排序与设备未融合选择的三个张量必须逐元素相等。随后两条融合调用也必须与未融合参考逐元素相等。索引容差为零。
 - **跨设备文件**。CPU 和 NPU 各自计算的分数在截断边界可能有舍入差异。直接比较两份 .pt 里的索引会混入这个影响。若目标是验收融合实现，应使用 NPU 脚本的默认模式。具体差异见[实测](golden_validation.md)。
 
-CPU 按行做完整稳定排序。NPU 参考将选择部分限制为每批最多 32 行，但仍需完整的未融合 BF16 分数。4K × 128K 仅该矩阵约占 1 GiB，另有临时张量和 CPU 对照。两个脚本均用于正确性检查，不宜将运行时间当作融合 kernel 耗时。
+CPU 按行做完整稳定排序。两份 NPU 参考都按最多 32 行一批做选择，仍需保留完整的 BF16 分数。4K × 128K 的单份分数约占 1 GiB。小算子版默认对照还会生成一份未融合分数。三份脚本均用于正确性检查，运行时间不能代表融合 kernel 耗时。

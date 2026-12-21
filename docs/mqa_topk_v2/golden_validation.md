@@ -1,8 +1,8 @@
 # CPU 与 NPU Golden 验证记录
 
-[使用方法](golden.md) · [CPU 逐行说明](golden_cpu.md) · [NPU 逐行说明](golden_npu.md)
+[使用方法](golden.md) · [CPU 逐行说明](golden_cpu.md) · [未融合 NPU 逐行说明](golden_npu.md) · [QBMM 小算子逐行说明](golden_npu_basic.md)
 
-验证目标为 [qli-qqy-final · 7ea0beb](https://github.com/hualunjun/DeepGEMM-Ascend/commit/7ea0bebb2167e0753467bb210ef207e45877897c) 的稠密局部索引路径。设备为 Ascend 950DT 7 号卡，CANN 9.2.1，Python 3.12，PyTorch 2.10.0+cpu，torch_npu 2.10.0.post7。按该提交源码单独编译 attention、runtime 绑定与 JIT 设备核，选择器使用 [DeepSelect e90f113](https://github.com/deepseek-ai/DeepSelect/commit/e90f113014a2b8ad49082ecc4829c4511b1e9c13) 的 Ascend 后端。未运行整模型。下表均用随机种子 47。
+验证目标为 [qli-qqy-final · 7ea0beb](https://github.com/hualunjun/DeepGEMM-Ascend/commit/7ea0bebb2167e0753467bb210ef207e45877897c) 的稠密局部索引路径。设备为 Ascend 950DT 7 号卡，CANN 9.2.1，Python 3.12，PyTorch 2.10.0+cpu，torch_npu 2.10.0.post7。按该提交源码单独编译 attention、runtime 绑定与 JIT 设备核，原未融合参考的选择器使用 [DeepSelect e90f113](https://github.com/deepseek-ai/DeepSelect/commit/e90f113014a2b8ad49082ecc4829c4511b1e9c13) 的 Ascend 后端。未运行整模型。下表均用随机种子 47。
 
 ## CPU 自检
 
@@ -66,3 +66,45 @@ done
 默认的 17×8192 示例中，Q、K、两个尺度、权重及起止向量完全相同。CPU 自算分数与设备未融合分数的 diff 为 1.36e-5。两边分别排序后，按行求集合差集 `CPU − NPU` 再累加，普通 token 有 48 个入选成员不同，双输出 token 有 59 个，每种模式均有 8704 个有效位置。候选块一致，这组形状的可见块数小于输出宽度。
 
 一个不同的成员可能让一串升序下标移位，所以不同成员数与逐位置不同数不相等。要判断融合选择是否正确，应固定相同的 BF16 分数后再比较索引。本例在同一份设备分数上重做 CPU 选择，三项输出均与 NPU 参考完全一致，融合实现也全部一致。
+
+## 小算子 NPU Golden
+
+[小算子脚本](../../tests/golden_mqa_topk_npu_basic.py) 和[回归测试](../../tests/test_golden_mqa_topk_npu_basic.py) 使用本页相同的 950DT、软件版本和算子基线。生成阶段用 QBMM、ReLU、逐头 addcmul、掩码、归约和 TopK 计算所有结果。独立运行确认 `--reference-only` 未导入 DeepGEMM 或 DeepSelect。默认对照模式在生成结束后才加载 DeepGEMM。两种模式均无需 DeepSelect。
+
+### 逐项对照结果
+
+复测了上方 [10 组配置](#npu-精确索引比对)，另加 6 × 16 随机权重、5 × 8194 全零权重、5 × 524288 全零权重三组。最后一组块大小为 16、宽度为 4096，覆盖 32768 个有效块。其余新增形状使用默认块参数。
+
+- 13 组的所有有效 BF16 分数与未融合 MQA 的 16 位编码完全相同。额外用 CPU FP32 分数计算归一化误差，最大为 1.435153e-5，低于 5e-4。
+- 对同一份小算子 BF16 分数，另用 CPU 稳定排序复核。普通 token、双输出 token、候选块与 CPU 结果逐元素相同，也与两条融合路径逐元素相同。
+- 默认 17 × 8192 的 `basic.pt` 与此前未融合版的 `npu.pt` 中，7 个输入张量和 3 个输出张量的原始字节全部相同。元数据 `source` 分别为 `npu_basic` 和 `npu`。
+
+另跑了下列三个 FullQ 形状。按 RightDownCausal，首行可见 S2−4096，末行可见 S2。块大小为 8，输出宽度为 2048。这里在 NPU 上对照全部 4096 行，分数基准为未融合 MQA，索引基准为普通和双输出融合调用。上方 9 行抽查仅用于 CPU FP32 误差统计。
+
+| S1 × S2 | 有效分数总数 | BF16 编码不同项 | 普通 token 不同项 | 双输出 token 不同项 | 候选块不同项 |
+|---|---:|---:|---:|---:|---:|
+| 4096 × 32768 | 125,827,073 | 0 | 0 | 0 | 0 |
+| 4096 × 65536 | 260,044,801 | 0 | 0 | 0 | 0 |
+| 4096 × 131072 | 528,480,257 | 0 | 0 | 0 | 0 |
+
+三组输出的两个 SHA-256 均与上方[长序列记录](#4096-行长序列)一致。生成与验证只涉及算子正确性，未测性能或运行整模型。
+
+### 易出错的情况
+
+- **跨批 Q 偏移**。在 65 × 8192 的分批实验中，直接传 Q 视图时，第 32～63 行有 261303 项分数不同，尾行有 8177 项不同。只复制尺度未消除差异。对 Q 数据切片执行 `clone()` 后，各批不同项均为零。脚本保留了该处理，并用非零、逐行变化的物理起点和空行做回归。
+- **全同分和末块**。用 32 行全零分数，有效长度从 131037 到 131068，块大小 8、宽度 2048。对选择阶段重复 1200 次，每次都对照 CPU 结果，三路索引全部一致。实现只读取 TopK 的值，显式计算同分顺序，按每行块数把末块设为正无穷。
+- **设备提示**。torch_npu 在页排列的取模运算处提示内部格式未启用，改用基础张量格式。该环境中 3 个 CPU 测试和 2 个 NPU 测试全部通过。
+
+### 复现小算子检查
+
+在已配置好设备和 DeepGEMM 的仓库根目录运行。脚本默认执行 BF16 逐位检查与融合索引检查。CPU FP32 误差、历史哈希和 1200 次重复属于本次补充实验。
+
+```bash
+python3 tests/golden_mqa_topk_npu_basic.py --reference-only --save basic.pt
+MQA_BASIC_TEST_NPU=1 python3 tests/test_golden_mqa_topk_npu_basic.py -v
+python3 tests/golden_mqa_topk_npu_basic.py --s1 5 --s2 524288 --size 16 --width 4096 --ties
+for n in 32768 65536 131072
+do
+    python3 tests/golden_mqa_topk_npu_basic.py --s1 4096 --s2 "$n"
+done
+```

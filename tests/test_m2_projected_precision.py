@@ -151,6 +151,8 @@ def verify_dispatch(rank, buf, down, up, rw, sw, check_projection):
     if dist.get_world_size() == 8 and buf.mma_type == MMA['w4a4']:
         # Cross both local Linear1 ownership boundaries within one EP group.
         cases.append(('routed_l1_edges', (16, 127, 128, 129, 639, 640, 641, 1024)[rank]))
+        # Mix single- and two-row dispatch, including tails and both range boundaries.
+        cases.append(('dispatch_pair_edges', (639, 640, 641, 642, 1023, 1024, 1025, 1026)[rank]))
     if buf.mma_type == W8A8:
         # Exercise different local Linear2 schedules in one group and force
         # repeated ring reuse while the segmented schedule is active.

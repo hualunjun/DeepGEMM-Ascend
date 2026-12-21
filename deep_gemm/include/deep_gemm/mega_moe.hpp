@@ -1930,7 +1930,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     static_assert(not kAiv0AllRoutedL1 or (kAssistM2Decode<kWorkspace, kLowLatency, kBalanceDecodeRows> and
                   kNumRanks == 8 and kLinear1FP4 and kLinear2FP4 and kSharedW8A8));
     static_assert(not kPairDecodeRows or (kLowLatency and kPeerReturn and kProjectedW4EP8<kWorkspace> and
-                  kLinear1FP4 and kLinear2FP4 and kSharedW8A8 and kSiTUGLU and not kAiv0AllRoutedL1));
+                  kLinear1FP4 and kLinear2FP4 and kSharedW8A8 and kSiTUGLU));
     static_assert(not kM2FreeAIV0<kWorkspace> or kRoutedW8A8 or kDirectRoutedFP4);
     static_assert(kWorkspace.num_max_progress_blocks >= kConfig.get_num_max_progress_blocks());
 

@@ -68,8 +68,8 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
     // The choice is local to this rank and shared by the AIC and both AIVs.
     const bool projected_w4a4_decode = projected_ep8 and is_low_latency and args.situglu and
         config.linear1_fp4 and fp4_routed_fp8_shared;
-    const bool aiv0_all_routed_l1 = projected_w4a4_decode and args.num_tokens >= 128 and args.num_tokens <= 640;
-    // Above the AIV0-only range, amortize one dispatch event over two rows per lane.
+    const bool aiv0_all_routed_l1 = projected_w4a4_decode and args.num_tokens >= 128 and args.num_tokens <= 768;
+    // Pair AIV1 pulls before handing part of routed Linear1 back to AIV1 at larger M.
     const bool pair_decode_rows = projected_w4a4_decode and args.num_tokens > 640 and args.num_tokens <= 1024;
     const auto code = std::format(R"(
 #include <deep_gemm/mega_moe.hpp>

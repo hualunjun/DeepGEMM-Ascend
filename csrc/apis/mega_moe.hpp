@@ -323,9 +323,17 @@ static bool m2_wide_projection_tile(int64_t rows, int64_t n) {
     return padded_work(384) <= padded_work(256);
 }
 
+// A 384-column tile gives four down-projection columns and eight up-projection
+// columns. Eight M tiles fit in one or two waves respectively on 32 cores.
+// Choose the smallest 16-row multiple that covers the input in those waves.
+static const char* m2_compact_projection_tile(int64_t rows) {
+    return rows <= 8 * 96 ? "96, 384, 256, 96, 128, 128" : "112, 384, 256, 112, 128, 128";
+}
+
 // Return an empty optional for weights or devices that need the framework matmul.
 static std::optional<torch::Tensor> m2_project_and_add_shared(const torch::Tensor& routed, const torch::Tensor& weight,
-                                                             const torch::Tensor& shared, const torch::Tensor& gate) {
+                                                             const torch::Tensor& shared, const torch::Tensor& gate,
+                                                             bool compact_projection) {
     const auto rows = routed.size(0);
     const bool prefill = rows >= 4096 and rows <= 32768;
     DJ_HOST_ASSERT(routed.dim() == 2 and routed.size(1) == 1536 and ((rows > 0 and rows <= 64) or (rows > 128 and rows <= 32768)));
@@ -348,6 +356,7 @@ static std::optional<torch::Tensor> m2_project_and_add_shared(const torch::Tenso
     if (prefill or rows > 128) {
         const bool wide = rows < 1024 ? rows >= 768 : m2_wide_projection_tile(rows, 3072);
         const auto tile = prefill ? "256, 256, 256, 128, 128, 128" :
+                          compact_projection ? m2_compact_projection_tile(rows) :
                           wide ? "128, 384, 256, 128, 128, 128" : "128, 256, 256, 128, 128, 128";
         const auto code = std::format(R"(
 #include <deep_gemm/m2_prefill_output.hpp>
@@ -398,7 +407,8 @@ static void __instantiate() {{
 static void m2_prepare_inputs(const torch::Tensor& x, const torch::Tensor& down, const torch::Tensor& routed,
                               const torch::Tensor& routed_sf, const torch::Tensor& shared, const torch::Tensor& shared_sf,
                               const std::optional<torch::Tensor>& scratch,
-                              const std::optional<std::array<torch::Tensor, 4>>& routes, bool decode) {
+                              const std::optional<std::array<torch::Tensor, 4>>& routes, bool decode,
+                              bool compact_projection) {
     DJ_HOST_ASSERT(x.dim() == 2 and x.size(1) == 3072 and x.device().type() == c10::DeviceType::PrivateUse1);
     const auto rows = x.size(0);
     const auto check = [&](const torch::Tensor& t, at::ScalarType dtype, int64_t m, int64_t n) {
@@ -448,6 +458,7 @@ static void m2_prepare_inputs(const torch::Tensor& x, const torch::Tensor& down,
         std::format("PrepareInputs<{}, {}>", rows >= 32, fp4);
     const bool wide = medium and (rows < 1024 ? rows >= 768 : m2_wide_projection_tile(rows, 1536));
     const auto tile = prefill ? "256, 256, 256, 128, 128, 128" :
+                      compact_projection and medium and cores == 32 ? m2_compact_projection_tile(rows) :
                       wide ? "128, 384, 256, 128, 128, 128" :
                       medium ? "128, 256, 256, 128, 128, 128" : "128, 64, 512, 128, 64, 128";
     const auto code = std::format(R"(
@@ -487,9 +498,11 @@ static void __instantiate() {{
 static void register_apis(py::module_& m) {
     m.def("_m2_prepare_inputs", &m2_prepare_inputs, py::arg("x"), py::arg("down"), py::arg("routed"),
           py::arg("routed_sf"), py::arg("shared"), py::arg("shared_sf"), py::arg("scratch") = py::none(),
-          py::arg("routes") = py::none(), py::arg("decode") = false);
+          py::arg("routes") = py::none(), py::arg("decode") = false,
+          py::arg("compact_projection") = false);
     m.def("_m2_shared_sum_", &m2_shared_sum_);
-    m.def("_m2_project_and_add_shared", &m2_project_and_add_shared);
+    m.def("_m2_project_and_add_shared", &m2_project_and_add_shared, py::arg("routed"), py::arg("weight"),
+          py::arg("shared"), py::arg("gate"), py::arg("compact_projection") = false);
     m.attr("_mega_moe_block_n") = layout::BLOCK_N;
     py::class_<SymmBuffer>(m, "SymmBuffer")
         .def(py::init<uint32_t, uint32_t, const std::string&, int64_t>(),

@@ -361,6 +361,10 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
         caller_stream = torch.npu.current_stream(x.device)
         # Fork before down projection; the side stream also observes the previous buffer use.
         shared_input_stream.wait_stream(caller_stream)
+    # At 641 rows the 128x256 projection grid spills into an extra wave on 32 cores.
+    compact_projection = (640 < m <= 896 and fused_input_prepare and bf16_up and
+                          low_latency is True and low_latency_projection is True and
+                          sym_buffer.linear1_fp4 and activation == 'situglu' and sym_buffer.group.size() == 8)
     routes = None
     if fused_input_prepare and 1 <= m <= 8:
         routes = (topk_ids, gates, sym_buffer.topk_idx[:m], sym_buffer.topk_weights[:m])
@@ -372,7 +376,7 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
         # Combine can reuse the BF16 down-projection storage once its quantization has finished.
         _C._m2_prepare_inputs(x.contiguous(), down_projection.contiguous(), sym_buffer.x[:m], sym_buffer.x_sf[:m],
                               sym_buffer.shared_l1_acts[:m], sym_buffer.shared_l1_acts_sf[:m], routed, routes,
-                              low_latency_projection is True)
+                              low_latency_projection is True, compact_projection)
     else:
         latent = x @ down_projection
         _C._dynamic_mx_quant_into(latent, sym_buffer.x[:m], sym_buffer.x_sf[:m], 0 if sym_buffer.linear1_fp4 else 1)
@@ -390,7 +394,8 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
     decode_sum = ((2 <= m <= 64 and low_latency_projection is not False) or
                   (128 < m < 1024 and low_latency_projection is True))
     if bf16_up and (decode_sum or 1024 <= m < 4096 or prefill_sum):
-        output = _C._m2_project_and_add_shared(routed, up_projection, shared, gates[:, 12])
+        output = _C._m2_project_and_add_shared(routed, up_projection, shared, gates[:, 12],
+                                               compact_projection)
         if output is not None:
             return output
     if bf16_up:

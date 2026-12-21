@@ -940,7 +940,7 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
 
 // AIC: shared and routed GEMMs
 template <const auto& kWorkspace, bool kLowLatency, bool kDirectRoutedFP4, bool kOverlapSharedDispatch, bool kShortRoutedK,
-          bool kBalanceDecodeRows, bool kAiv0AllRoutedL1>
+          bool kBalanceDecodeRows, bool kAiv0AllRoutedL1, bool kShortW4A4Decode>
 __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx,
                                          const layout::Weights& weights, uint32_t core_idx) {
     constexpr auto& kConfig = kWorkspace.config;
@@ -968,7 +968,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
     const uint32_t num_shared_m_blocks = kHasSharedExperts ? ceil_div(num_tokens, BLOCK_M) : 0;
     // The last layer on this buffer predicts shared-weight reuse across decode steps.
     // The tag selects an L2 hint only. All loads use the current weight pointers.
-    const bool check_shared_reuse = kBalanceDecodeRows and num_tokens == 1;
+    const bool check_shared_reuse = kShortW4A4Decode or (kBalanceDecodeRows and num_tokens == 1);
     const uint64_t shared_weights_tag = check_shared_reuse ?
         reinterpret_cast<uintptr_t>(weights.shared_l1.data) ^ (reinterpret_cast<uintptr_t>(weights.shared_l2.data) >> 7) : 0;
     const bool reuse_shared_weights = num_shared_m_blocks > 1 or
@@ -996,7 +996,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
 
     while (true) {
         sched::BlockPhase block_phase;
-        const auto task_idx = sched::take_linear_task<kWorkspace, kLowLatency, kOverlapSharedDispatch, kBalanceDecodeRows>(
+        const auto task_idx = sched::take_linear_task<kWorkspace, kLowLatency, kOverlapSharedDispatch, kBalanceDecodeRows, kShortW4A4Decode>(
             num_tokens, num_routed_m_blocks, schedule, core_idx, block_phase, metadata_ready);
         if (block_phase == sched::BlockPhase::kDone)
             break;
@@ -1295,7 +1295,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
 // In split mode AIV0 pulls tokens, AIV1 returns results, and both process Linear1.
 template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, bool kOverlapSharedDispatch, bool kSiTUGLU,
           bool kBalanceDecodeRows, bool kPeerReturn, bool kAiv0AllRoutedL1, bool kPairDecodeRows,
-          bool kAiv0 = false, typename rmsnorm_type>
+          bool kShortW4A4Decode, bool kAiv0 = false, typename rmsnorm_type>
 __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
                                           uint32_t num_tokens, uint32_t rank_idx,
                                           CombineReduceState<kWorkspace>& reduce,
@@ -1458,7 +1458,7 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
     // Process Linear1 rows or wait for Linear2 stores
     const auto advance_epilogue = [&](bool routed_push_submitted) __aicore__ -> void {
         if (epi.phase == sched::BlockPhase::kNone)
-            epi.task_idx = sched::take_linear_task<kWorkspace, kLowLatency, kOverlapSharedDispatch, kBalanceDecodeRows>(
+            epi.task_idx = sched::take_linear_task<kWorkspace, kLowLatency, kOverlapSharedDispatch, kBalanceDecodeRows, kShortW4A4Decode>(
                 num_tokens, num_routed_m_blocks, epi.schedule, core_idx, epi.phase, metadata_ready);
 
         // Start pulling inputs as soon as metadata is complete when overlapping shared Linear1.
@@ -1918,7 +1918,8 @@ template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
           bool kLowLatency, uint32_t kNumMaxProgressBlocks = 0, typename rmsnorm_type = bfloat16_t, bool kRMSNorm = false,
           bool kLinear1FP4 = false, bool kLinear2FP4 = false, bool kSharedW8A8 = false, bool kDirectRoutedFP4 = false,
           bool kOverlapSharedDispatch = false, bool kShortRoutedK = false, bool kRoutedW8A8 = false, bool kSiTUGLU = false, bool kM2Projected = false,
-          bool kBalanceDecodeRows = false, bool kPeerReturn = false, bool kAiv0AllRoutedL1 = false, bool kPairDecodeRows = false>
+          bool kBalanceDecodeRows = false, bool kPeerReturn = false, bool kAiv0AllRoutedL1 = false, bool kPairDecodeRows = false,
+          bool kShortW4A4Decode = false>
 __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ int32_t* cumulative_local_expert_recv_stats,
                                             const layout::Weights weights, uint32_t num_tokens, float activation_clamp, float gate_beta, float up_beta,
                                             layout::SymBuffer sym_buffer,
@@ -1929,6 +1930,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     static_assert(not kBalanceDecodeRows or (kM2Projected and kLowLatency));
     static_assert(not kAiv0AllRoutedL1 or (kAssistM2Decode<kWorkspace, kLowLatency, kBalanceDecodeRows> and
                   kNumRanks == 8 and kLinear1FP4 and kLinear2FP4 and kSharedW8A8));
+    static_assert(not kShortW4A4Decode or (kAiv0AllRoutedL1 and kPeerReturn and kSiTUGLU));
     static_assert(not kPairDecodeRows or (kLowLatency and kPeerReturn and kProjectedW4EP8<kWorkspace> and
                   kLinear1FP4 and kLinear2FP4 and kSharedW8A8 and kSiTUGLU));
     static_assert(not kM2FreeAIV0<kWorkspace> or kRoutedW8A8 or kDirectRoutedFP4);
@@ -1959,7 +1961,8 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
 
     // AIC clears controls while AIV finishes vector computation and output stores.
     if ASCEND_IS_AIC {
-        aic_gemm_pipeline<kWorkspace, kLowLatency, kDirectRoutedFP4, kOverlapSharedDispatch, kShortRoutedK, kBalanceDecodeRows, kAiv0AllRoutedL1>(
+        aic_gemm_pipeline<kWorkspace, kLowLatency, kDirectRoutedFP4, kOverlapSharedDispatch, kShortRoutedK, kBalanceDecodeRows, kAiv0AllRoutedL1,
+                          kShortW4A4Decode>(
             buffer, num_tokens, rank_idx, weights, core_idx);
         return;
     }
@@ -1976,7 +1979,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
         wait<PIPE_MTE2, PIPE_V>(kOffsetsFull);
         // Use the same source ordering as DispatchPull without switching the return protocol.
         using Pull = DispatchPull<kWorkspace, kLowLatency, kBalanceDecodeRows, kPeerReturn>;
-        asc_vf_call<comm::build_metadata<kWorkspace, kLowLatency, kPeerReturn or Pull::kUnitStride>>(
+        asc_vf_call<comm::build_metadata<kWorkspace, kLowLatency, kPeerReturn or Pull::kUnitStride, kShortW4A4Decode>>(
             dim3(layout::kNumDispatchThreads, 1, 1), buffer, num_tokens, rank_idx,
             core_idx, ub_offsets, cumulative_local_expert_recv_stats);
     }
@@ -2004,7 +2007,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
         if constexpr (kSplitM2Epilogue<kWorkspace, kLowLatency> or
                       kAssistM2Decode<kWorkspace, kLowLatency, kBalanceDecodeRows>)
             aiv_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, kOverlapSharedDispatch, kSiTUGLU, kBalanceDecodeRows,
-                              kPeerReturn, kAiv0AllRoutedL1, kPairDecodeRows, true>(
+                              kPeerReturn, kAiv0AllRoutedL1, kPairDecodeRows, kShortW4A4Decode, true>(
                 buffer, output, num_tokens, rank_idx, reduce, activation_clamp, gate_beta, up_beta, core_idx, sym_buffer, rms_weight, rms_eps);
         if constexpr (not kDirectRoutedFP4 and not kRoutedW8A8)
             aiv0_weight_pipeline<kWorkspace, kLowLatency, kRMSNorm, kOverlapSharedDispatch, kShortRoutedK, kBalanceDecodeRows>(
@@ -2020,7 +2023,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     } else {
         // AIV1: epilogue, communication, and early reduction
         aiv_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, kOverlapSharedDispatch, kSiTUGLU, kBalanceDecodeRows,
-                              kPeerReturn, kAiv0AllRoutedL1, kPairDecodeRows>(
+                              kPeerReturn, kAiv0AllRoutedL1, kPairDecodeRows, kShortW4A4Decode>(
             buffer, output, num_tokens, rank_idx, reduce, activation_clamp, gate_beta, up_beta, core_idx, sym_buffer, rms_weight, rms_eps);
     }
     // Handoff read retirement without waiting for the final output stores.

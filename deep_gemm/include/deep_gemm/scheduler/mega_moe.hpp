@@ -78,7 +78,8 @@ struct ExpertCursor {
 
 // Replay the same routed task order on AIC and AIVs
 // Set block_phase to kNone when routed metadata is pending, or kDone when all tasks are exhausted
-template <const auto& kWorkspace, bool kLowLatency, bool kOverlapSharedDispatch = false, bool kBalanceDecodeRows = false>
+template <const auto& kWorkspace, bool kLowLatency, bool kOverlapSharedDispatch = false, bool kBalanceDecodeRows = false,
+          bool kShortW4A4Decode = false>
 __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t num_routed_m_blocks,
                                             LinearTaskState& state, uint32_t core_idx,
                                             BlockPhase& block_phase, bool metadata_ready = true) {
@@ -138,7 +139,9 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
                 if constexpr (kM2DecodeEP8) {
                     // Keep activation and quantization ahead of the last Linear2 waves
                     // while the peer cores return results from earlier experts.
-                    if (num_shared_tokens > 64 and num_shared_tokens <= 128)
+                    // Short W4A4 decode leaves all routed Linear1 work on AIV0.
+                    // Keep four blocks ahead to hide its quantization behind the next wave.
+                    if (kShortW4A4Decode or (num_shared_tokens > 64 and num_shared_tokens <= 128))
                         lookahead = 4 * num_local_n_blocks[0];
                 }
                 is_linear1 = l1_base < required_linear1_task_end + lookahead;

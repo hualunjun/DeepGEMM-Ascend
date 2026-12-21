@@ -150,6 +150,8 @@ def verify_dispatch(rank, buf, down, up, rw, sw, check_projection):
         policies.extend([(False, True), (True, False)])
     if dist.get_world_size() == 8 and buf.mma_type == MMA['w4a4']:
         # Exercise different local Linear1 schedules and both route-copy tails.
+        # Short decode shares a buffer with both adjacent schedules across ranks.
+        cases.append(('short_decode', (1, 4, 6, 12, 24, 31, 32, 33)[rank]))
         cases.append(('decode_edges', (3, 4, 8, 9, 32, 33, 64, 65)[rank]))
         cases.append(('route_edges', (96, 256, 257, 383, 384, 385, 512, 513)[rank]))
         cases.append(('routed_l1_edges', (16, 127, 128, 129, 640, 641, 768, 769)[rank]))

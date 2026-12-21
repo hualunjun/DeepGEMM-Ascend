@@ -1,6 +1,7 @@
 #pragma once
 
 #include <deep_gemm/common.hpp>
+#include <deep_gemm/layout/mega_gate.hpp>
 
 namespace deep_gemm::layout::mega_mhc {
 
@@ -74,6 +75,17 @@ struct KernelArgs {
     gm_ptr<float> gm_shifted_prev_mix, gm_post_mix, gm_comb_res_mix;
     MixArgs mix_args;
 };
+
+// Four 1 KiB argument copies fit the same launch packet as the eight standalone copies.
+constexpr uint32_t kGateArgStride = 2 * kArgCopyStrideBytes;
+constexpr uint32_t kGateInputReady = 13;
+constexpr uint32_t kGateWaveFlag = kGateInputReady + 1;
+
+struct FusedKernelArgs {
+    KernelArgs mhc;
+    ::deep_gemm::mega_gate::layout::KernelArgs<NormArgs::bf16_t> gate;
+};
+static_assert(sizeof(FusedKernelArgs) <= kGateArgStride);
 
 // Workspace offsets and lengths are in FP32 elements
 struct WorkspaceBuffer {

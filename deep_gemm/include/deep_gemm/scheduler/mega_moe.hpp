@@ -13,7 +13,7 @@ struct LinearTaskState {
 };
 
 // Map logical M-blocks to nonempty local experts
-template <const auto& kWorkspace, bool kLowLatency>
+template <const auto& kWorkspace, bool kLowLatency, bool kSingleBlockFastPath = false>
 struct ExpertCursor {
     uint32_t pool_block_end = 0;  // Exclusive M-block end
     uint32_t local_expert_idx = ~uint32_t{0};  // First increment wraps to expert 0
@@ -38,6 +38,13 @@ struct ExpertCursor {
             num_expert_m_blocks = kConfig.template get_routed_m_blocks<kLowLatency>(num_expert_tokens);
             pool_block_end += num_expert_m_blocks;
         }
+        if constexpr (kSingleBlockFastPath) {
+            if (num_expert_m_blocks == 1) {
+                if (expert_m_begin != nullptr)
+                    *expert_m_begin = 0;
+                return num_expert_tokens;
+            }
+        }
         const uint32_t expert_m_block_idx = pool_block_idx + num_expert_m_blocks - pool_block_end;
         const uint32_t num_m_fracs = ceil_div(num_expert_tokens, FRAC_MN);
         const uint32_t num_m_fracs_per_block = num_m_fracs / num_expert_m_blocks;
@@ -53,7 +60,7 @@ struct ExpertCursor {
 
 // Replay the same routed task order on AIC and AIVs
 // Set block_phase to kNone when routed metadata is pending, or kDone when all tasks are exhausted
-template <const auto& kWorkspace, bool kLowLatency>
+template <const auto& kWorkspace, bool kLowLatency, bool kOverlapSharedDispatch = false, bool kBalanceDecodeRows = false>
 __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t num_routed_m_blocks,
                                             LinearTaskState& state, uint32_t core_idx,
                                             BlockPhase& block_phase, bool metadata_ready = true) {
@@ -62,7 +69,7 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
         kConfig.get_num_linear1_n_blocks() / kNumLocalityDomains,
         kConfig.get_num_linear2_n_blocks() / kNumLocalityDomains,
         kConfig.get_num_shared_linear1_n_blocks() / kNumLocalityDomains,
-        kConfig.get_num_linear2_n_blocks() / kNumLocalityDomains};
+        kConfig.get_num_shared_linear2_n_blocks() / kNumLocalityDomains};
     const uint32_t num_shared_m_blocks = kConfig.num_shared_experts > 0 ? ceil_div(num_shared_tokens, layout::BLOCK_M) : 0;
     const uint32_t num_tasks[]{
         num_routed_m_blocks * num_local_n_blocks[0],
@@ -90,7 +97,34 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
             if (not is_linear1 and l1_base < num_l1_tasks) {
                 const uint32_t required_linear1_task_end = ceil_div(min(l2_base + kNumAICoresPerDomain, num_l2_tasks),
                     num_local_n_blocks[1]) * num_local_n_blocks[0];
-                is_linear1 = l1_base < required_linear1_task_end + (kLowLatency ? 2 * num_local_n_blocks[0] : kNumAICoresPerDomain);
+                constexpr uint32_t kDefaultLookahead = kLowLatency or kOverlapSharedDispatch ? 2 * num_local_n_blocks[0] : kNumAICoresPerDomain;
+                // Keep Linear2 fed, but avoid delaying the first returns when
+                // a few hot experts account for most assignments.
+                uint32_t lookahead = kDefaultLookahead;
+                // Keep six Linear1 blocks in flight ahead of the next Linear2 wave.
+                if constexpr (not kLowLatency and kConfig.m2_projected and kConfig.num_ranks == 8 and
+                              kConfig.num_max_tokens_per_rank >= 4096)
+                    lookahead = 6 * num_local_n_blocks[0];
+                if constexpr (kBalanceDecodeRows) {
+                    if (num_shared_tokens >= 8 or (num_shared_tokens >= 4 and num_routed_m_blocks >= 24))
+                        lookahead = 6 * num_local_n_blocks[0];
+                    else if (num_shared_tokens == 2 or num_shared_tokens == 3)
+                        lookahead = 4 * num_local_n_blocks[0];
+                }
+                constexpr bool kM2DecodeEP8 = kLowLatency and kConfig.m2_projected and kConfig.num_ranks == 8 and
+                    kConfig.num_experts == 512 and kConfig.num_topk == 12 and kConfig.num_shared_experts == 1;
+                if constexpr (kM2DecodeEP8) {
+                    // Keep activation and quantization ahead of the last Linear2 waves
+                    // while the peer cores return results from earlier experts.
+                    if (num_shared_tokens > 64 and num_shared_tokens <= 128)
+                        lookahead = 4 * num_local_n_blocks[0];
+                }
+                is_linear1 = l1_base < required_linear1_task_end + lookahead;
+                if constexpr (kBalanceDecodeRows and (kM2DecodeEP8 or kConfig.regular_w4_ep8())) {
+                    // With one token, issue the last Linear1 wave before switching back to Linear2.
+                    if (num_shared_tokens == 1 and l1_base + kNumAICoresPerDomain >= num_l1_tasks)
+                        is_linear1 = true;
+                }
             }
             phase = is_linear1 ? BlockPhase::kLinear1 : BlockPhase::kLinear2;
         }

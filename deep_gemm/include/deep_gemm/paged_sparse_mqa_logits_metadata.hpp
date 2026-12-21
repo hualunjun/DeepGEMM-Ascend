@@ -21,11 +21,14 @@ struct LocalHeader {
 template <uint32_t kCapacity, uint32_t kSparseBlockKV>
 __simt_vf__ __launch_bounds__(32) inline void plan_range(
     __gm__ uint32_t* context_lens, __gm__ uint32_t* request_indices, __gm__ QBlockStats* q_block_stats, __gm__ uint64_t* range_cost,
-    uint32_t query_begin, uint32_t query_end, uint32_t num_q_tokens, __ubuf__ volatile LocalHeader* ub_header
+    uint32_t query_begin, uint32_t query_end, uint32_t num_q_tokens, __ubuf__ volatile LocalHeader* ub_header,
+    __gm__ int32_t* sparse_indices, __gm__ uint32_t* row_info
 ) {
     const uint32_t lane_idx = threadIdx.x;
     if (lane_idx == 0)
         ub_header->kv_split_begin = ub_header->kv_split_end = 0;
+    if (query_begin == 0 && lane_idx == 0)
+        row_info[num_q_tokens] = 0;
     uint64_t cost = 0;
     uint32_t request_begin = query_begin;
     for (uint32_t query_base = query_begin; query_base < query_end; query_base += 32) {
@@ -45,7 +48,17 @@ __simt_vf__ __launch_bounds__(32) inline void plan_range(
             uint32_t num_blocks[kBlockQ], num_total_blocks = 0, num_max_blocks = 0;
             #pragma unroll
             for (uint32_t query_offset = 0; query_offset < kBlockQ; ++ query_offset) {
-                num_blocks[query_offset] = query_offset < num_q_block_queries ? min(kCapacity, (context_lens[query_idx + query_offset] + kSparseBlockKV - 1) / kSparseBlockKV) : 0;
+                uint32_t blocks = 0;
+                if (query_offset < num_q_block_queries) {
+                    const uint32_t row = query_idx + query_offset, len = context_lens[row];
+                    blocks = min(kCapacity, (len + kSparseBlockKV - 1) / kSparseBlockKV);
+                    uint32_t valid = blocks * kSparseBlockKV;
+                    if (blocks && len % kSparseBlockKV &&
+                        sparse_indices[static_cast<uint64_t>(row) * kCapacity + blocks - 1] == len / kSparseBlockKV)
+                        valid -= kSparseBlockKV - len % kSparseBlockKV;
+                    row_info[row] = valid;
+                }
+                num_blocks[query_offset] = blocks;
                 num_total_blocks += num_blocks[query_offset];
                 num_max_blocks = max(num_max_blocks, num_blocks[query_offset]);
             }
@@ -305,7 +318,7 @@ template <uint32_t kCapacity, uint32_t kSparseBlockKV, uint32_t kPageKV, uint32_
 __simt_vf__ __launch_bounds__(256) inline void build_q_block_interval(
     __ubuf__ volatile uint32_t* ub_workspace, __ubuf__ volatile uint32_t* ub_merge_records, __ubuf__ volatile LocalHeader* ub_header, uint64_t packed_block_counts, uint32_t cost,
     __gm__ int32_t* block_table, __gm__ uint32_t* physical_kv_token_starts, __gm__ uint16_t* mapping, __gm__ uint32_t* kv_splits,
-    uint32_t query_begin, uint32_t core_idx, uint64_t begin_cost, uint64_t end_cost
+    uint32_t query_begin, uint32_t core_idx, uint64_t begin_cost, uint64_t end_cost, __gm__ uint32_t* row_info, uint32_t num_q_tokens
 ) {
     constexpr uint32_t kRowCapacity = kMaxOutputTokens / kSparseBlockKV, kBlocksPerSplitKV = kSplitKV / kSparseBlockKV;
     const uint32_t thread_idx = threadIdx.x, num_q_block_queries = kNumQBlockQueries;
@@ -328,6 +341,13 @@ __simt_vf__ __launch_bounds__(256) inline void build_q_block_interval(
         if (end_cost < cost)
             sorted_union_partition<kNumQBlockQueries>(ub_query_blocks, query_counts, (end_cost * num_input_blocks + cost - 1) / cost, num_input_blocks, query_ends, num_partition_items);
     }
+    // Exactly one interval owns the beginning of a row that spans multiple intervals.
+    if constexpr (!kFullQBlock)
+        if (thread_idx < kNumQBlockQueries && !query_begins[thread_idx] && query_ends[thread_idx] &&
+            query_ends[thread_idx] < query_counts[thread_idx]) {
+            row_info[query_begin + thread_idx] |= kSplitRowFlag;
+            asc_atomic_add(row_info + num_q_tokens, 1u);
+        }
     uint32_t input_begin = 0, input_end = 0;
     #pragma unroll
     for (uint32_t query_idx = 0; query_idx < kBlockQ; ++ query_idx) {
@@ -410,7 +430,7 @@ template <uint32_t kCapacity, uint32_t kSparseBlockKV, uint32_t kPageKV, uint32_
 __aicore__ inline void build_aiv_interval(
     __ubuf__ uint32_t* ub_workspace, __ubuf__ LocalHeader* ub_header, __gm__ QBlockStats* q_block_stats, __gm__ uint64_t* range_costs,
     __gm__ uint32_t* request_indices, __gm__ int32_t* sparse_indices, __gm__ int32_t* block_table, uint64_t block_table_stride, __gm__ uint32_t* physical_kv_token_starts,
-    __gm__ uint16_t* mapping, __gm__ uint32_t* kv_splits, uint32_t num_q_tokens, uint32_t aiv_idx
+    __gm__ uint16_t* mapping, __gm__ uint32_t* kv_splits, uint32_t num_q_tokens, uint32_t aiv_idx, __gm__ uint32_t* row_info
 ) {
     const uint32_t core_idx = aiv_idx / 2, aiv_idx_in_core = aiv_idx % 2;
     constexpr uint32_t kRowCapacity = kMaxOutputTokens / kSparseBlockKV;
@@ -487,7 +507,7 @@ __aicore__ inline void build_aiv_interval(
                 asc_vf_call<build_q_block_interval<kCapacity, kSparseBlockKV, kPageKV, kSplitKV, kNumAICores, kFullQBlock, kNumQBlockQueries>>(
                     cce::dim3(256), ub_q_block_workspace, ub_merge_records, ub_header, packed_block_counts, cost, block_table + static_cast<uint64_t>(query_idx) * block_table_stride,
                     physical_kv_token_starts, mapping, kv_splits, query_idx, core_idx,
-                    cost_begin > cost_prefix ? cost_begin - cost_prefix : 0, min(static_cast<uint64_t>(cost), cost_end - cost_prefix));
+                    cost_begin > cost_prefix ? cost_begin - cost_prefix : 0, min(static_cast<uint64_t>(cost), cost_end - cost_prefix), row_info, num_q_tokens);
             };
             const bool full_q_block = cost_begin <= cost_prefix && cost_prefix + cost <= cost_end;
             if (full_q_block) {
@@ -523,7 +543,7 @@ template <uint32_t kNumMaxSparseBlocks, uint32_t kSparseBlockKV, uint32_t kPageK
 __global__ __mix__(0, 1) void paged_sparse_mqa_prepare_impl(
     __gm__ int32_t* sparse_kv_block_indices, __gm__ uint32_t* context_lens, __gm__ uint32_t* indices, __gm__ int32_t* block_table,
     __gm__ uint32_t* physical_kv_token_starts, __gm__ uint16_t* mapping, __gm__ QBlockStats* q_block_stats,
-    __gm__ uint64_t* range_costs, uint64_t num_q_tokens, uint64_t block_table_stride, __gm__ uint32_t* dst_kv_splits
+    __gm__ uint64_t* range_costs, uint64_t num_q_tokens, uint64_t block_table_stride, __gm__ uint32_t* dst_kv_splits, __gm__ uint32_t* row_info
 ) {
     asc_init();
     constexpr uint32_t kRowCapacity = kMaxOutputTokens / kSparseBlockKV;
@@ -538,12 +558,12 @@ __global__ __mix__(0, 1) void paged_sparse_mqa_prepare_impl(
     const uint32_t query_begin = first < end ? align_q_block_begin(indices, first, num_q_tokens) : first;
     asc_vf_call<plan_range<kNumMaxSparseBlocks, kSparseBlockKV>>(
         cce::dim3(32), context_lens, indices, q_block_stats,
-        range_costs + aiv_idx, query_begin, end, static_cast<uint32_t>(num_q_tokens), ub_header);
+        range_costs + aiv_idx, query_begin, end, static_cast<uint32_t>(num_q_tokens), ub_header, sparse_kv_block_indices, row_info);
     asc_sync_inter_arrive(PIPE_V, 0);
     asc_sync_inter_wait(PIPE_S, 0);
     build_aiv_interval<kNumMaxSparseBlocks, kSparseBlockKV, kPageKV, kSplitKV, kNumAIVs / 2>(
         ub_workspace, ub_header, q_block_stats, range_costs, indices, sparse_kv_block_indices, block_table, block_table_stride, physical_kv_token_starts,
-        mapping, dst_kv_splits, static_cast<uint32_t>(num_q_tokens), aiv_idx);
+        mapping, dst_kv_splits, static_cast<uint32_t>(num_q_tokens), aiv_idx, row_info);
 }
 
 } // namespace deep_gemm::paged_sparse_mqa_logits_metadata

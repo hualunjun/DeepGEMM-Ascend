@@ -1,0 +1,1263 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>DeepInfer 融合算子性能汇总</title><style>
+:root{color-scheme:light;--ink:#182e35;--muted:#52666d;--line:#cbd8db;--teal:#125e60;--pale:#edf5f4}
+*{box-sizing:border-box} html{scroll-behavior:smooth} body{margin:0;background:#f4f7f6;color:var(--ink);font:16px/1.75 system-ui,"Microsoft YaHei",sans-serif}
+main{max-width:1350px;margin:auto;background:white;padding:clamp(20px,4vw,60px)}h1,h2{line-height:1.3;letter-spacing:-.02em} h1{font-size:clamp(1.8rem,3.2vw,2.8rem);margin:0;padding:0 0 20px;border-bottom:4px solid var(--teal)}h2{font-size:1.5rem;margin:0 0 16px}section{border-top:1px solid var(--line);padding-top:26px;margin-top:35px}p{margin:13px 0 18px}a{color:#075d71;text-underline-offset:3px}nav{display:flex;flex-wrap:wrap;gap:6px 20px;font-size:.92rem;margin:20px 0;padding:12px 16px;background:var(--pale);border-left:3px solid var(--teal)}strong{color:#074d51}code{overflow-wrap:anywhere;font-size:.88em;background:#f2f5f4;padding:.08em .24em}table{width:100%;border-collapse:collapse;font-size:.91rem;font-variant-numeric:tabular-nums}th,td{padding:9px 10px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}thead th{background:#164e52;color:white;font-weight:600;white-space:nowrap}tbody th{font-weight:600;min-width:7em}tbody tr:nth-child(even){background:#f3f7f6}.num{text-align:right;white-space:nowrap}.table-wrap{overflow:auto;margin:13px 0 18px}.num strong{font-weight:700}h2{scroll-margin-top:15px}p{overflow-wrap:anywhere}.num{letter-spacing:-.01em}
+@media(max-width:650px){body{font-size:15px}main{padding:20px 14px}th,td{padding:7px}nav{gap:5px 12px}}
+@media print{@page{size:A4 landscape;margin:12mm}main{max-width:none;padding:0}body{background:white;font:10pt/1.4 sans-serif}nav{display:none}.table-wrap{overflow:visible}table{font-size:8pt}thead{display:table-header-group}tr,h2{break-inside:avoid}h2{break-after:avoid}a{color:inherit}section{margin-top:16px}th,td{padding:4px}*{print-color-adjust:exact}}
+pre{overflow:auto;background:#172f37;padding:16px;color:white;border-radius:6px}pre code{background:none}
+tbody th{min-width:8em}td{min-width:5em}tr:hover{background:#e1f3f0}h3{margin-top:26px}
+code{white-space:normal}pre code{white-space:pre}.table-wrap{border:1px solid #cedcda;border-radius:7px}
+thead th{padding-top:12px;padding-bottom:12px}main>p:nth-child(2){color:#486568}main>p:nth-child(3){font-size:1.09rem}
+@media print{table{font-size:8pt}td,th{min-width:0;padding:3px}.table-wrap{border:none}tr{break-inside:avoid}}
+.pf table{font-size:.86rem}.pf th,.pf td{min-width:0;vertical-align:middle;padding:9px 8px}.pf th:not(:first-child){text-align:right}.pf tbody th{line-height:1.45}.pf td span{font-size:.9em;color:#48656a}.pf .num{font-variant-numeric:tabular-nums}.pf .num strong{color:#075950}.pf .pf-main td:nth-child(3),.pf .pf-layer td:nth-child(3),.pf .table-wrap:not(.pf-main):not(.pf-layer) tbody td:nth-child(4){background:#e6f2f0}.pf .pf-main td:last-child,.pf .pf-layer td:last-child{background:#d9f1e8}
+@media screen{.pf tr>:first-child{position:sticky;left:0;background:inherit;box-shadow:1px 0 var(--line);max-width:13em}.pf thead tr>:first-child{background:#164e52}.pf tbody tr:nth-child(odd){background:white}.pf tbody tr:hover{background:#e1f3f0}}
+@media print{.pf table{font-size:7.5pt}.pf th,.pf td{padding:3px 4px}.pf h3{break-after:avoid}}
+.d1 .table-wrap{border-color:#bfd6d6}.d1 th,.d1 td{vertical-align:middle;line-height:1.55;min-width:0;padding:9px 7px}.d1 thead th:not(:first-child){text-align:right}.d1 td span{font-size:.9em;color:#3f6266}.d1 .savings{background:#e2f4ec;color:#065849;font-weight:650}.d1 .slower{color:#a4311c}.d1 th[scope=row]{min-width:9em;max-width:13em}.d1 td:nth-child(2){font-weight:600}
+@media screen{.d1 table{font-size:.86rem}.d1 tr>:first-child{position:sticky;left:0;background:inherit;box-shadow:1px 0 var(--line)}.d1 tbody tr:nth-child(odd){background:white}.d1 thead tr>:first-child{background:#164e52}}
+@media print{.d1 table{font-size:7.4pt}.d1 th,.d1 td{padding:3px}.d1 h3{break-after:avoid}}
+</style></head><body><main>
+
+
+<header><h1>DeepInfer 融合算子性能汇总</h1></header>
+<p>2026-12-15 · Ascend 950DT · Decode 96 与 Prefill 4096</p>
+<p><strong>Decode 96</strong>　200 机器的 D1 工作簿将 W32、索引 Q-B 和压缩器双投影分别计时。主路径共 <strong>63 次计算、152 个设备任务</strong>，累计 <strong>1631.448 µs</strong>。MegaMHC 与 MegaGate 的 40 对调用累计 796.677 µs，占所选任务时长的 48.8%。</p>
+<p><strong>Prefill 4096</strong>　新采样把索引 Q-B 从主 Q 中拆出，Index Q/W 现场四项为 <strong>121.081 µs</strong>。压缩器不再共享 W1056，六项合计 <strong>154.266 µs</strong>。分开列出两段的 MQA，每层同输入加速分别为 <strong>2.258×</strong> 和 <strong>2.602×</strong>。</p>
+<p><a href="../benchmarks/deepinfer_fusion_summary_20261215.csv">现场与融合对照 CSV</a> · <a href="../benchmarks/deepinfer_onelinear_split_20261214.zip">逐任务、复算脚本及同卡采样</a> · <a href="DeepInfer算子CV优化.html">C/V 仿真和优化过程</a></p>
+<nav aria-label="报告目录"><a href="#decode-d1">Decode 96 · D1 次数与分项</a> <a href="#prefill-counts">Prefill 4096 · 次数与分项</a> <a href="#prefill-main">主路径性能</a> <a href="#prefill-mqa-layer">MQA+TopK 整层性能</a> <a href="#section-1">两个场景的主要结果</a> <a href="#section-2">Decode 96 · 分页 MQA 与分页稀疏 MQA</a> <a href="#section-3">Prefill 4096 · 稠密 MQA 与 TopK</a> <a href="#section-4">Prefill 紧凑段 · Sparse MQA 与 TopK</a> <a href="#section-5">Index Prolog QW 与 Index Prolog K</a> <a href="#section-6">MegaCompressor</a> <a href="#section-7">MegaMHC + MegaGate</a> <a href="#section-8">现场累计与数据复核</a></nav>
+<section class="d1" aria-labelledby="decode-d1"><h2 id="decode-d1">Decode 96 · D1 实际计算次数与小算子耗时</h2>
+<p><strong>Decode 96 现场</strong>　<code>a5_16_200:/home/l00833134/00Agent/DeepInfer/data/kernel_details_linear_split-D1.xlsx</code>，工作表 <code>kernel_details_linear_split</code>。第 2–651 行共 650 个任务，设备 0 上共有 6 条流。主路径选取流 26 的 152 个任务。第 44 行的 Concat 输出为 96×1024，第 46 行的 Cast 处理 96×32，第 60 行的尺度转置首维为 3072，符合 96 行、32 头。</p>
+<p><a href="../benchmarks/deepinfer_decode96_d1_20261215.xlsx">Decode 分项 Excel</a> · <a href="../benchmarks/deepinfer_decode96_d1_calls_20261215.csv">63 次调用与行号 CSV</a> · <a href="../benchmarks/deepinfer_decode96_d1_20261215.zip">D1 逐任务记录和复算脚本</a> · <a href="../benchmarks/deepinfer_fusion_summary_20261215.csv">两场景对照 CSV</a></p>
+<p><strong>统计口径</strong>　次数为 D1 中对应的小算子链出现次数。各列使用 msprof 的 <code>Task Duration(us)</code>，按原始精度保留至 0.001 µs。先将每次调用的任务耗时相加，再取中位数。小算子列分别取中位数，两者可能有差异。融合后沿用原报告的独立板测，本次未重新上板。<strong>性能增益 = 融合前 − 融合后</strong>，单位为 µs。负值表示独立融合耗时更长。差值未乘次数，不能直接换算整模收益。</p>
+<p><strong>成对数值的顺序</strong>　分页 MQA 和分页稀疏 MQA 依次为 <strong>16×6 / 96×1</strong>。MegaCompressor 每行依次为 <strong>FP4 / FP8</strong>，两行共用 3 次 C2 调用。D1 第 587、588 行的 16×5 和 80 行属于后续草稿阶段。分页任务未保存完整的请求分组、页表、有效 KV 长度和候选列表，板测两档仅作对照。</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Decode 96 · D1 实际计算次数与小算子耗时"><table><thead><tr>
+<th scope="col">融合算子</th>
+<th scope="col">次数</th>
+<th scope="col">小算子 1</th>
+<th scope="col">小算子 2</th>
+<th scope="col">小算子 3</th>
+<th scope="col">小算子 4</th>
+<th scope="col">小算子 5</th>
+<th scope="col">小算子 6</th>
+<th scope="col">融合前</th>
+<th scope="col">融合后</th>
+<th scope="col">性能增益（µs）</th>
+</tr></thead><tbody>
+<tr><th scope="row">IndexPrologQW<br>W32 无 Cast</th>
+<td class="num">5</td>
+<td class="num"><span>W32</span><br>5.787</td>
+<td class="num"><span>Q-B</span><br>5.707</td>
+<td class="num"><span>RoPE+MXFP4</span><br>6.644</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">18.079</td>
+<td class="num">9.579</td>
+<td class="num savings">8.500</td>
+</tr>
+<tr><th scope="row">IndexPrologQW<br>W32 含 Cast</th>
+<td class="num">3</td>
+<td class="num"><span>W32</span><br>5.539</td>
+<td class="num"><span>Cast</span><br>1.679</td>
+<td class="num"><span>Q-B</span><br>5.904</td>
+<td class="num"><span>RoPE+MXFP4</span><br>6.595</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">20.354</td>
+<td class="num">9.579</td>
+<td class="num savings">10.775</td>
+</tr>
+<tr><th scope="row">IndexPrologK<br>页64</th>
+<td class="num">3</td>
+<td class="num"><span>K 投影</span><br>3.525</td>
+<td class="num"><span>K 变换写入</span><br>5.351</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">8.861</td>
+<td class="num">6.109</td>
+<td class="num savings">2.752</td>
+</tr>
+<tr><th scope="row">IndexPrologK<br>页128</th>
+<td class="num">1</td>
+<td class="num"><span>K 投影</span><br>3.669</td>
+<td class="num"><span>K 变换写入</span><br>6.189</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">9.858</td>
+<td class="num">5.838</td>
+<td class="num savings">4.020</td>
+</tr>
+<tr><th scope="row">Paged MQA+TopK<br>直接链</th>
+<td class="num">3</td>
+<td class="num"><span>Logits</span><br>47.459</td>
+<td class="num"><span>Token TopK</span><br>16.909</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">64.089</td>
+<td class="num">43.987 / 102.003</td>
+<td class="num savings">20.102 / <strong class="slower">-37.914</strong></td>
+</tr>
+<tr><th scope="row">Paged Sparse MQA+TopK<br>FIRST</th>
+<td class="num">1</td>
+<td class="num"><span>Logits</span><br>63.699</td>
+<td class="num"><span>Token TopK</span><br>15.713</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">79.412</td>
+<td class="num">61.775 / 103.894</td>
+<td class="num savings">17.637 / <strong class="slower">-24.482</strong></td>
+</tr>
+<tr><th scope="row">Paged Sparse MQA+TopK<br>REUSE</th>
+<td class="num">3</td>
+<td class="num"><span>Logits</span><br>29.142</td>
+<td class="num"><span>Token TopK</span><br>14.007</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">43.149</td>
+<td class="num">34.112 / 40.703</td>
+<td class="num savings">9.037 / 2.446</td>
+</tr>
+<tr><th scope="row">Paged MQA 候选源<br>块与 token 双输出</th>
+<td class="num">1</td>
+<td class="num"><span>Logits</span><br>79.521</td>
+<td class="num"><span>块最大值1</span><br>4.385</td>
+<td class="num"><span>块最大值2</span><br>8.597</td>
+<td class="num"><span>块 TopK</span><br>22.755</td>
+<td class="num"><span>Token TopK</span><br>19.262</td>
+<td class="num">—</td>
+<td class="num">134.520</td>
+<td class="num">—</td>
+<td class="num savings">—</td>
+</tr>
+<tr><th scope="row">MegaCompressor<br>C2 · 16×6</th>
+<td class="num">3</td>
+<td class="num"><span>投影1</span><br>10.000</td>
+<td class="num"><span>投影2</span><br>8.946</td>
+<td class="num"><span>Concat</span><br>3.960</td>
+<td class="num"><span>C2 压缩</span><br>6.786</td>
+<td class="num"><span>Ring</span><br>3.692</td>
+<td class="num"><span>变换写入</span><br>4.663</td>
+<td class="num">38.217</td>
+<td class="num">19.946 / 18.786</td>
+<td class="num savings">18.271 / 19.431</td>
+</tr>
+<tr><th scope="row">MegaCompressor<br>C2 · 96×1</th>
+<td class="num">3</td>
+<td class="num"><span>投影1</span><br>10.000</td>
+<td class="num"><span>投影2</span><br>8.946</td>
+<td class="num"><span>Concat</span><br>3.960</td>
+<td class="num"><span>C2 压缩</span><br>6.786</td>
+<td class="num"><span>Ring</span><br>3.692</td>
+<td class="num"><span>变换写入</span><br>4.663</td>
+<td class="num">38.217</td>
+<td class="num">18.374 / 18.043</td>
+<td class="num savings">19.843 / 20.174</td>
+</tr>
+<tr><th scope="row">MegaMHC+MegaGate<br>384 专家</th>
+<td class="num">40</td>
+<td class="num"><span>mHC</span><br>11.2245</td>
+<td class="num"><span>Gate</span><br>8.7135</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">19.9735</td>
+<td class="num">15.045</td>
+<td class="num savings">4.9285</td>
+</tr>
+</tbody></table></div>
+<p><strong>分页结果</strong>　与 D1 相比，16×6 的稠密直接链和稀疏 FIRST 分别少 20.102、17.637 µs。96×1 分别多 37.914、24.482 µs。REUSE 在两种分组下都低于 D1。</p>
+<p><strong>调用边界</strong>　IndexPrologQW 有 5 次无 Cast、3 次含 Cast。融合核返回 FP32 权重，含 Cast 的现场链另做 FP32→BF16 转换，逐次去除 Cast 后中位数为 <strong>18.675 µs</strong>。候选源需要同时产出块和 token 索引，缺少对应的双输出板测，增益留空。非分页 MQA 和非分页 Sparse MQA 在 D1 均为 0 次。</p>
+<h3>分页准备与后处理 · 另计</h3>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Decode 96 分页准备与后处理"><table><thead><tr>
+<th scope="col">路径</th>
+<th scope="col">候选初始化</th>
+<th scope="col">分页元数据</th>
+<th scope="col">尺度转置</th>
+<th scope="col">候选长度</th>
+<th scope="col">稀疏准备</th>
+<th scope="col">索引还原</th>
+<th scope="col">物理槽转换</th>
+</tr></thead><tbody>
+<tr><th scope="row">直接链</th>
+<td class="num">—</td>
+<td class="num">3.501</td>
+<td class="num">2.917</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">5.747</td>
+</tr>
+<tr><th scope="row">块与 token 双输出</th>
+<td class="num">5.388</td>
+<td class="num">3.578</td>
+<td class="num">2.829</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">5.339</td>
+</tr>
+<tr><th scope="row">FIRST</th>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">8.834</td>
+<td class="num">36.192</td>
+<td class="num">4.709</td>
+<td class="num">4.448</td>
+</tr>
+<tr><th scope="row">REUSE</th>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">3.802</td>
+<td class="num">4.538</td>
+</tr>
+</tbody></table></div>
+<p>上述准备和后处理耗时均未计入主路径。分页元数据只在第 59、310 行各出现一次，不能按直接链调用次数重复计入。D1 的 21 项辅助任务实计 <strong>124.941 µs</strong>。另有第 298、305 行的单投影和缓存变换，按顺序推定为压缩比 1 的路径，分别为 10.246 和 6.052 µs。未将其并入 C2。</p>
+<p>D1 原文件 SHA-256 为 <code>cfb625c9c9983647b29d27a4a11bc39de0d5bf9dbe7b1789a7a5f9b209a3604b</code>。解压复算包后运行 <code>python measure_decode_d1.py</code> 可从 175 条记录复核。指定工作簿路径后可重新核对源行、符号、任务 ID 和时间顺序。</p>
+</section>
+<section class="pf" aria-labelledby="prefill-counts"><h2 id="prefill-counts">Prefill 4096 · 实际计算次数与小算子耗时</h2>
+<p><strong>每段 4096 token</strong> 有 <strong>126 次主路径计算</strong>，对应 <strong>270 个小算子任务</strong>。200 机器的两段采样合计 252 次、540 个任务。每组现场小算子按一次计算统计，稠密 MQA 按 Q=128 块计。原始记录只包含这些拆分调用，融合耗时取自独立板测，无法据此确认整模中融合核的发射次数。</p>
+<p><a href="../benchmarks/deepinfer_prefill4096_20261214.xlsx">Excel 分算子明细</a> · <a href="../benchmarks/deepinfer_prefill4096_summary_20261214.csv">分列汇总 CSV</a> · <a href="../benchmarks/deepinfer_prefill4096_calls_20261214.csv">312 次调用与原始行号 CSV</a></p>
+<p>表中耗时均为 msprof 的 Duration，单位为 µs。小算子按发射顺序分列，每列独立取中位数。<strong>融合前</strong>取 DeepInfer 同一次调用中各项耗时之和的中位数，<strong>融合后</strong>取独立板测中位数。两段使用相同形状时合并取样，KV 不同的路径分行展示。</p>
+<p><strong>性能增益 = 融合前耗时 − 融合后耗时</strong>。正值表示节省的时间，负值表示增加的时间。按本行的单次或整层耗时计算，未乘调用次数。现场与独立板测的差值仅供参考。</p>
+<h3 id="prefill-main">Prefill 4096 主路径性能</h3>
+<div class="table-wrap pf-main" role="region" tabindex="0" aria-label="Prefill 4096 主路径性能"><table><thead><tr><th scope="col">融合算子</th><th scope="col">每段次数</th><th scope="col">两段总次数</th><th scope="col">小算子 1</th><th scope="col">小算子 2</th><th scope="col">小算子 3</th><th scope="col">小算子 4</th><th scope="col">小算子 5</th><th scope="col">小算子 6</th><th scope="col">融合前</th><th scope="col">融合后</th><th scope="col">性能增益（µs）</th></tr></thead><tbody>
+<tr><th scope="row">IndexPrologQW</th><td class="num">3</td><td class="num">6</td><td class="num"><span>W32</span><br>19.3245</td><td class="num"><span>Cast</span><br>4.644</td><td class="num"><span>Q-B</span><br>54.9555</td><td class="num"><span>RoPE</span><br>42.9705</td><td class="num">—</td><td class="num">—</td><td class="num">121.081</td><td class="num">67.062</td><td class="num"><strong>54.019</strong></td></tr>
+<tr><th scope="row">IndexPrologK 页64</th><td class="num">3</td><td class="num">6</td><td class="num"><span>投影</span><br>4.979</td><td class="num"><span>变换写入</span><br>9.165</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">14.085</td><td class="num">12.762</td><td class="num"><strong>1.323</strong></td></tr>
+<tr><th scope="row">IndexPrologK 页128</th><td class="num">1</td><td class="num">2</td><td class="num"><span>投影</span><br>6.4915</td><td class="num"><span>变换写入</span><br>14.409</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">20.9005</td><td class="num">17.976</td><td class="num"><strong>2.9245</strong></td></tr>
+<tr><th scope="row">MQA+TopK<br>KV=2048</th><td class="num">第一段96</td><td class="num">96</td><td class="num"><span>Logits</span><br>11.000</td><td class="num"><span>TopK</span><br>6.6645</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">17.5135</td><td class="num">7.4405</td><td class="num"><strong>10.073</strong></td></tr>
+<tr><th scope="row">MQA+TopK<br>KV=4096</th><td class="num">第二段96</td><td class="num">96</td><td class="num"><span>Logits</span><br>21.413</td><td class="num"><span>TopK</span><br>7.2725</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">28.630</td><td class="num">10.208</td><td class="num"><strong>18.422</strong></td></tr>
+<tr><th scope="row">MegaCompressor</th><td class="num">3</td><td class="num">6</td><td class="num"><span>投影1</span><br>55.3985</td><td class="num"><span>投影2</span><br>54.542</td><td class="num"><span>Concat</span><br>14.366</td><td class="num"><span>压缩</span><br>18.120</td><td class="num"><span>Ring</span><br>3.297</td><td class="num"><span>变换写入</span><br>8.630</td><td class="num">154.266</td><td class="num">120.7525 / 118.741</td><td class="num"><strong>33.5135 / 35.525</strong></td></tr>
+<tr><th scope="row">MegaMHC+MegaGate</th><td class="num">20</td><td class="num">40</td><td class="num"><span>MHC</span><br>155.107</td><td class="num"><span>Gate</span><br>56.878</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">211.9515</td><td class="num">207.199</td><td class="num"><strong>4.7525</strong></td></tr>
+</tbody></table></div>
+<p>每段为 4096 token。MQA+TopK 按 Q=128 分块，第一段只出现 KV=2048，第二段只出现 KV=4096。IndexPrologK 页 64 和页 128 分别处理 2048 行和 4096 行。IndexPrologQW 的 RoPE 项含 MXFP4 变换，融合前含 Cast，融合后返回 FP32 权重。</p>
+<p>MegaCompressor 的融合后耗时和性能增益依次对应 FP4、FP8，两种格式共用 6 次现场记录。变换写入包含归一化、旋转和缓存写入。Paged MQA+TopK 和 Paged Sparse MQA+TopK 在两段均为 0 次，FIRST 和 REUSE 均未出现。</p>
+<h3 id="prefill-mqa-layer">MQA+TopK 整层性能</h3>
+<div class="table-wrap pf-layer" role="region" tabindex="0" aria-label="MQA+TopK 整层性能"><table><thead><tr><th scope="col">KV</th><th scope="col">层数</th><th scope="col">每层计算次数</th><th scope="col">Logits</th><th scope="col">TopK</th><th scope="col">融合前</th><th scope="col">融合核</th><th scope="col">拼接与补位</th><th scope="col">融合后</th><th scope="col">性能增益（µs）</th></tr></thead><tbody>
+<tr><th scope="row">2048</th><td class="num">3</td><td class="num">32</td><td class="num">345.997</td><td class="num">207.592</td><td class="num">553.595</td><td class="num">219.759</td><td class="num">16.4505</td><td class="num">236.6825</td><td class="num"><strong>316.9125</strong></td></tr>
+<tr><th scope="row">4096</th><td class="num">3</td><td class="num">32</td><td class="num">684.432</td><td class="num">234.601</td><td class="num">919.786</td><td class="num">325.5935</td><td class="num">16.1995</td><td class="num">341.8245</td><td class="num"><strong>577.9615</strong></td></tr>
+</tbody></table></div>
+<p>每段 3 层，每层 32 块，两段共 6 层、192 块。主路径表的单块融合耗时取自 4 号卡，每档 10 轮共 320 个融合核。整层表的融合后耗时包含拼接与补位，按每轮 32 个融合核加 Concat、Equal、MaskedFill 后取中位数。</p>
+<h3>紧凑段 · 单独统计的 60 次计算</h3>
+<div class="table-wrap" role="region" tabindex="0" aria-label="紧凑段的实际次数和分项中位数"><table><thead><tr><th scope="col">算子与规模</th><th scope="col">第一段</th><th scope="col">第二段</th><th scope="col">总次数</th><th scope="col">小算子 1</th><th scope="col">小算子 2</th><th scope="col">小算子 3</th><th scope="col">小算子 4</th><th scope="col">小算子 5</th><th scope="col">现场合计</th><th scope="col">独立融合</th><th scope="col">性能增益（µs）</th><th scope="col">另计还原</th></tr></thead><tbody>
+<tr><th scope="row">Sparse MQA + TopK<br>Q=1 · 来源 KV=4096</th><td class="num">4</td><td class="num">0</td><td class="num"><strong>4</strong></td><td class="num"><span>Logits</span><br>7.329</td><td class="num"><span>Token TopK</span><br>3.0875</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">10.4165</td><td class="num"><strong>7.3555</strong></td><td class="num"><strong>3.061</strong></td><td class="num">2.4485</td></tr>
+<tr><th scope="row">Sparse MQA + TopK<br>Q=1 · 来源 KV=8192</th><td class="num">0</td><td class="num">4</td><td class="num"><strong>4</strong></td><td class="num"><span>Logits</span><br>12.251</td><td class="num"><span>Token TopK</span><br>5.877</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">18.170</td><td class="num"><strong>12.1345</strong></td><td class="num"><strong>6.0355</strong></td><td class="num">2.0385</td></tr>
+<tr><th scope="row">IndexPrologQW<br>Q=1</th><td class="num">5</td><td class="num">5</td><td class="num"><strong>10</strong></td><td class="num"><span>W32 投影</span><br>3.7975</td><td class="num"><span>索引 Q-B</span><br>4.864</td><td class="num"><span>RoPE+MXFP4</span><br>7.465</td><td class="num">—</td><td class="num">—</td><td class="num">16.140</td><td class="num"><strong>6.328</strong></td><td class="num"><strong>9.812</strong></td><td class="num">—</td></tr>
+<tr><th scope="row">MegaMHC + MegaGate<br>行块 16</th><td class="num">20</td><td class="num">20</td><td class="num"><strong>40</strong></td><td class="num"><span>mHC</span><br>8.738</td><td class="num"><span>Gate</span><br>5.3565</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">14.1235</td><td class="num">—</td><td class="num">—</td><td class="num">—</td></tr>
+<tr><th scope="row">MQA 候选源<br>Q=1 · 来源 KV=4096</th><td class="num">1</td><td class="num">0</td><td class="num"><strong>1</strong></td><td class="num"><span>Logits</span><br>6.015</td><td class="num"><span>块最大值 1</span><br>3.610</td><td class="num"><span>块最大值 2</span><br>2.737</td><td class="num"><span>块 TopK</span><br>2.674</td><td class="num"><span>Token TopK</span><br>3.802</td><td class="num">18.838</td><td class="num">—</td><td class="num">—</td><td class="num">—</td></tr>
+<tr><th scope="row">MQA 候选源<br>Q=1 · 来源 KV=8192</th><td class="num">0</td><td class="num">1</td><td class="num"><strong>1</strong></td><td class="num"><span>Logits</span><br>9.630</td><td class="num"><span>块最大值 1</span><br>3.675</td><td class="num"><span>块最大值 2</span><br>4.023</td><td class="num"><span>块 TopK</span><br>2.670</td><td class="num"><span>Token TopK</span><br>7.523</td><td class="num">27.521</td><td class="num">—</td><td class="num">—</td><td class="num">—</td></tr>
+</tbody></table></div>
+<p>紧凑段每段还有 30 次计算。Sparse MQA 的 8 个索引还原任务单列。候选源还要输出候选块，无法直接替换为只返回 token 索引的融合核。行块 16 的 mHC 与 Gate 暂无对应融合计时。全部逐次明细覆盖 684 个互不重复的设备任务。</p>
+</section>
+<section aria-labelledby="section-1"><h2 id="section-1">两个场景的主要结果</h2>
+<p><strong>现场数据</strong>　Prefill 使用 <code>a5_16_200:/home/l00833134/00Agent/DeepInfer/data/onelinear_split_kernel_details.csv</code>。文件含 2,352 个设备任务，全部位于 device 0、stream 61。按发射序列分为两段，每段 1,176 项。CSV 第 1 行为表头，两段分别位于第 2–1177 行和第 1178–2353 行。</p>
+<p><strong>Decode 96</strong>　使用 200 机器的 <code>kernel_details_linear_split-D1.xlsx</code>。Q/W 和压缩器投影已拆分，归属互不重叠。分页直接链与候选源分开计时。独立融合对照的板测批次与上版相同。</p>
+<p>只统计 msprof 的 <code>Duration(us)</code> 或 <code>Task Duration(us)</code>，单位均为 µs。同一次调用先求和，再跨调用取中位数。各小算子的中位数独立计算。<strong>现场 / 融合</strong> 只比较不同运行的耗时量级。<strong>同输入加速</strong> 取独立板测的同输入串联与融合之比。没有用独立拆分链代替 DeepInfer 的现场小算子。</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="两个场景的主要结果"><table><thead><tr>
+<th scope="col">算子</th>
+<th scope="col">Decode 96 · D1 现场 → 融合</th>
+<th scope="col">Decode 性能增益（µs）</th>
+<th scope="col">Prefill 4096 · 现场 → 融合</th>
+<th scope="col">Prefill 性能增益（µs）</th>
+<th scope="col">Prefill 每段计算次数</th>
+<th scope="col">对照说明</th>
+</tr></thead><tbody>
+<tr><th scope="row">Index Prolog QW</th>
+<td>无 Cast 18.079、含 Cast 20.354 → <strong>9.579</strong></td>
+<td>无 Cast 8.500，含 Cast 10.775</td>
+<td>121.081 → <strong>67.062</strong></td>
+<td><strong>54.019</strong></td>
+<td>3 次，另有紧凑段 5 次</td>
+<td>两场景均拆出 W32 和索引 Q-B。融合 W 为 FP32，D1 有 3 次 BF16 Cast</td>
+</tr>
+<tr><th scope="row">Index Prolog K</th>
+<td>页 64 为 8.861 → <strong>6.109</strong>，页 128 为 9.858 → <strong>5.838</strong></td>
+<td>页64 2.752，页128 4.020</td>
+<td>页 64 为 14.085 → <strong>12.762</strong>，页 128 为 20.9005 → <strong>17.976</strong></td>
+<td><strong>页64 1.323 / 页128 2.9245</strong></td>
+<td>4 次，页 64 有 3 次，页 128 有 1 次</td>
+<td>Decode 两档均为 96 行，Prefill 为 2048、4096 行</td>
+</tr>
+<tr><th scope="row">MQA Logits + TopK</th>
+<td>走分页路径</td>
+<td>—</td>
+<td>KV=2048 为 553.595 → <strong>236.6825</strong>，KV=4096 为 919.786 → <strong>341.8245</strong></td>
+<td><strong>KV=2048 316.9125 / KV=4096 577.9615</strong></td>
+<td>3 层，共 96 块，另有候选源 1 次</td>
+<td>每层 32 块，同卡复测含拼接和补位</td>
+</tr>
+<tr><th scope="row">Sparse MQA Logits + TopK</th>
+<td>走分页稀疏路径</td>
+<td>—</td>
+<td>第一段 10.4165 → <strong>7.3555</strong>，第二段 18.170 → <strong>12.1345</strong></td>
+<td><strong>第一段 3.061 / 第二段 6.0355</strong></td>
+<td>紧凑段 4 次</td>
+<td>每段 4 次 Q=1 紧凑调用，不算入 4K 主路径</td>
+</tr>
+<tr><th scope="row">Paged MQA Logits + TopK</th>
+<td>直接链 64.089 → <strong>43.987 / 102.003</strong>，候选源 134.520 暂无对应板测</td>
+<td>直接链 20.102 / -37.914</td>
+<td>走非分页路径</td>
+<td>—</td>
+<td>0 次</td>
+<td>按 16×6、96×1 列出，独立 KV=32768</td>
+</tr>
+<tr><th scope="row">Paged Sparse MQA Logits + TopK</th>
+<td>FIRST 79.412 → <strong>61.775 / 103.894</strong>，REUSE 43.149 → <strong>34.112 / 40.703</strong></td>
+<td>FIRST 17.637 / -24.482，REUSE 9.037 / 2.446</td>
+<td>走非分页稀疏路径</td>
+<td>—</td>
+<td>0 次</td>
+<td>按 16×6、96×1 列出，独立 KV=65536</td>
+</tr>
+<tr><th scope="row">MegaCompressor</th>
+<td>38.217 → 16×6 <strong>19.946 / 18.786</strong>，96×1 <strong>18.374 / 18.043</strong></td>
+<td>16×6 18.271 / 19.431，96×1 19.843 / 20.174</td>
+<td>154.266 → <strong>120.7525 / 118.741</strong></td>
+<td><strong>FP4 33.5135 / FP8 35.525</strong></td>
+<td>3 次</td>
+<td>依次为 FP4、FP8。两场景的 C2 均包含独立双投影和拼接</td>
+</tr>
+<tr><th scope="row">MegaMHC + MegaGate</th>
+<td>19.9735 → <strong>15.045</strong></td>
+<td>4.9285</td>
+<td>211.9515 → <strong>207.199</strong></td>
+<td><strong>4.7525</strong></td>
+<td>20 次，另有紧凑段 20 次</td>
+<td>Prefill 有 40 对全量 mHC 和 Gate，同输入串联为 209.473</td>
+</tr>
+</tbody></table></div>
+<p>压缩器按 FP4、FP8 顺序列出。各档使用最近一批数据。分页按 16 个请求各 6 行、96 个请求各 1 行列出。</p>
+</section>
+<section aria-labelledby="section-2"><h2 id="section-2">Decode 96 · 分页 MQA 与分页稀疏 MQA</h2>
+<p><strong>Paged Sparse MQA + TopK</strong>　在 D1 共 4 次。第 367 行 FIRST 读取分页 KV 并生成紧凑快照，第 418、469、520 行 REUSE 使用快照计算新查询。4 次 Logits 与 token TopK 累计 <strong>206.602 µs</strong>。首次调用前另有候选长度计算 8.834、稀疏元数据准备 36.192 µs。索引还原和槽位转换另计。<a href="../benchmarks/deepinfer_decode96_d1_calls_20261215.csv">D1 逐次明细</a></p>
+<p>独立测量使用 FP4、32 头、头维 128、K=512，按索引升序返回。分页稀疏路径的原始页长为 128，页步长按现场 FIRST 内核的模板参数设为 114048 字节。每行 2048 个候选块，每块 8 个位置。分页稠密直接链使用页长 64。16×6 代表 16 个请求，每个请求 6 个查询共享页表。96×1 代表 96 个独立请求。两种排列各有 96 行查询。现场未保存完整页表、KV 有效长度或候选列表，复测使用合成数据。</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Decode 96 · 分页 MQA 与分页稀疏 MQA"><table><thead><tr>
+<th scope="col">独立路径</th>
+<th scope="col">现场合计</th>
+<th scope="col">实测 Logits</th>
+<th scope="col">实测 TopK</th>
+<th scope="col">同输入串联</th>
+<th scope="col">同输入融合</th>
+<th scope="col">串联 / 融合</th>
+<th scope="col">融合更快轮数</th>
+</tr></thead><tbody>
+<tr><th scope="row">分页稀疏 FIRST · 16×6</th>
+<td class="num">79.412</td>
+<td class="num">52.479</td>
+<td class="num">13.258</td>
+<td class="num">65.861</td>
+<td class="num"><strong>61.775</strong></td>
+<td class="num">1.066×</td>
+<td class="num">20/20</td>
+</tr>
+<tr><th scope="row">分页稀疏 REUSE · 16×6</th>
+<td class="num">43.149</td>
+<td class="num">25.691</td>
+<td class="num">12.948</td>
+<td class="num">38.626</td>
+<td class="num"><strong>34.112</strong></td>
+<td class="num">1.132×</td>
+<td class="num">20/20</td>
+</tr>
+<tr><th scope="row">分页稀疏 FIRST · 96×1</th>
+<td class="num">79.412</td>
+<td class="num">99.344</td>
+<td class="num">15.666</td>
+<td class="num">114.773</td>
+<td class="num"><strong>103.894</strong></td>
+<td class="num">1.105×</td>
+<td class="num">20/20</td>
+</tr>
+<tr><th scope="row">分页稀疏 REUSE · 96×1</th>
+<td class="num">43.149</td>
+<td class="num">38.463</td>
+<td class="num">13.118</td>
+<td class="num">51.475</td>
+<td class="num"><strong>40.703</strong></td>
+<td class="num">1.265×</td>
+<td class="num">20/20</td>
+</tr>
+<tr><th scope="row">分页稠密 · 16×6</th>
+<td class="num">64.089</td>
+<td class="num">36.518</td>
+<td class="num">14.720</td>
+<td class="num">51.431</td>
+<td class="num"><strong>43.987</strong></td>
+<td class="num">1.169×</td>
+<td class="num">20/20</td>
+</tr>
+<tr><th scope="row">分页稠密 · 96×1</th>
+<td class="num">64.089</td>
+<td class="num">111.544</td>
+<td class="num">14.791</td>
+<td class="num">126.412</td>
+<td class="num"><strong>102.003</strong></td>
+<td class="num">1.239×</td>
+<td class="num">20/20</td>
+</tr>
+</tbody></table></div>
+<p>同一输入下，16×6 的 FIRST、REUSE 每次分别节省 <strong>4.086、4.514</strong>，96×1 分别节省 <strong>10.879、10.772</strong>。分页稠密在 4 号卡上的旧融合为 62.677 和 176.418，优化后两组各 20 轮都快于串联。<a href="paged_mqa_logits_topk/CV重叠优化.md">分页稠密专项报告</a>附仿真与原始计时。96×1 的稠密 Logits 单项为 111.544，高于 D1 现场的 47.459，说明仅凭 Q=96 无法把独立结果直接映射回模型。<a href="../benchmarks/deepinfer_mqa_950dt_20261214.zip">本次 MQA 原始采样与逐轮汇总</a></p>
+<h3>Decode 现场小算子明细</h3>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Decode 96 · 分页 MQA 与分页稀疏 MQA"><table><thead><tr>
+<th scope="col">路径</th>
+<th scope="col">D1 行号</th>
+<th scope="col">Logits</th>
+<th scope="col">块最大值 1</th>
+<th scope="col">块最大值 2</th>
+<th scope="col">块 TopK</th>
+<th scope="col">Token TopK</th>
+<th scope="col">链内合计</th>
+<th scope="col">另计还原</th>
+<th scope="col">另计槽转换</th>
+</tr></thead><tbody>
+<tr><th scope="row">直接链</th>
+<td>61、62</td>
+<td class="num">42.183</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">16.909</td>
+<td class="num">59.092</td>
+<td class="num">—</td>
+<td class="num">5.747</td>
+</tr>
+<tr><th scope="row">直接链</th>
+<td>143、144</td>
+<td class="num">47.741</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">16.348</td>
+<td class="num">64.089</td>
+<td class="num">—</td>
+<td class="num">6.196</td>
+</tr>
+<tr><th scope="row">直接链</th>
+<td>233、234</td>
+<td class="num">47.459</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">17.657</td>
+<td class="num">65.116</td>
+<td class="num">—</td>
+<td class="num">4.638</td>
+</tr>
+<tr><th scope="row">块与 token 双输出</th>
+<td>312、313、314、315、316</td>
+<td class="num">79.521</td>
+<td class="num">4.385</td>
+<td class="num">8.597</td>
+<td class="num">22.755</td>
+<td class="num">19.262</td>
+<td class="num">134.520</td>
+<td class="num">—</td>
+<td class="num">5.339</td>
+</tr>
+<tr><th scope="row">FIRST</th>
+<td>367、368</td>
+<td class="num">63.699</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">15.713</td>
+<td class="num">79.412</td>
+<td class="num">4.709</td>
+<td class="num">4.448</td>
+</tr>
+<tr><th scope="row">REUSE</th>
+<td>418、419</td>
+<td class="num">26.349</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">13.287</td>
+<td class="num">39.636</td>
+<td class="num">3.804</td>
+<td class="num">4.398</td>
+</tr>
+<tr><th scope="row">REUSE</th>
+<td>469、470</td>
+<td class="num">29.142</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">14.007</td>
+<td class="num">43.149</td>
+<td class="num">3.802</td>
+<td class="num">4.538</td>
+</tr>
+<tr><th scope="row">REUSE</th>
+<td>520、521</td>
+<td class="num">29.890</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">14.515</td>
+<td class="num">44.405</td>
+<td class="num">3.537</td>
+<td class="num">4.835</td>
+</tr>
+</tbody></table></div>
+<p>第 312–316 行候选源的 Logits 和 token TopK 共 <strong>98.783 µs</strong>，三个块候选任务共 <strong>35.737 µs</strong>。本报告的分页稠密板测仅覆盖直接链，不能将其计时套用到双输出路径。稀疏接口输出压缩位置，还需还原索引。DeepInfer 要求越界填 −1，独立测试的行长均大于 K，未验证短行补位差异。<a href="../csrc/apis/attention.hpp">接口与限制</a></p>
+</section>
+<section aria-labelledby="section-3"><h2 id="section-3">Prefill 4096 · 稠密 MQA 与 TopK</h2>
+<p>新 CSV 有两个连续的 4096-token 计算段。每段 3 层，每层 32 块，各块 Q=128、32 头。第一段 K 尺度转置输入为 2048×2，第二段为 4096×2。下表行区间内只计每层 32 次 Logits 和 32 次 token TopK，排除交错发射的尺度转置。</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Prefill 4096 · 稠密 MQA 与 TopK"><table><thead><tr>
+<th scope="col">段</th>
+<th scope="col">KV</th>
+<th scope="col">层</th>
+<th scope="col">CSV 行区间</th>
+<th scope="col">Q 块数</th>
+<th scope="col">Logits 累计</th>
+<th scope="col">Token TopK 累计</th>
+<th scope="col">每层合计</th>
+</tr></thead><tbody>
+<tr><th scope="row">1</th>
+<td class="num">2048</td>
+<td class="num">1</td>
+<td class="num">85–210</td>
+<td class="num">32</td>
+<td class="num">348.225</td>
+<td class="num">205.370</td>
+<td class="num">553.595</td>
+</tr>
+<tr><th scope="row">1</th>
+<td class="num">2048</td>
+<td class="num">2</td>
+<td class="num">312–437</td>
+<td class="num">32</td>
+<td class="num">345.421</td>
+<td class="num">207.592</td>
+<td class="num">553.013</td>
+</tr>
+<tr><th scope="row">1</th>
+<td class="num">2048</td>
+<td class="num">3</td>
+<td class="num">547–672</td>
+<td class="num">32</td>
+<td class="num">345.997</td>
+<td class="num">207.865</td>
+<td class="num">553.862</td>
+</tr>
+<tr><th scope="row">1</th>
+<td class="num">2048</td>
+<td class="num">中位数</td>
+<td class="num">—</td>
+<td class="num">32</td>
+<td class="num">345.997</td>
+<td class="num">207.592</td>
+<td class="num"><strong>553.595</strong></td>
+</tr>
+<tr><th scope="row">2</th>
+<td class="num">4096</td>
+<td class="num">1</td>
+<td class="num">1261–1386</td>
+<td class="num">32</td>
+<td class="num">684.432</td>
+<td class="num">233.224</td>
+<td class="num">917.656</td>
+</tr>
+<tr><th scope="row">2</th>
+<td class="num">4096</td>
+<td class="num">2</td>
+<td class="num">1488–1613</td>
+<td class="num">32</td>
+<td class="num">683.421</td>
+<td class="num">236.365</td>
+<td class="num">919.786</td>
+</tr>
+<tr><th scope="row">2</th>
+<td class="num">4096</td>
+<td class="num">3</td>
+<td class="num">1723–1848</td>
+<td class="num">32</td>
+<td class="num">687.008</td>
+<td class="num">234.601</td>
+<td class="num">921.609</td>
+</tr>
+<tr><th scope="row">2</th>
+<td class="num">4096</td>
+<td class="num">中位数</td>
+<td class="num">—</td>
+<td class="num">32</td>
+<td class="num">684.432</td>
+<td class="num">234.601</td>
+<td class="num"><strong>919.786</strong></td>
+</tr>
+</tbody></table></div>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Prefill 4096 · 稠密 MQA 与 TopK"><table><thead><tr>
+<th scope="col">段</th>
+<th scope="col">KV</th>
+<th scope="col">Q=128 块数</th>
+<th scope="col">Logits / 块</th>
+<th scope="col">Token TopK / 块</th>
+<th scope="col">两项合计 / 块</th>
+</tr></thead><tbody>
+<tr><th scope="row">1</th>
+<td class="num">2048</td>
+<td class="num">96</td>
+<td class="num">11.000</td>
+<td class="num">6.6645</td>
+<td class="num">17.5135</td>
+</tr>
+<tr><th scope="row">2</th>
+<td class="num">4096</td>
+<td class="num">96</td>
+<td class="num">21.413</td>
+<td class="num">7.2725</td>
+<td class="num">28.630</td>
+</tr>
+</tbody></table></div>
+<p><strong>4 号卡同形状复测</strong>　两档按 32×128 行构造，FP4、H=32、D=128、K=512。单序列起始偏移为 0，假设第 i 行可见长度为 floor((i+1)/2) 加 0 或 2048。CSV 能确定尺度张量的长度，不能恢复原始掩码和候选内容。每档预热 3 轮，交替计时 10 轮。两档各有 990 个设备任务，逐行核对过 4096 行升序索引、−1 补位和所选 BF16 分数。</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Prefill 4096 · 稠密 MQA 与 TopK"><table><thead><tr>
+<th scope="col">KV</th>
+<th scope="col">现场每层</th>
+<th scope="col">实测 Logits</th>
+<th scope="col">实测 TopK</th>
+<th scope="col">实测串联</th>
+<th scope="col">融合核 ×32</th>
+<th scope="col">拼接与补位</th>
+<th scope="col">融合合计</th>
+<th scope="col">同输入加速</th>
+<th scope="col">胜场</th>
+</tr></thead><tbody>
+<tr><th scope="row">2048</th>
+<td class="num">553.595</td>
+<td class="num">336.8645</td>
+<td class="num">194.046</td>
+<td class="num">534.512</td>
+<td class="num">219.759</td>
+<td class="num">16.4505</td>
+<td class="num"><strong>236.6825</strong></td>
+<td class="num">2.258×</td>
+<td class="num">10/10</td>
+</tr>
+<tr><th scope="row">4096</th>
+<td class="num">919.786</td>
+<td class="num">662.231</td>
+<td class="num">225.803</td>
+<td class="num">889.3235</td>
+<td class="num">325.5935</td>
+<td class="num">16.1995</td>
+<td class="num"><strong>341.8245</strong></td>
+<td class="num">2.602×</td>
+<td class="num">10/10</td>
+</tr>
+</tbody></table></div>
+<p><a href="../tests/profile_dense_mqa_topk_prefill.py">复测脚本</a> 的 <code>--prefix-kv</code> 分别取 0 和 2048。两段均用同一 4 号卡，避免跨卡对比。旧报告列出的 232.978 µs 是 6 号卡 KV=2048 的一次独立采样，详见 <a href="DeepInfer算子CV优化.html">C/V 专项</a>。通用接口返回相对索引，短行填 INT32_MAX。已验证的单序列紧凑路径按位置递增，拼接后只需将无效位置转为 −1。非零起始和多序列需要额外核对偏移。</p>
+</section>
+<section aria-labelledby="section-4"><h2 id="section-4">Prefill 紧凑段 · Sparse MQA 与 TopK</h2>
+<p>每段 gather 后 Q 尺度转置的首维为 32，按 32 头对应 Q=1。第 785、1961 行开始的稠密候选源还要输出候选块，不能仅用返回 token 索引的融合核替代。稀疏调用只合计 Logits 和 token TopK，索引还原、候选长度和元数据准备另计。来源 KV 来自稠密候选源的 K 尺度形状，稀疏有效块数和排序内容没有完整记录。</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Prefill 紧凑段 · Sparse MQA 与 TopK"><table><thead><tr>
+<th scope="col">段</th>
+<th scope="col">来源 KV</th>
+<th scope="col">路径</th>
+<th scope="col">次数</th>
+<th scope="col">Logits</th>
+<th scope="col">Token TopK</th>
+<th scope="col">块最大值 1</th>
+<th scope="col">块最大值 2</th>
+<th scope="col">块 TopK</th>
+<th scope="col">直接合计</th>
+<th scope="col">另计还原</th>
+</tr></thead><tbody>
+<tr><th scope="row">1</th>
+<td>4096</td>
+<td>候选源</td>
+<td class="num">1</td>
+<td class="num">6.015</td>
+<td class="num">3.802</td>
+<td class="num">3.61</td>
+<td class="num">2.737</td>
+<td class="num">2.674</td>
+<td class="num"><strong>18.838</strong></td>
+<td class="num">—</td>
+</tr>
+<tr><th scope="row">1</th>
+<td>4096</td>
+<td>稀疏</td>
+<td class="num">4</td>
+<td class="num">7.329</td>
+<td class="num">3.0875</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num"><strong>10.4165</strong></td>
+<td class="num">2.4485</td>
+</tr>
+<tr><th scope="row">2</th>
+<td>8192</td>
+<td>候选源</td>
+<td class="num">1</td>
+<td class="num">9.63</td>
+<td class="num">7.523</td>
+<td class="num">3.675</td>
+<td class="num">4.023</td>
+<td class="num">2.67</td>
+<td class="num"><strong>27.521</strong></td>
+<td class="num">—</td>
+</tr>
+<tr><th scope="row">2</th>
+<td>8192</td>
+<td>稀疏</td>
+<td class="num">4</td>
+<td class="num">12.251</td>
+<td class="num">5.877</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num"><strong>18.170</strong></td>
+<td class="num">2.0385</td>
+</tr>
+</tbody></table></div>
+<p>独立复测在 4 号卡执行，FP4、H=32、D=128、K=512，每块 8 个位置。按 KV=4096、8192 分别构造 512、1024 个完整块，预热 3 轮、计时 24 轮。校验升序、位置合法性和选中分数。实际候选集可能不同。</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Prefill 紧凑段 · Sparse MQA 与 TopK"><table><thead><tr>
+<th scope="col">来源 KV</th>
+<th scope="col">现场稀疏合计</th>
+<th scope="col">实测 Logits</th>
+<th scope="col">实测 TopK</th>
+<th scope="col">同输入串联</th>
+<th scope="col">同输入融合</th>
+<th scope="col">同输入加速</th>
+</tr></thead><tbody>
+<tr><th scope="row">4096</th>
+<td class="num">10.4165</td>
+<td class="num">6.777</td>
+<td class="num">2.8515</td>
+<td class="num">9.721</td>
+<td class="num"><strong>7.3555</strong></td>
+<td class="num">1.322×</td>
+</tr>
+<tr><th scope="row">8192</th>
+<td class="num">18.170</td>
+<td class="num">11.373</td>
+<td class="num">5.4295</td>
+<td class="num">16.7605</td>
+<td class="num"><strong>12.1345</strong></td>
+<td class="num">1.381×</td>
+</tr>
+</tbody></table></div>
+<p>本轮 4 号卡采集器提示停止时仍处于记录阶段。逐项核对后，稠密两档各 990 条任务，稀疏两档各 72 条，发射顺序和数量均与预期一致。两档稀疏索引均与 DeepSelect 相同。</p>
+</section>
+<section aria-labelledby="section-5"><h2 id="section-5">Index Prolog QW 与 Index Prolog K</h2>
+<p><strong>Prefill 4096</strong>　以第 68–79 行为例，只计第 68 行 W32、第 69 行 FP32→BF16 转换、第 75 行 1280→4096 索引 Q-B 和第 79 行索引 Q 的 RoPE 与 MXFP4 变换。排除第 74 行主 Q 的 1280→32768 GEMM 及第 78 行主 KV 缓存写入。旧表将共享 W1056 和联合 Q-B 计入该分支，不能与本次独立投影直接比较。</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Index Prolog QW 与 Index Prolog K"><table><thead><tr>
+<th scope="col">场景</th>
+<th scope="col">次数</th>
+<th scope="col">W32 投影</th>
+<th scope="col">Cast</th>
+<th scope="col">索引 Q-B</th>
+<th scope="col">Index Q 变换</th>
+<th scope="col">现场合计</th>
+<th scope="col">独立融合核</th>
+</tr></thead><tbody>
+<tr><th scope="row">4K 第一段</th>
+<td class="num">3</td>
+<td class="num">19.224</td>
+<td class="num">5.143</td>
+<td class="num">55.021</td>
+<td class="num">43.048</td>
+<td class="num"><strong>121.176</strong></td>
+<td class="num">67.062</td>
+</tr>
+<tr><th scope="row">4K 第二段</th>
+<td class="num">3</td>
+<td class="num">19.43</td>
+<td class="num">4.113</td>
+<td class="num">54.89</td>
+<td class="num">42.893</td>
+<td class="num"><strong>120.986</strong></td>
+<td class="num">67.062</td>
+</tr>
+<tr><th scope="row">4K 合并</th>
+<td class="num">6</td>
+<td class="num">19.3245</td>
+<td class="num">4.644</td>
+<td class="num">54.9555</td>
+<td class="num">42.9705</td>
+<td class="num"><strong>121.081</strong></td>
+<td class="num">67.062</td>
+</tr>
+<tr><th scope="row">紧凑 Q=1</th>
+<td class="num">10</td>
+<td class="num">3.7975</td>
+<td class="num">—</td>
+<td class="num">4.864</td>
+<td class="num">7.465</td>
+<td class="num"><strong>16.140</strong></td>
+<td class="num">6.328</td>
+</tr>
+</tbody></table></div>
+<p><a href="indexer_prologue_qw/README.md">IndexPrologQW</a> 返回 FP32 权重。现场链包含 BF16 转换，融合核 67.062 未包含这一转换。对六次现场调用分别排除 Cast 再取中位数为 <strong>116.952 µs</strong>。未验证同输入同输出的整模加速。紧凑段未观察到单独 Cast。</p>
+<p><strong>Decode 96</strong>　D1 含 8 次独立 W32 和索引 Q-B。以第 45–56 行为例，选取第 45 行 W32、第 46 行 Cast、第 52 行索引 Q-B 和第 56 行 Q 变换。流 25 的主缓存写入、第 51 行主 Q 投影和第 55 行压缩器缓存变换均排除。第 297 行所在路径用第 306 行作为 Q 变换，第 305 行计入旁路。</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Index Prolog QW 与 Index Prolog K"><table><thead><tr>
+<th scope="col">阶段</th>
+<th scope="col">次数</th>
+<th scope="col">W32</th>
+<th scope="col">Cast</th>
+<th scope="col">索引 Q-B</th>
+<th scope="col">Q 变换</th>
+<th scope="col">现场合计</th>
+<th scope="col">独立融合</th>
+<th scope="col">性能增益（µs）</th>
+</tr></thead><tbody>
+<tr><th scope="row">W32 无 Cast</th>
+<td class="num">5</td>
+<td class="num">5.787</td>
+<td class="num">—</td>
+<td class="num">5.707</td>
+<td class="num">6.644</td>
+<td class="num">18.079</td>
+<td class="num">9.579</td>
+<td class="num"><strong>8.500</strong></td>
+</tr>
+<tr><th scope="row">W32 含 Cast</th>
+<td class="num">3</td>
+<td class="num">5.539</td>
+<td class="num">1.679</td>
+<td class="num">5.904</td>
+<td class="num">6.595</td>
+<td class="num">20.354</td>
+<td class="num">9.579</td>
+<td class="num"><strong>10.775</strong></td>
+</tr>
+</tbody></table></div>
+<p>两行 Decode 共用 T=96 的独立融合结果。以同计算契约的 cannbot-dsl 为对照，T=96 为 11.614 → 9.579 µs（1.212×），T=4096 为 74.497 → 67.062 µs（1.111×）。<a href="../benchmarks/indexer_prologue_qw_sim_950dt_msprof.csv">同板对照明细</a> · <a href="../benchmarks/indexer_prologue_qw_t1_950dt_op_summary.zip">T=1 补测</a></p>
+<p>同一份 Q/W 输入拆成 8 个设备任务后，Decode 为 <strong>33.926 → 9.579（3.542×）</strong>，Prefill 为 <strong>286.148 → 67.062（4.267×）</strong>。这一拆解用于衡量独立 index Q/W 的融合效果。D1 使用独立 W32 和索引 Q-B，现场小算子耗时见上表。<a href="../benchmarks/indexer_prologue_qw_sim_950dt_small_kernels.csv">8 个任务的原始样本</a></p>
+<p><strong>Index Prolog K</strong>　按 512→128 的 BF16 投影与紧随的 K 变换、缓存写入配对。依据压缩率推定行数和页长。页 64 的投影位于第 80、307、542、1256、1483、1718 行。页 128 位于第 770 和 1946 行，虽已压紧 Q，仍处理全量 K。D1 的 4 次 K 投影位于第 57、140、230、307 行，按下游分页稠密内核的页长分组。<a href="../benchmarks/deepinfer_decode96_d1_calls_20261215.csv">D1 调用行号</a> · <a href="../benchmarks/index_prolog_k_cv_950dt_traces.zip">独立板测</a></p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Index Prolog QW 与 Index Prolog K"><table><thead><tr>
+<th scope="col">阶段</th>
+<th scope="col">K 行数 / 页长</th>
+<th scope="col">现场次数</th>
+<th scope="col">K 投影</th>
+<th scope="col">K 变换与写入</th>
+<th scope="col">现场合计</th>
+<th scope="col">同输入复现的原链</th>
+<th scope="col">优化融合</th>
+<th scope="col">现场合计 / 融合</th>
+<th scope="col">同输入加速</th>
+</tr></thead><tbody>
+<tr><th scope="row">Decode 96</th>
+<td>96 / 64</td>
+<td class="num">3</td>
+<td class="num">3.525</td>
+<td class="num">5.351</td>
+<td class="num">8.861</td>
+<td class="num">7.385</td>
+<td class="num">6.109</td>
+<td class="num">1.450×</td>
+<td class="num">1.209×</td>
+</tr>
+<tr><th scope="row">Decode 96</th>
+<td>96 / 128</td>
+<td class="num">1</td>
+<td class="num">3.669</td>
+<td class="num">6.189</td>
+<td class="num">9.858</td>
+<td class="num">7.463</td>
+<td class="num">5.838</td>
+<td class="num">1.689×</td>
+<td class="num">1.278×</td>
+</tr>
+<tr><th scope="row">Prefill 4096</th>
+<td>2048 / 64</td>
+<td class="num">6</td>
+<td class="num">4.979</td>
+<td class="num">9.165</td>
+<td class="num">14.085</td>
+<td class="num">18.567</td>
+<td class="num">12.762</td>
+<td class="num">1.104×</td>
+<td class="num">1.455×</td>
+</tr>
+<tr><th scope="row">Prefill 4096</th>
+<td>4096 / 128</td>
+<td class="num">2</td>
+<td class="num">6.4915</td>
+<td class="num">14.409</td>
+<td class="num">20.9005</td>
+<td class="num">26.827</td>
+<td class="num">17.976</td>
+<td class="num">1.163×</td>
+<td class="num">1.492×</td>
+</tr>
+</tbody></table></div>
+</section>
+<section aria-labelledby="section-6"><h2 id="section-6">MegaCompressor</h2>
+<p><strong>MegaCompressor 最新复测</strong>　Decode 96×1 的 FP4 从 26.5905 降至 <strong>18.374 µs</strong>，FP8 从 23.4535 降至 <strong>18.043 µs</strong>，较原融合分别减少 30.90% 和 23.07%。16×6 和 Prefill 4096 继续使用原路径。</p>
+<p>Prefill 取新 CSV 的 6 次 C2 调用。每次两条 5120→512 的 BF16 GEMM 接一次 FP32 Concat，输出形状为 4096×1024，然后依次执行压缩、更新 ring 和缓存尾段。两条 GEMM 的符号相同，按发射顺序编号。第一段的投影起始行是 65、292、527，第二段是 1241、1468、1703。独立 W32 已归入 Index Q/W，不再计入压缩器。</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="MegaCompressor"><table><thead><tr>
+<th scope="col">现场范围</th>
+<th scope="col">调用数</th>
+<th scope="col">投影 1</th>
+<th scope="col">投影 2</th>
+<th scope="col">Concat</th>
+<th scope="col">C2 压缩</th>
+<th scope="col">更新 ring</th>
+<th scope="col">归一化、旋转及写缓存</th>
+<th scope="col">整次合计</th>
+</tr></thead><tbody>
+<tr><th scope="row">Decode 96 · D1</th>
+<td class="num">3</td>
+<td class="num">10.000</td>
+<td class="num">8.946</td>
+<td class="num">3.960</td>
+<td class="num">6.786</td>
+<td class="num">3.692</td>
+<td class="num">4.663</td>
+<td class="num"><strong>38.217</strong></td>
+</tr>
+<tr><th scope="row">Prefill 4096 · 第一段</th>
+<td class="num">3</td>
+<td class="num">55.502</td>
+<td class="num">54.441</td>
+<td class="num">14.689</td>
+<td class="num">18.31</td>
+<td class="num">3.324</td>
+<td class="num">8.617</td>
+<td class="num"><strong>154.211</strong></td>
+</tr>
+<tr><th scope="row">Prefill 4096 · 第二段</th>
+<td class="num">3</td>
+<td class="num">55.33</td>
+<td class="num">54.644</td>
+<td class="num">14.267</td>
+<td class="num">18.065</td>
+<td class="num">3.249</td>
+<td class="num">8.643</td>
+<td class="num"><strong>154.321</strong></td>
+</tr>
+<tr><th scope="row">Prefill 4096 · 两段合并</th>
+<td class="num">6</td>
+<td class="num">55.3985</td>
+<td class="num">54.542</td>
+<td class="num">14.366</td>
+<td class="num">18.120</td>
+<td class="num">3.297</td>
+<td class="num">8.630</td>
+<td class="num"><strong>154.266</strong></td>
+</tr>
+</tbody></table></div>
+<p>2026 年 12 月 14 日在 <code>a5_16_200</code> 的 Ascend950DT 物理 4 号卡采集。g1 覆盖 6 组输入，g2 复测 96×1。原融合对应 <code>519a645</code>，本版压缩器对应 <code>ff74edc</code>。每组预热 4 轮，计时 20 轮，交替执行 ACLNN/Torch 拆分链和融合核。按次累加 msprof 的 <code>Duration(us)</code> 后取中位数，单位为 µs。独立拆分取本版同轮记录。</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="MegaCompressor"><table><thead><tr>
+<th scope="col">场景</th>
+<th scope="col">缓存</th>
+<th scope="col">批次</th>
+<th scope="col">DeepInfer 现场</th>
+<th scope="col">独立拆分</th>
+<th scope="col">原融合</th>
+<th scope="col">本版融合</th>
+<th scope="col">原融合 / 本版</th>
+<th scope="col">拆分 / 本版</th>
+<th scope="col">现场 / 本版</th>
+</tr></thead><tbody>
+<tr><th scope="row">Decode 96×1</th>
+<td>FP4</td>
+<td>g2 复测</td>
+<td class="num">38.217</td>
+<td class="num">104.5865</td>
+<td class="num">26.5905</td>
+<td class="num"><strong>18.374</strong></td>
+<td class="num">1.447×</td>
+<td class="num">5.692×</td>
+<td class="num">2.080×</td>
+</tr>
+<tr><th scope="row">Decode 96×1</th>
+<td>FP8</td>
+<td>g2 复测</td>
+<td class="num">38.217</td>
+<td class="num">82.240</td>
+<td class="num">23.4535</td>
+<td class="num"><strong>18.043</strong></td>
+<td class="num">1.300×</td>
+<td class="num">4.558×</td>
+<td class="num">2.118×</td>
+</tr>
+<tr><th scope="row">Decode 96×1</th>
+<td>FP4</td>
+<td>g1 首测</td>
+<td class="num">38.217</td>
+<td class="num">104.0135</td>
+<td class="num">26.8045</td>
+<td class="num"><strong>18.1665</strong></td>
+<td class="num">1.475×</td>
+<td class="num">5.726×</td>
+<td class="num">2.104×</td>
+</tr>
+<tr><th scope="row">Decode 96×1</th>
+<td>FP8</td>
+<td>g1 首测</td>
+<td class="num">38.217</td>
+<td class="num">81.3575</td>
+<td class="num">23.3325</td>
+<td class="num"><strong>18.0465</strong></td>
+<td class="num">1.293×</td>
+<td class="num">4.508×</td>
+<td class="num">2.118×</td>
+</tr>
+<tr><th scope="row">Decode 16×6</th>
+<td>FP4</td>
+<td>g1 首测</td>
+<td class="num">38.217</td>
+<td class="num">104.9055</td>
+<td class="num">19.915</td>
+<td class="num"><strong>19.946</strong></td>
+<td class="num">0.998×</td>
+<td class="num">5.259×</td>
+<td class="num">1.916×</td>
+</tr>
+<tr><th scope="row">Decode 16×6</th>
+<td>FP8</td>
+<td>g1 首测</td>
+<td class="num">38.217</td>
+<td class="num">81.0265</td>
+<td class="num">18.898</td>
+<td class="num"><strong>18.786</strong></td>
+<td class="num">1.006×</td>
+<td class="num">4.313×</td>
+<td class="num">2.034×</td>
+</tr>
+<tr><th scope="row">Prefill 1×4096</th>
+<td>FP4</td>
+<td>g1 首测</td>
+<td class="num">154.266</td>
+<td class="num">266.3615</td>
+<td class="num">120.447</td>
+<td class="num"><strong>120.7525</strong></td>
+<td class="num">0.997×</td>
+<td class="num">2.206×</td>
+<td class="num">1.278×</td>
+</tr>
+<tr><th scope="row">Prefill 1×4096</th>
+<td>FP8</td>
+<td>g1 首测</td>
+<td class="num">154.266</td>
+<td class="num">208.855</td>
+<td class="num">118.602</td>
+<td class="num"><strong>118.741</strong></td>
+<td class="num">0.999×</td>
+<td class="num">1.759×</td>
+<td class="num">1.299×</td>
+</tr>
+</tbody></table></div>
+<p><strong>本版与原融合的对照</strong>　96×1 两批都有收益。16×6 和 1×4096 的变化小于 1%。D1 的 3 次 C2 调用从第 42、125、215 行开始，分别包含两个 5120→512 投影、一次拼接、压缩、ring 更新和缓存变换，整次中位数 38.217 µs。两次投影按发射顺序编号。W32 单列在 IndexPrologQW 中。D1 未确认缓存格式，FP4 和 FP8 共用现场基线。</p>
+<p><a href="../benchmarks/mega_compressor_950dt_20261215.csv">两批结果 CSV</a> · <a href="../benchmarks/deepinfer_cv_950dt_20261214.zip">原始设备记录与小算子耗时</a> · <a href="../deep_gemm/include/deep_gemm/simd/mega_compressor_group_decode.hpp">单 token 调度实现</a></p>
+<p>归档中的 g1、g2 分别保存各批次的原始 CSV。逐项耗时见 <code>components.csv</code>，按批次、输入和发射顺序列出各小算子的中位数。96×1 的 FP4 拆分链含 35 个设备任务，FP8 含 25 个，融合后均为 1 个。</p>
+</section>
+<section aria-labelledby="section-7"><h2 id="section-7">MegaMHC + MegaGate</h2>
+<p>现场按相邻的 MegaMHC 与 MegaGate 配对。两段各 20 对全量调用，Gate 均为 384 专家，匹配 K 分块 1280、行块 256 的符号。紧凑段另有 40 对行块 16 的调用，合计中位数为 14.1235，不混入 T=4096。Decode D1 取流 26 上的 40 对主路径，Gate 为 384 专家、行块 96。排除后续 3 对 128 专家调用和没有紧邻 Gate 的其他 mHC。<a href="../tests/bench_mega_mhc_gate_prefill.py">独立复测脚本</a></p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="MegaMHC + MegaGate"><table><thead><tr>
+<th scope="col">现场范围</th>
+<th scope="col">对数</th>
+<th scope="col">mHC</th>
+<th scope="col">Gate</th>
+<th scope="col">现场合计</th>
+<th scope="col">独立串联</th>
+<th scope="col">独立融合</th>
+<th scope="col">同输入加速</th>
+<th scope="col">现场 / 融合</th>
+</tr></thead><tbody>
+<tr><th scope="row">Decode 96</th>
+<td class="num">40</td>
+<td class="num">11.2245</td>
+<td class="num">8.7135</td>
+<td class="num">19.9735</td>
+<td class="num">16.941</td>
+<td class="num">15.045</td>
+<td class="num">1.126×</td>
+<td class="num">1.328×</td>
+</tr>
+<tr><th scope="row">4K 第一段</th>
+<td class="num">20</td>
+<td class="num">155.251</td>
+<td class="num">56.9525</td>
+<td class="num"><strong>212.233</strong></td>
+<td class="num">209.473</td>
+<td class="num">207.199</td>
+<td class="num">1.011×</td>
+<td class="num">1.024×</td>
+</tr>
+<tr><th scope="row">4K 第二段</th>
+<td class="num">20</td>
+<td class="num">154.8955</td>
+<td class="num">56.754</td>
+<td class="num"><strong>211.7435</strong></td>
+<td class="num">209.473</td>
+<td class="num">207.199</td>
+<td class="num">1.011×</td>
+<td class="num">1.022×</td>
+</tr>
+<tr><th scope="row">4K 合并</th>
+<td class="num">40</td>
+<td class="num">155.107</td>
+<td class="num">56.878</td>
+<td class="num"><strong>211.9515</strong></td>
+<td class="num">209.473</td>
+<td class="num">207.199</td>
+<td class="num">1.011×</td>
+<td class="num">1.023×</td>
+</tr>
+</tbody></table></div>
+<p>Decode 的独立 BF16 基准在物理 6 号卡执行，每条路径 4 批、每批 25 次，取批内设备均值的中位数。两次设备发射合并为一次后节省约 <strong>1.896 µs</strong>。<a href="../benchmarks/deepinfer_fusion_report_evidence.zip">Decode 原始采样</a></p>
+<p><strong>Prefill 4096 专项复测</strong> 在 <code>a5_16_200</code> 物理 5 号卡上进行。用同一份输入、权重和预分配输出，分别单测 mHC、单测 Gate、串联两者和执行融合核。Gate 单测读取事先算好的 BF16 激活。串联每次按同一调用的两个设备任务配对求和，排除核间空隙。单位为 µs。<a href="../tests/bench_mega_mhc_gate_prefill.py">专项基准脚本</a> · <a href="../benchmarks/mega_mhc_gate_prefill4096_950dt_msprof.zip">三轮原始 op_summary 和逐调用记录</a></p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="MegaMHC + MegaGate"><table><thead><tr>
+<th scope="col">4K 测量配置</th>
+<th scope="col">单测 mHC</th>
+<th scope="col">单测 Gate</th>
+<th scope="col">串联中 mHC</th>
+<th scope="col">串联中 Gate</th>
+<th scope="col">同次串联合计</th>
+<th scope="col">融合核</th>
+<th scope="col">同输入加速</th>
+</tr></thead><tbody>
+<tr><th scope="row">对齐现场特化，BF16 + FP8 + 行优先尺度、物理专家映射</th>
+<td class="num">150.167</td>
+<td class="num">52.852</td>
+<td class="num">152.312</td>
+<td class="num">57.250</td>
+<td class="num"><strong>209.473</strong></td>
+<td class="num"><strong>207.199</strong></td>
+<td class="num"><strong>1.011×</strong></td>
+</tr>
+<tr><th scope="row">同板 BF16 对照，沿用早期路由配置</th>
+<td class="num">139.900</td>
+<td class="num">54.891</td>
+<td class="num">141.520</td>
+<td class="num">56.538</td>
+<td class="num">197.991</td>
+<td class="num">196.555</td>
+<td class="num">1.007×</td>
+</tr>
+</tbody></table></div>
+<div class="table-wrap" tabindex="0" role="region" aria-label="MegaMHC + MegaGate"><table><thead><tr>
+<th scope="col">对齐现场配置的独立进程</th>
+<th scope="col">串联中位数</th>
+<th scope="col">融合中位数</th>
+<th scope="col">串联 / 融合</th>
+<th scope="col">融合更快的配对批次</th>
+</tr></thead><tbody>
+<tr><th scope="row">第 1 次</th>
+<td class="num">209.380</td>
+<td class="num">206.899</td>
+<td class="num">1.012×</td>
+<td class="num">8 / 8</td>
+</tr>
+<tr><th scope="row">第 2 次</th>
+<td class="num">210.044</td>
+<td class="num">207.323</td>
+<td class="num">1.013×</td>
+<td class="num">8 / 8</td>
+</tr>
+<tr><th scope="row">第 3 次</th>
+<td class="num">209.473</td>
+<td class="num">207.199</td>
+<td class="num">1.011×</td>
+<td class="num">8 / 8</td>
+</tr>
+</tbody></table></div>
+<p>3 个进程分别预热 5 次，再执行 8 个平衡顺序的批次，每条路径每批 12 次。先取各进程 96 次的中位数，再跨进程取中位数。同输入融合比串联少 2.275 µs。Prefill 4096 现场的 40 对调用中位数比独立融合高 4.7525 µs，不能把这个跨采集差值当成同输入净收益。独立复测使用合成输入，核对 mHC 输出、FP8 载荷、尺度、专家 ID 和路由权重。</p>
+</section>
+<section aria-labelledby="section-8"><h2 id="section-8">现场累计与数据复核</h2>
+<p>每段主路径计入 12 个 Q/W、8 个 K、192 个 Logits 与 TopK、18 个压缩器和 40 个 mHC 与 Gate 任务。主路径排除 Q=1 紧凑段、元数据、尺度转置、索引还原和槽位转换。页 128 的 K 投影仍处理 4096 行。Decode D1 计入 27 个 Q/W、8 个 K、11 个分页稠密、8 个分页稀疏、18 个 C2 和 80 个 mHC/Gate 任务。分页稠密包含 1 次双输出候选源。各任务行号唯一，无共享投影扣减。</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="现场累计与数据复核"><table><thead><tr>
+<th scope="col">现场范围</th>
+<th scope="col">Decode 96 · D1</th>
+<th scope="col">Prefill 第一段</th>
+<th scope="col">Prefill 第二段</th>
+<th scope="col">Prefill 两段合计</th>
+</tr></thead><tbody>
+<tr><th scope="row">Index Q/W</th>
+<td class="num">152.400</td>
+<td class="num">364.724</td>
+<td class="num">364.551</td>
+<td class="num">729.275</td>
+</tr>
+<tr><th scope="row">Index K</th>
+<td class="num">37.623</td>
+<td class="num">63.238</td>
+<td class="num">63.542</td>
+<td class="num">126.780</td>
+</tr>
+<tr><th scope="row">稠密 MQA 及 TopK</th>
+<td class="num">322.817</td>
+<td class="num">1660.470</td>
+<td class="num">2759.051</td>
+<td class="num">4419.521</td>
+</tr>
+<tr><th scope="row">MegaCompressor</th>
+<td class="num">115.329</td>
+<td class="num">463.140</td>
+<td class="num">460.905</td>
+<td class="num">924.045</td>
+</tr>
+<tr><th scope="row">MegaMHC + MegaGate</th>
+<td class="num">796.677</td>
+<td class="num">4239.625</td>
+<td class="num">4235.927</td>
+<td class="num">8475.552</td>
+</tr>
+<tr><th scope="row">分页稀疏 MQA 及 TopK</th>
+<td class="num">206.602</td>
+<td class="num">—</td>
+<td class="num">—</td>
+<td class="num">—</td>
+</tr>
+<tr><th scope="row"><strong>去重合计</strong></th>
+<td class="num"><strong>1631.448</strong></td>
+<td class="num"><strong>6791.197</strong></td>
+<td class="num"><strong>7883.976</strong></td>
+<td class="num"><strong>14675.173</strong></td>
+</tr>
+<tr><th scope="row">设备任务数</th>
+<td class="num">152</td>
+<td class="num">270</td>
+<td class="num">270</td>
+<td class="num">540</td>
+</tr>
+</tbody></table></div>
+<p>Prefill 两段内 mHC 与 Gate 占所选任务时长的 57.8%，稠密 MQA 与 TopK 占 30.1%。第二段稠密 MQA 累计多 1098.581 µs。这里统计的是选定任务的 Duration 之和，不能直接换算整模延迟。</p>
+<p>Prefill 源文件 SHA-256 为 <code>95e0d8571a9cbacc4aa1b3d519f925e0e29188e40defe045461cfd867b60490e</code>。核对设备、流、任务编号与发射顺序后，导出 684 条关联记录，其中 540 条进入 4K 合计，另 144 条保留紧凑段与还原明细。压缩包内运行 <code>python verify.py</code> 可复核汇总及本轮配对计时。持有原文件时，运行 <code>python measure_split.py /path/to/onelinear_split_kernel_details.csv</code> 可按原始行号重新提取。</p>
+<p><a href="../benchmarks/deepinfer_fusion_summary_20261215.csv">现场与融合对照 CSV</a> · <a href="../benchmarks/deepinfer_onelinear_split_20261214.zip">逐任务、复算脚本及同卡采样</a></p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="现场累计与数据复核"><table><thead><tr>
+<th scope="col">可复核数据</th>
+<th scope="col">内容</th>
+</tr></thead><tbody>
+<tr><th scope="row"><a href="../benchmarks/deepinfer_decode96_d1_20261215.zip">Decode 96 D1 复算包</a></th>
+<td><code>tasks.csv</code> 含 175 行，按 <code>in_total</code> 区分主路径和另计任务。<code>measure_decode_d1.py</code> 校验 D1 文件摘要并核对各行算子角色。</td>
+</tr>
+<tr><th scope="row"><a href="../benchmarks/indexer_prologue_qw_deepinfer_data.zip">历史 DeepInfer 工作簿</a></th>
+<td>仅供历史追溯。旧 Decode 文件 SHA-256 以 <code>6098f48e</code> 开头，Prefill 以 <code>0942d355</code> 开头，内含 Q/W 逐任务记录</td>
+</tr>
+<tr><th scope="row"><a href="../benchmarks/deepinfer_fusion_report_evidence.zip">旧工作簿逐任务明细</a></th>
+<td><code>model/mqa_and_mhc_gate_tasks.csv</code> 含现场 MQA 和 mHC/Gate 的 Excel 行号，<code>board/</code> 含 Decode 路由独立采样</td>
+</tr>
+<tr><th scope="row"><a href="../benchmarks/deepinfer_mqa_950dt_20261214.zip">前次 MQA 独立测量</a></th>
+<td><code>base/</code> 含分页稠密、紧凑段、无序 Prefill 及连续页对照，<code>aligned/</code> 含按现场页步长的分页稀疏与升序 Prefill。含复测脚本、原始 kernel_details、逐轮耗时及汇总</td>
+</tr>
+<tr><th scope="row"><a href="../benchmarks/index_prolog_k_cv_950dt_traces.zip">Index K 原始采样</a></th>
+<td>读取 <code>optimized/index_prolog_k_950dt_samples.csv</code> 内 <code>production</code> 和 <code>fused</code> 的 <code>task_sum_us</code></td>
+</tr>
+<tr><th scope="row"><a href="../benchmarks/deepinfer_cv_950dt_20261214.zip">MegaCompressor 4 号卡采样</a></th>
+<td>g1 覆盖六组输入，g2 复测 96×1。拆分与融合的逐任务中位数见 <code>components.csv</code></td>
+</tr>
+<tr><th scope="row"><a href="../benchmarks/mega_mhc_gate_prefill4096_950dt_msprof.zip">4K mHC + Gate 专项</a></th>
+<td>三个独立进程的逐次调用、原始 op_summary 和校验记录</td>
+</tr>
+</tbody></table></div>
+</section></main></body></html>

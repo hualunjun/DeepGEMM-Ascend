@@ -1,0 +1,120 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Paged Sparse MQALogits + TopK 融合算子实现方案</title><style>html{scroll-behavior:smooth}body{max-width:1120px;margin:0 auto;padding:32px 24px 64px;font:16px/1.72 system-ui,"Microsoft YaHei",sans-serif;color:#17332e;background:#fff}h1{font-size:2.15rem;line-height:1.25}h2{border-top:1px solid #d1dedb;padding-top:1em;margin-top:2em}h3{margin-top:1.4em}nav{display:flex;flex-wrap:wrap;gap:4px 18px;border-block:1px solid #d1dedb;padding:9px 0}nav a{font-size:.88rem}a{color:#006f63}code,pre{font-family:Consolas,monospace}code{overflow-wrap:anywhere}pre{padding:14px;background:#f1f5f4;overflow:auto;border-radius:5px}pre code{overflow-wrap:normal}.table{overflow:auto}table{width:100%;border-collapse:collapse;font-size:.93rem}th,td{text-align:left;vertical-align:top;padding:8px 10px;border:1px solid #cfdad7}th{background:#edf4f1}tr:nth-child(even){background:#f9fbfa}@media print{body{font-size:10pt;padding:0}nav{display:none}.table{overflow:visible}pre{white-space:pre-wrap}tr{break-inside:avoid}}</style></head><body><main>
+<h1>Paged Sparse MQALogits + TopK 融合算子实现方案</h1>
+<nav aria-label="目录"><a href="#section-0">修订记录</a>
+<a href="#section-1">1. 概述</a>
+<a href="#section-2">2. 架构设计</a>
+<a href="#section-3">3. 实现方案</a>
+<a href="#section-4">4. 性能优化与实测</a>
+<a href="#section-5">5. 正确性与适用边界</a>
+<a href="#section-6">6. 交付与复现</a>
+<a href="#section-7">7. 迭代依据</a></nav>
+<p>Q=128 时，18 个组合各调用一次，设备任务总耗时加速 <strong>1.366×</strong>，逐项加速比的几何平均为 <strong>1.600×</strong>。达到 1.5× 的组合有 <strong>7 / 18</strong>，其中 FIRST 为 2 / 9，REUSE 为 5 / 9。低于目标的组合为 4K FIRST、8K FIRST、16K FIRST、16K REUSE、32K FIRST、64K FIRST、64K REUSE、128K FIRST、128K REUSE、256K FIRST、256K REUSE。</p>
+<h2 id="section-0">修订记录</h2>
+<div class="table"><table><thead><tr><th>版本</th><th>修订内容</th><th>日期</th><th>编写</th></tr></thead><tbody><tr><td>1.0</td><td>新增分页稀疏 logits 与 TopK 的融合入口及重启前的配对初测</td><td>2026-12-09</td><td>Codex</td></tr>
+<tr><td>1.1</td><td>补充首次调用的成对 DMA、短行双缓冲、五组边界与完整性能矩阵</td><td>2026-12-09</td><td>Codex</td></tr></tbody></table></div>
+<h2 id="section-1">1. 概述</h2>
+<p>面向分页 KV cache 的稀疏注意力检索，原有串联先将每行 BF16 logits 写回显存，再交给 DeepSelect 读取并返回索引。新入口在 Paged SparseMQALogits 计算过程中完成选取，一次调用返回每行分值最高的 k 个压缩列号，供后续稀疏注意力使用。实测环境为 Ascend950DT_9582，32 个 AI Core，物理 6 号卡，容器内 PyTorch 2.10.0、CANN 9.3.0，代码标识为 <code>741ecf8</code>。</p>
+<p>对查询 q 与该行第 j 个有效候选，数学定义为 <code>score[q,j] = Σ_h weights[q,h] × ReLU(dot(Q[q,h], K[q,j]))</code>，选择依据沿用原算子输出的 BF16 分值。输出索引按列号递增，跨越第 k 名的同分优先取较小列号。页表负责将逻辑 KV 块映射到物理页，返回的列号仍在该行稀疏候选列表中计数。</p>
+<h2 id="section-2">2. 架构设计</h2>
+<div class="table"><table><thead><tr><th>层次</th><th>代码与职责</th></tr></thead><tbody><tr><td>Python API</td><td><a href="../../deep_gemm/__init__.py">分页算子入口</a> 管理 metadata 配置和首次调用状态</td></tr>
+<tr><td>Host / JIT</td><td><a href="../../csrc/apis/attention.hpp">参数校验</a> 检查形状、类型并分配输出，<a href="../../csrc/jit_kernels/paged_sparse_mqa_logits.hpp">JIT 调度</a> 选择首次或复用模板</td></tr>
+<tr><td>分页调度</td><td><a href="../../deep_gemm/include/deep_gemm/paged_sparse_mqa_logits_metadata.hpp">元数据构建</a> 解析逻辑索引与页表，生成每核的 KV 分段、行长度及跨核标志</td></tr>
+<tr><td>Device</td><td><a href="../../deep_gemm/include/deep_gemm/paged_sparse_mqa_logits.hpp">计算与选取</a> 在已有分页内核上完成打分、归约和 TopK，<a href="../../deep_gemm/include/deep_gemm/mqa_topk_select.hpp">BF16 选取逻辑</a> 处理截断同分和有序索引</td></tr></tbody></table></div>
+<h3>调用方式</h3>
+<pre><code>meta = deep_gemm.get_paged_sparse_mqa_logits_metadata(
+    context_lens, block_table, request_indices, page_kv,
+    sparse_kv_block_indices, q_data.dtype, sparse_block_kv,
+)
+indices = deep_gemm.fp8_fp4_paged_sparse_mqa_logits_topk(
+    (q_data, q_scales), kv_cache, weights, meta,
+    num_max_sparse_blocks, sparse_block_kv, topk=512, sorted_index=True,
+)</code></pre>
+<div class="table"><table><thead><tr><th>参数</th><th>形状或范围</th></tr></thead><tbody><tr><td>Q、量化尺度与权重</td><td>逻辑 Q 为 [Q, 1, H, 128]。FP4 最后一维打包为 64 字节，FP8 为 128 字节。每个 Q/head 对应两个连续的 int16 尺度，BF16 权重形状为 [Q, H]。H 为 4 的倍数，范围 4 至 32</td></tr>
+<tr><td>KV cache</td><td>uint8 视图 [物理页数, page_kv, 1, 数据字节数 + 4]。每页从头连续存放全部 token 数据，随后存放其尺度。page_kv 支持 64、128</td></tr>
+<tr><td>稀疏候选</td><td>每个逻辑块含 8 或 16 个 token。候选列容量 W 等于最大块数乘块长，上限 16384，最大块数须与每页块数对齐</td></tr>
+<tr><td>选取与输出</td><td>k 为 1 至 4096，仅支持 <code>sorted_index=True</code>。输出 int32 形状为 [Q, k]。不足 k 的行在尾部填入 2147483647</td></tr></tbody></table></div>
+<h2 id="section-3">3. 实现方案</h2>
+<h3>FIRST 与 REUSE</h3>
+<p>每份 metadata 同时服务 logits 与融合入口。准备阶段解析稀疏映射并记录分段计划。首次成功提交计算时，FIRST 读取原始页并将选中的 KV 打包成快照。后续 REUSE 读取该快照，使用本次传入的 Q 和权重重新打分。更新 KV 内容、稀疏索引或页映射后应重新准备 metadata。首次调用在参数校验或启动阶段抛错时保留 FIRST 状态，dry-run 编译同样保留该状态。</p>
+<h3>排序、跨核行与存储</h3>
+<div class="table"><table><thead><tr><th>条件</th><th>执行方式</th></tr></thead><tbody><tr><td>W ≤ k</td><td>所有有效列均入选，按有效长度直接生成索引和填充。FIRST 同时建立快照，REUSE 只生成索引</td></tr>
+<tr><td>W &gt; k，同一行在一个核内完成</td><td>在 UB 内按 BF16 分值确定截断值，按原列顺序输出索引</td></tr>
+<tr><td>W &gt; k，一行被分给多个核</td><td>各核按已有输出偏移写入该行的独立 BF16 片段，跨核同步后读取完整有效段并完成一次选取</td></tr>
+<tr><td>行为空、仅有部分末块或有效长度 ≤ k</td><td>根据真实有效长度写入连续列号和填充，末块中过界的 token 不参与选取</td></tr></tbody></table></div>
+<p>metadata 中每行一个 uint32 记录有效长度与跨核标志，另有全局跨核标志。Host 为一般路径预留 <code>Q × align(W,16) × 2</code> 字节的分段交换空间，需要合并的行读写其中对应的位置。短行全部入选的专用路径无需分段交换空间。</p>
+<h3>FIRST 的页数据搬运与短行打分</h3>
+<p>首次调用需要从离散的 KV 页建立快照。对于页内数据紧密存放、首地址按 8 字节对齐的 FP4 输入，当稀疏块长为 8 时，融合核一次加载两个物理块的起始地址，根据页边界计算两个数据块间的字节跨度。两个有效块起始地址不同时，一次带跨度的 DMA 即可将二者填入连续 UB 槽位。同址块分别搬运，尾部落单的有效块单独搬运。其余页布局沿用通用预取逻辑。此优化对应提交 <code>0415df4</code>。</p>
+<p>在需要实际选择的 FIRST 调用中，当输入为 FP4、H=32、块长为 8、<code>k &lt; W ≤ 2048</code> 且 <code>k ≤ 1024</code> 时，JIT 将两行的片上分数与映射按 2048 个候选分配。这为第二级打分缓冲区留出空间，使 Cube 生成下一块分数时，Vector 可以归约上一块。一般 FIRST 路径使用一级打分缓冲。两种路径沿用 216 KiB 动态 UB 预算。主矩阵的 KV=4K 和 8K、k=512 命中短行分支。</p>
+<h3>已评估的其他实现</h3>
+<div class="table"><table><thead><tr><th>变体</th><th>调整</th><th>结论</th></tr></thead><tbody><tr><td>R2</td><td>提前将分数转换为选择键</td><td>保留在实验记录，终版继续在选取阶段转换</td></tr>
+<tr><td>R3、R4</td><td>在同一 AIV 上用 SIMT warp 协作读取页内数据与尺度，R4 同时直接完成布局转换</td><td>大上下文的 FIRST 变慢。KV=128K 时，R3 的 FIRST 设备任务耗时为 167.531 μs，首版为 54.424 μs。终版使用成对 DMA</td></tr>
+<tr><td>R5</td><td>在 REUSE 中一起处理四个查询</td><td>试运行超时，终版保持原查询分组</td></tr>
+<tr><td>R6</td><td>加深 REUSE 预取</td><td>终版保持现有预取深度</td></tr></tbody></table></div>
+<h2 id="section-4">4. 性能优化与实测</h2>
+<h3>工作负载和计时方法</h3>
+<p>主矩阵固定 Q=128、每请求 4 个查询、H=32、头维 128、FP4、页长 128、块长 8、k=512。KV 表示每请求的上下文长度。每行默认选择约四分之一的 KV，并受 W=16384 上限约束。因此 KV=64K、128K、256K 均最多参与 16384 个候选，物理页集合仍随上下文增长。1K 为 1024。</p>
+<p>串联基线调用原分页 logits 和 DeepSelect 的 <code>topk(..., end=lengths, sorted_index=True, indices_type=torch.int32, return_value=False)</code>，融合调用新入口。两边使用相同输入和独立 metadata，计时均扣除 prepare、编译及正确性检查。FIRST 包含快照写入，REUSE 复用已建快照。各轮交替调整两条路径的采样顺序。</p>
+<p>Eager 在同一 NPU 流用 event 包围多次 Python 发起的调用，结果可能含主机发射造成的流空闲。图回放在捕获完成后用 event 计时，并按图内调用次数均摊。设备任务耗时由 Profiler 记录，基线逐轮累加分页核与 DeepSelect 核的设备时长，融合记录单个设备任务。两次发射间隙计入相应 event 时间，设备任务时长只包含各任务执行区间。Eager NPU event 采集 11 轮，每轮 24 次调用。NPU 图回放 采集 11 轮，每轮 24 次调用。Profiler 每种组合采集 25 轮，核对 1350 个目标任务。</p>
+<div class="table"><table><thead><tr><th>计时口径</th><th>FIRST 达标</th><th>FIRST 几何均值</th><th>REUSE 达标</th><th>REUSE 几何均值</th><th>全部达标</th><th>全部几何均值</th></tr></thead><tbody><tr><td>Eager NPU event</td><td>3 / 9</td><td>1.467×</td><td>5 / 9</td><td>1.820×</td><td>8 / 18</td><td>1.634×</td></tr>
+<tr><td>NPU 图回放</td><td>3 / 9</td><td>1.456×</td><td>5 / 9</td><td>1.451×</td><td>8 / 18</td><td>1.454×</td></tr>
+<tr><td>Profiler 设备任务</td><td>2 / 9</td><td>1.452×</td><td>5 / 9</td><td>1.764×</td><td>7 / 18</td><td>1.600×</td></tr></tbody></table></div>
+<p>每档加速比为串联中位数除以融合中位数，达标门槛为 1.5×。汇总对所列用例的加速比取等权几何平均。</p>
+<div class="table"><table><thead><tr><th>计时口径</th><th>18 项串联合计 μs</th><th>18 项融合合计 μs</th><th>合计加速比</th></tr></thead><tbody><tr><td>Eager NPU event</td><td>528.583</td><td>388.275</td><td>1.361×</td></tr>
+<tr><td>NPU 图回放</td><td>537.572</td><td>401.815</td><td>1.338×</td></tr>
+<tr><td>Profiler 设备任务</td><td>537.853</td><td>393.879</td><td>1.366×</td></tr></tbody></table></div>
+<p>合计用时按九档 KV 的 FIRST 与 REUSE 各调用一次，累加 18 项中位数。合计加速比等于串联合计除以融合合计，长耗时组合对结果的影响更大。</p>
+<h3>Eager NPU event</h3>
+<div class="table"><table><thead><tr><th>每请求 KV</th><th>候选列数</th><th>FIRST 串联 μs</th><th>FIRST 融合 μs</th><th>FIRST 加速</th><th>REUSE 串联 μs</th><th>REUSE 融合 μs</th><th>REUSE 加速</th></tr></thead><tbody><tr><td>1K</td><td>256</td><td>12.051</td><td>5.807</td><td>2.075×</td><td>9.706</td><td>2.176</td><td>4.461×</td></tr>
+<tr><td>2K</td><td>512</td><td>12.687</td><td>6.294</td><td>2.016×</td><td>10.136</td><td>2.174</td><td>4.663×</td></tr>
+<tr><td>4K</td><td>1024</td><td>15.896</td><td>10.406</td><td>1.528×</td><td>12.277</td><td>7.407</td><td>1.657×</td></tr>
+<tr><td>8K</td><td>2048</td><td>18.437</td><td>12.537</td><td>1.471×</td><td>13.958</td><td>9.087</td><td>1.536×</td></tr>
+<tr><td>16K</td><td>4096</td><td>24.730</td><td>18.754</td><td>1.319×</td><td>17.511</td><td>12.531</td><td>1.397×</td></tr>
+<tr><td>32K</td><td>8192</td><td>39.769</td><td>28.571</td><td>1.392×</td><td>28.238</td><td>18.811</td><td>1.501×</td></tr>
+<tr><td>64K</td><td>16384</td><td>61.695</td><td>49.363</td><td>1.250×</td><td>41.023</td><td>32.669</td><td>1.256×</td></tr>
+<tr><td>128K</td><td>16384</td><td>63.569</td><td>51.902</td><td>1.225×</td><td>40.990</td><td>32.670</td><td>1.255×</td></tr>
+<tr><td>256K</td><td>16384</td><td>64.735</td><td>54.274</td><td>1.193×</td><td>41.177</td><td>32.843</td><td>1.254×</td></tr></tbody></table></div>
+<h3>NPU 图回放</h3>
+<div class="table"><table><thead><tr><th>每请求 KV</th><th>候选列数</th><th>FIRST 串联 μs</th><th>FIRST 融合 μs</th><th>FIRST 加速</th><th>REUSE 串联 μs</th><th>REUSE 融合 μs</th><th>REUSE 加速</th></tr></thead><tbody><tr><td>1K</td><td>256</td><td>12.761</td><td>6.693</td><td>1.906×</td><td>10.667</td><td>6.418</td><td>1.662×</td></tr>
+<tr><td>2K</td><td>512</td><td>13.339</td><td>6.754</td><td>1.975×</td><td>10.277</td><td>6.440</td><td>1.596×</td></tr>
+<tr><td>4K</td><td>1024</td><td>16.583</td><td>10.571</td><td>1.569×</td><td>12.082</td><td>7.459</td><td>1.620×</td></tr>
+<tr><td>8K</td><td>2048</td><td>18.762</td><td>12.747</td><td>1.472×</td><td>13.814</td><td>9.082</td><td>1.521×</td></tr>
+<tr><td>16K</td><td>4096</td><td>25.476</td><td>19.466</td><td>1.309×</td><td>18.430</td><td>12.540</td><td>1.470×</td></tr>
+<tr><td>32K</td><td>8192</td><td>40.197</td><td>28.999</td><td>1.386×</td><td>28.968</td><td>18.814</td><td>1.540×</td></tr>
+<tr><td>64K</td><td>16384</td><td>61.958</td><td>49.749</td><td>1.245×</td><td>41.477</td><td>32.812</td><td>1.264×</td></tr>
+<tr><td>128K</td><td>16384</td><td>64.838</td><td>51.768</td><td>1.252×</td><td>41.336</td><td>33.694</td><td>1.227×</td></tr>
+<tr><td>256K</td><td>16384</td><td>65.450</td><td>54.785</td><td>1.195×</td><td>41.157</td><td>33.026</td><td>1.246×</td></tr></tbody></table></div>
+<h3>Profiler 设备任务</h3>
+<div class="table"><table><thead><tr><th>每请求 KV</th><th>候选列数</th><th>FIRST 串联 μs</th><th>FIRST 融合 μs</th><th>FIRST 加速</th><th>REUSE 串联 μs</th><th>REUSE 融合 μs</th><th>REUSE 加速</th></tr></thead><tbody><tr><td>1K</td><td>256</td><td>12.405</td><td>6.265</td><td>1.980×</td><td>10.304</td><td>2.878</td><td>3.580×</td></tr>
+<tr><td>2K</td><td>512</td><td>13.355</td><td>6.521</td><td>2.048×</td><td>10.745</td><td>2.933</td><td>3.663×</td></tr>
+<tr><td>4K</td><td>1024</td><td>16.268</td><td>11.020</td><td>1.476×</td><td>12.630</td><td>7.563</td><td>1.670×</td></tr>
+<tr><td>8K</td><td>2048</td><td>18.955</td><td>12.803</td><td>1.481×</td><td>14.498</td><td>8.769</td><td>1.653×</td></tr>
+<tr><td>16K</td><td>4096</td><td>25.650</td><td>19.727</td><td>1.300×</td><td>17.776</td><td>12.418</td><td>1.431×</td></tr>
+<tr><td>32K</td><td>8192</td><td>40.360</td><td>29.408</td><td>1.372×</td><td>28.526</td><td>18.718</td><td>1.524×</td></tr>
+<tr><td>64K</td><td>16384</td><td>61.924</td><td>50.080</td><td>1.237×</td><td>41.789</td><td>33.115</td><td>1.262×</td></tr>
+<tr><td>128K</td><td>16384</td><td>63.630</td><td>51.987</td><td>1.224×</td><td>41.700</td><td>32.581</td><td>1.280×</td></tr>
+<tr><td>256K</td><td>16384</td><td>65.204</td><td>54.535</td><td>1.196×</td><td>42.134</td><td>32.558</td><td>1.294×</td></tr></tbody></table></div>
+<h2 id="section-5">5. 正确性与适用边界</h2>
+<p>主矩阵逐行校验索引有效范围、唯一性、顺序、填充值和入选 BF16 分值。检验基准取原分页 logits 的有效前缀，用 PyTorch TopK 生成分值，逐项零容差对比。DeepSelect 在边界同分时可以选择另一列，因此另外统计两条路径的索引逐项一致率。每档的索引对比仅计一次，FIRST 与 REUSE 均须还原各自的预期输出。</p>
+<p>Eager NPU event 的九组共检查 1152 行，807 行与 DeepSelect 的索引逐项相同，其余 345 行通过所选 BF16 分值、索引与填充校验。</p>
+<p>NPU 图回放 的九组共检查 1152 行，807 行与 DeepSelect 的索引逐项相同，其余 345 行通过所选 BF16 分值、索引与填充校验。</p>
+<p>五组边界用例都采用 Q=11、最高 KV=16513 的非等长上下文，覆盖空行、不足 k、非整块尾部、同分截断和两种公开入口交替复用快照。FP8 的 k=4096 用例覆盖接口上限，FP4 的 W=2048、k=1024 用例覆盖短行 FIRST 双缓冲的上边界。</p>
+<div class="table"><table><thead><tr><th>输入格式</th><th>H</th><th>页长</th><th>块长</th><th>最大块数</th><th>候选容量</th><th>k</th><th>最终运行结果</th></tr></thead><tbody><tr><td>FP4</td><td>12</td><td>128</td><td>8</td><td>32</td><td>256</td><td>17</td><td>PASS</td></tr>
+<tr><td>FP8</td><td>12</td><td>64</td><td>16</td><td>16</td><td>256</td><td>513</td><td>PASS</td></tr>
+<tr><td>FP4</td><td>12</td><td>128</td><td>8</td><td>2048</td><td>16384</td><td>512</td><td>PASS</td></tr>
+<tr><td>FP8</td><td>32</td><td>64</td><td>16</td><td>1024</td><td>16384</td><td>4096</td><td>PASS</td></tr>
+<tr><td>FP4</td><td>32</td><td>128</td><td>8</td><td>256</td><td>2048</td><td>1024</td><td>PASS</td></tr></tbody></table></div>
+<p>板端同时通过已有的 <code>test_paged_sparse_mqa_metadata_contract()</code>。复用物理页并带尾块的附加用例使用 Q=9、H=32、k=127，覆盖三种“原始 KV 字节偏移 / 页字节步长”组合，即 0 / 8704、4 / 8704、4 / 8720。三组均检查了 BF16 TopK，两个公开入口读取同一快照所得的有效分值逐位一致。</p>
+<p>输入有效候选分值须为非 NaN。每行使用的逻辑块号须有效且严格递增，同一请求的查询连续排列并对引用页面采用一致的页表。FP8、页长 64 和块长 16 属于接口范围，本表中的耗时来自上述 FP4 主矩阵。各阶段占比、实际稀疏密度及列数上限都会影响业务收益。</p>
+<h2 id="section-6">6. 交付与复现</h2>
+<p>测试入口包括<a href="../../tests/bench_paged_sparse_mqa_logits_topk.py">功能与 event 性能</a>和<a href="../../tests/profile_paged_sparse_mqa_logits_topk.py">设备任务采集与解析</a>。以下命令在已安装 DeepGemm-Ascend、DeepSelect、torch_npu 和 CANN 的环境中执行，所选设备由 <code>--device</code> 指定。只映射物理 6 号卡时，容器内通常使用逻辑设备 0。</p>
+<pre><code>python tests/bench_paged_sparse_mqa_logits_topk.py --rounds 11 --iterations 24 --csv paged-eager.csv
+python tests/bench_paged_sparse_mqa_logits_topk.py --graph --rounds 11 --iterations 24 --csv paged-graph.csv
+python tests/profile_paged_sparse_mqa_logits_topk.py --trace-dir paged-trace --rounds 25 --csv paged-device.csv</code></pre>
+<div class="table"><table><thead><tr><th>采集口径</th><th>原始样本 CSV</th><th>采集文件 SHA-256</th><th>统一 LF 后 SHA-256</th></tr></thead><tbody><tr><td>Eager NPU event</td><td><a href="../../benchmarks/paged_sparse_mqa_logits_topk_950dt_eager.csv">paged_sparse_mqa_logits_topk_950dt_eager.csv</a></td><td><code>7135b1deb2fcd419b218bbea5c9664afab10c21da4847a9d9fbe4f60dba3283c</code></td><td><code>d3a3ea0951b0c709a87e0e1e26cc027ac6ab258618347caf328b181072a9d13f</code></td></tr>
+<tr><td>NPU 图回放</td><td><a href="../../benchmarks/paged_sparse_mqa_logits_topk_950dt_graph.csv">paged_sparse_mqa_logits_topk_950dt_graph.csv</a></td><td><code>8cdf9796cc9c992580ac787c71da66d92ce781e22bac192ea79c7258d3d6eeb7</code></td><td><code>a856bab27b650040567110ea6a4877d42a3b45daec81f838ee8b39a84d3e7375</code></td></tr>
+<tr><td>Profiler 设备任务</td><td><a href="../../benchmarks/paged_sparse_mqa_logits_topk_950dt_kernel.csv">paged_sparse_mqa_logits_topk_950dt_kernel.csv</a></td><td><code>f5a4ef3b968d517f66288a39d12df9050e3467be48df0412b32de1e2d6b3de11</code></td><td><code>ade88972dc3a71ce625f36b25e21bb211ce55c707e676b38bc28ec8cdd267d3c</code></td></tr></tbody></table></div>
+<p>早期测量单独归档。正式矩阵使用上表三份最终数据。早期采集包括<a href="../../benchmarks/paged_sparse_mqa_logits_topk_baseline_950dt.csv">独立串联基线</a>和<a href="../../benchmarks/paged_sparse_mqa_logits_topk_pilot_950dt.csv">五项配对初测</a>。</p>
+<h2 id="section-7">7. 迭代依据</h2>
+<p>以 256K FIRST 为例，Profiler 测得分页计算、DeepSelect 的中位数分别为 51.454 μs、13.648 μs，融合任务为 54.535 μs。若分页计算时间保持不变，即使完全省去 TopK，这组的参考加速上限也只有 1.267×。要使这组达到 1.5×，还需要减少分页取数、快照写入或打分的耗时。</p>
+<p>小候选集可直接从有效长度生成索引，需单独观察 FIRST 建立快照的代价。对超过 k 的长行，可用 Profiler CSV 中的 <code>sparse_us</code>、<code>select_us</code>、<code>fused_us</code> 判断分别有多少时间用于原分页计算和选择。后续调整跨核划分或选择算法时，应在相同的快照阶段、物理 KV 和候选列数下复测，并同时核对截断同分与跨核行的精度。</p>
+</main></body></html>

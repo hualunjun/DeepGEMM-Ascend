@@ -17,6 +17,7 @@ namespace deep_gemm::mega_gate {
 
 namespace py = pybind11;
 
+template <typename... Launch>
 static std::tuple<torch::Tensor, torch::Tensor> bf16_mega_gate(
     const torch::Tensor& x, const torch::Tensor& weight, uint32_t num_topk,
     bool use_shared_as_routed, uint32_t num_shared_experts, float routed_scaling_factor, int ep_rank,
@@ -25,7 +26,7 @@ static std::tuple<torch::Tensor, torch::Tensor> bf16_mega_gate(
     const std::optional<torch::Tensor>& image_token_mask, const std::optional<torch::Tensor>& fix_routing_mask,
     const std::optional<torch::Tensor>& to_physical_map, const std::optional<torch::Tensor>& logical_count,
     const std::optional<torch::Tensor>& unmapped_topk_idx, const std::optional<torch::Tensor>& force_random,
-    const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& out) {
+    const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& out, const Launch&... launch) {
     // Config checks
     DJ_HOST_ASSERT(x.dim() == 2 and weight.dim() == 2);
     DJ_HOST_ASSERT(x.device().type() == c10::DeviceType::PrivateUse1 or (runtime->get_dry_run() and x.is_meta()));
@@ -95,7 +96,7 @@ static std::tuple<torch::Tensor, torch::Tensor> bf16_mega_gate(
         return std::make_shared<Config>(get_mega_gate_config(m, n, k, num_topk, num_shared_experts, simple_routing, num_fixed_rows));
     });
     const auto& [config, num_k_splits] = *cached;
-    launch_mega_gate({
+    const MegaGateArgs args{
         .config = config,
         .x = x.data_ptr(),
         .weight = weight.data_ptr(),
@@ -130,12 +131,16 @@ static std::tuple<torch::Tensor, torch::Tensor> bf16_mega_gate(
         .has_physical_map = to_physical_map.has_value(),
         .has_unmapped_output = unmapped_topk_idx.has_value(),
         .has_random_routing = force_random.has_value(),
-    });
+    };
+    if constexpr (sizeof...(Launch) == 0)
+        launch_mega_gate(args);
+    else
+        (launch(args), ...);
     return {topk_idx, topk_weights};
 }
 
 static void register_apis(py::module_& m) {
-    m.def("bf16_mega_gate", &bf16_mega_gate,
+    m.def("bf16_mega_gate", &bf16_mega_gate<>,
           py::arg("x"), py::arg("weight"), py::arg("num_topk"), py::arg("use_shared_as_routed"),
           py::arg("num_shared_experts"), py::arg("routed_scaling_factor"), py::arg("ep_rank"),
           py::arg("scoring_func") = "sqrtsoftplus", py::arg("mask") = std::nullopt, py::arg("bias") = std::nullopt,

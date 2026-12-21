@@ -1,0 +1,27 @@
+phase,op,variant,calls,site_us,fused_us,saved_us,site_over_fused,source,note
+decode96,IndexPrologQW,W32 no Cast,5,18.079,9.579,8.500,1.887,kernel_details_linear_split-D1.xlsx,"W32, separate index Q-B"
+decode96,IndexPrologQW,W32 inc Cast,3,20.354,9.579,10.775,2.125,kernel_details_linear_split-D1.xlsx,"D1 includes BF16 Cast, fused W output is FP32"
+decode96,IndexPrologK,page64,3,8.861,6.109,2.752,1.450,kernel_details_linear_split-D1.xlsx,Page attributed by downstream paged MQA symbol
+decode96,IndexPrologK,page128,1,9.858,5.838,4.020,1.689,kernel_details_linear_split-D1.xlsx,Page attributed by downstream paged MQA symbol
+decode96,Paged MQA + TopK,direct 16x6,3,64.089,43.987,20.102,1.457,kernel_details_linear_split-D1.xlsx,"Same D1 calls for both replays, grouping and KV not fully specified"
+decode96,Paged MQA + TopK,direct 96x1,3,64.089,102.003,-37.914,0.628,kernel_details_linear_split-D1.xlsx,"Same D1 calls for both replays, grouping and KV not fully specified"
+decode96,Paged Sparse MQA + TopK,FIRST 16x6,1,79.412,61.775,17.637,1.286,kernel_details_linear_split-D1.xlsx,"Same D1 calls for both replays, grouping and KV not fully specified"
+decode96,Paged Sparse MQA + TopK,FIRST 96x1,1,79.412,103.894,-24.482,0.764,kernel_details_linear_split-D1.xlsx,"Same D1 calls for both replays, grouping and KV not fully specified"
+decode96,Paged Sparse MQA + TopK,REUSE 16x6,3,43.149,34.112,9.037,1.265,kernel_details_linear_split-D1.xlsx,"Same D1 calls for both replays, grouping and KV not fully specified"
+decode96,Paged Sparse MQA + TopK,REUSE 96x1,3,43.149,40.703,2.446,1.060,kernel_details_linear_split-D1.xlsx,"Same D1 calls for both replays, grouping and KV not fully specified"
+decode96,Paged MQA + TopK,candidate + token,1,134.520,,,,kernel_details_linear_split-D1.xlsx,Includes both block and token selection
+decode96,MegaCompressor,16x6 FP4,3,38.217,19.946,18.271,1.916,kernel_details_linear_split-D1.xlsx,"C2, same three D1 calls, grouping and cache type not confirmed"
+decode96,MegaCompressor,16x6 FP8,3,38.217,18.786,19.431,2.034,kernel_details_linear_split-D1.xlsx,"C2, same three D1 calls, grouping and cache type not confirmed"
+decode96,MegaCompressor,96x1 FP4,3,38.217,18.374,19.843,2.080,kernel_details_linear_split-D1.xlsx,"C2, same three D1 calls, grouping and cache type not confirmed"
+decode96,MegaCompressor,96x1 FP8,3,38.217,18.043,20.174,2.118,kernel_details_linear_split-D1.xlsx,"C2, same three D1 calls, grouping and cache type not confirmed"
+decode96,MegaMHC + MegaGate,384 experts,40,19.9735,15.045,4.9285,1.328,kernel_details_linear_split-D1.xlsx,"Adjacent pairs on stream 26, excludes 128 experts"
+prefill4096,IndexPrologQW,W32 inc Cast,6,121.081,67.062,54.019,1.806,onelinear_split_kernel_details.csv,FP32 weights in fusion
+prefill4096,IndexPrologK,page64,6,14.085,12.762,1.323,1.104,onelinear_split_kernel_details.csv,independent fusion
+prefill4096,IndexPrologK,page128,2,20.9005,17.976,2.9245,1.163,onelinear_split_kernel_details.csv,independent fusion
+prefill4096,MegaMHC + MegaGate,384 experts,40,211.9515,207.199,4.7525,1.023,onelinear_split_kernel_details.csv,independent fusion
+prefill4096,MQA + TopK,KV=2048,3,553.595,236.6825,316.9125,2.339,onelinear_split_kernel_details.csv,per layer with ordered output
+prefill_compact,Sparse MQA + TopK,"Q=1, source KV=4096",4,10.4165,7.3555,3.061,1.416,onelinear_split_kernel_details.csv,synthetic candidates
+prefill4096,MQA + TopK,KV=4096,3,919.786,341.8245,577.9615,2.691,onelinear_split_kernel_details.csv,per layer with ordered output
+prefill_compact,Sparse MQA + TopK,"Q=1, source KV=8192",4,18.170,12.1345,6.0355,1.497,onelinear_split_kernel_details.csv,synthetic candidates
+prefill4096,MegaCompressor,1x4096 FP4,6,154.266,120.7525,33.5135,1.278,onelinear_split_kernel_details.csv,cache format unrecorded
+prefill4096,MegaCompressor,1x4096 FP8,6,154.266,118.741,35.525,1.299,onelinear_split_kernel_details.csv,cache format unrecorded

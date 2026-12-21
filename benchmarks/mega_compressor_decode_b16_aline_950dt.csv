@@ -1,0 +1,22 @@
+case,variant,card,written_records,median_us,min_us,max_us,state_diff_vs_cpu,output_diff_vs_local,max_abs_vs_local,cache_byte_diff_vs_local,diff_vs_direct_norm,diff_vs_bf16_pool,check
+b16s6_mixed,aline,4,48,14.6021875,14.0353125,14.744875,0,6368,0.03125,137,1,6367,outside_bf16_bound
+b16s6_mixed,local,4,48,15.974375,15.703625,16.3651875,0,0,0.0,0,6367,1,passed
+b16s6_mixed,rounded,4,48,14.61425,14.4743125,14.80625,0,0,0.0,0,6367,1,passed
+b16s6_even,aline,4,48,11.8673125,11.7458125,12.457125,0,6347,0.03125,135,0,6347,separate parity diagnostic
+b16s6_even,local,4,48,15.2608125,14.989875,15.372125,0,0,0.0,0,6347,2,separate parity diagnostic
+b16s6_even,rounded,4,48,12.0176875,11.9250625,12.3521875,0,1,0.0078125,0,6348,1,separate parity diagnostic
+b16s6_odd,aline,4,48,14.6659375,14.3491875,15.04775,0,6407,0.03125,142,1,6407,separate parity diagnostic
+b16s6_odd,local,4,48,15.3168125,15.24375,15.490375,0,0,0.0,0,6406,0,separate parity diagnostic
+b16s6_odd,rounded,4,48,14.5514375,14.407875,14.6809375,0,1,9.5367431640625e-07,0,6406,1,separate parity diagnostic
+b16s1_mixed,aline,4,8,11.588625,11.339375,12.016375,0,1062,0.03125,21,0,1062,outside_bf16_bound
+b16s1_mixed,local,4,8,9.431875,9.3725625,9.694,0,0,0.0,0,1062,0,passed
+b16s1_mixed,rounded,4,8,11.3865,11.01025,11.7435625,0,0,0.0,0,1062,0,passed
+b16s1_even,aline,4,0,9.2159375,8.8808125,9.368875,0,0,0.0,0,0,0,separate parity diagnostic
+b16s1_even,local,4,0,7.074625,6.96725,7.2545,0,0,0.0,0,0,0,separate parity diagnostic
+b16s1_even,rounded,4,0,9.26875,8.7111875,9.7109375,0,0,0.0,0,0,0,separate parity diagnostic
+b16s1_odd,aline,4,16,11.2679375,11.1124375,11.8429375,0,2105,0.03125,50,0,2105,separate parity diagnostic
+b16s1_odd,local,4,16,9.98675,9.8131875,10.1531875,0,0,0.0,0,2105,0,separate parity diagnostic
+b16s1_odd,rounded,4,16,11.435875,11.120875,11.721125,0,0,0.0,0,2105,0,separate parity diagnostic
+b96s1_mixed,aline,4,48,18.7300625,18.3640625,18.92475,0,6330,0.03125,172,0,6330,outside_bf16_bound
+b96s1_mixed,local,4,48,18.2004375,18.077125,18.372125,0,0,0.0,0,6330,0,passed
+b96s1_mixed,rounded,4,48,18.672375,17.894375,18.91175,0,0,0.0,0,6330,0,passed

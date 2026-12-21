@@ -52,14 +52,19 @@ __aicore__ inline void print_peer_timeout(uint32_t rank_idx, uint32_t aiv_idx, u
                          rank_idx, aiv_idx, peer_idx, prefix, wait_done);
 }
 
-template <const auto& kWorkspace>
+// Small decode polls one counter per block. The reserved workspace stride stays fixed.
+template <bool kBalanceDecodeRows>
+inline constexpr uint32_t kActiveProgressShards = kBalanceDecodeRows ? 1 : layout::kNumProgressShards;
+
+template <const auto& kWorkspace, uint32_t kShards = layout::kNumProgressShards>
 __aicore__ inline bool is_block_ready(__gm__ uint8_t* buffer, layout::ProgressStage stage,
                                       uint32_t progress_slot_idx, uint32_t num_expected_completions) {
     constexpr auto& kConfig = kWorkspace.config;
+    static_assert(kShards > 0 and kShards <= layout::kNumProgressShards);
     // Each shard increases monotonically; their sum cannot publish readiness early
     uint32_t completed = 0;
     #pragma unroll
-    for (uint32_t shard_idx = 0; shard_idx < layout::kNumProgressShards; ++ shard_idx)
+    for (uint32_t shard_idx = 0; shard_idx < kShards; ++ shard_idx)
         completed += asc_load_dev(kWorkspace.progress.blocks.template get_ptr<uint8_t>(buffer,
             kConfig.get_progress_idx(stage, progress_slot_idx, shard_idx, kWorkspace.num_max_progress_blocks)));
     return completed >= num_expected_completions;
@@ -70,11 +75,11 @@ __aicore__ __forceinline__ void backoff(uint64_t cycles = 64u) {
     while (static_cast<uint64_t>(asc_get_system_cycle()) < until) {}
 }
 
-template <const auto& kWorkspace>
+template <const auto& kWorkspace, uint32_t kShards = layout::kNumProgressShards>
 __aicore__ inline void wait_for_block(__gm__ uint8_t* buffer, uint32_t rank_idx, layout::ProgressStage stage,
                                       uint32_t progress_slot_idx, uint32_t num_expected_completions) {
     wait_until([&]() __aicore__ {
-        if (is_block_ready<kWorkspace>(buffer, stage, progress_slot_idx, num_expected_completions))
+        if (is_block_ready<kWorkspace, kShards>(buffer, stage, progress_slot_idx, num_expected_completions))
             return true;
         backoff();
         return false;
@@ -93,7 +98,7 @@ __aicore__ inline void wait_for_block(__gm__ uint8_t* buffer, uint32_t rank_idx,
 } while (false)
 
 // Dispatch, source prefixes, and optional reverse mapping share one VF lifetime
-template <const auto& kWorkspace, bool kLowLatency>
+template <const auto& kWorkspace, bool kLowLatency, bool kPeerReturn = false>
 __simt_vf__ __aicore__ __launch_bounds__(layout::kNumDispatchThreads)
 void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx, uint32_t core_idx,
                      __ubuf__ const int64_t* ub_offsets, __gm__ int32_t* cumulative_local_expert_recv_stats) {
@@ -229,7 +234,8 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                 src_m_end_ptr[src_rank_idx] = prefix;
         }
         if (thread_idx == 0) {
-            *kWorkspace.expert_src_m_stride.get_ptr(buffer, local_expert_idx) = get_src_m_stride(carry, num_src_ranks);
+            *kWorkspace.expert_src_m_stride.get_ptr(buffer, local_expert_idx) =
+                kPeerReturn ? 1u : get_src_m_stride(carry, num_src_ranks);
             if (cumulative_local_expert_recv_stats != nullptr)
                 asc_atomic_add(cumulative_local_expert_recv_stats + local_expert_idx, static_cast<int32_t>(carry));
             num_contributed_m_blocks += kConfig.template get_routed_m_blocks<kLowLatency>(carry);

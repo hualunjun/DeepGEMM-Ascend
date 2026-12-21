@@ -9,7 +9,6 @@ from pathlib import Path
 from setuptools import find_packages
 from setuptools.command.build_py import build_py
 from torch.utils.cpp_extension import CppExtension, BuildExtension
-from scripts.generate_pyi import generate_pyi_file
 
 
 DG_SKIP_BUILD = int(os.getenv('DG_SKIP_BUILD', '0')) == 1
@@ -117,6 +116,8 @@ class CustomBuildPy(build_py):
             shutil.copytree(os.path.join(current_dir, name), dst)
 
     def generate_pyi_file(self):
+        from scripts.generate_pyi import generate_pyi_file
+
         generate_pyi_file(name='_C', root='./csrc/apis', output_dir='./stubs')
         pyi_source = os.path.join(current_dir, 'stubs', '_C.pyi')
         pyi_target = os.path.join(self.build_lib, 'deep_gemm', '_C.pyi')

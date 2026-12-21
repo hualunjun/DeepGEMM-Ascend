@@ -8,6 +8,7 @@
 #include <pybind11/stl.h>
 #include <torch/torch.h>
 
+#include "mega_gate.hpp"
 #include "../jit_kernels/mega_mhc.hpp"
 
 namespace deep_gemm::mega_mhc {
@@ -68,7 +69,8 @@ namespace py = pybind11;
  * H must be a positive multiple of 1024 and fit the kernel UB layout; T must fit in int32.
  * Nonempty execution requires 32 AI cores; T == 0 returns after validation.
  */
-static void mega_mhc(const torch::Tensor& x,
+template <typename... Routing>
+static auto mega_mhc(const torch::Tensor& x,
                      const torch::Tensor& residual,
                      const torch::Tensor& shifted_prev_mix,
                      const torch::Tensor& post_mix,
@@ -94,11 +96,11 @@ static void mega_mhc(const torch::Tensor& x,
                      const std::optional<torch::Tensor>& y_gemm_sf,
                      const std::optional<torch::Tensor>& y_routed_sf,
                      const std::optional<torch::Tensor>& y_shared_sf,
-                     const int& shared_sf_block_m) {
+                     const int& shared_sf_block_m, const Routing&... routing) {
     using namespace layout::mega_mhc;
     constexpr uint32_t kHiddenPerSFWord = 64;
 
-    DJ_HOST_ASSERT(y_bf16.has_value() or y_fp8.has_value(), "provide at least one of y_bf16 and y_fp8");
+    DJ_HOST_ASSERT(sizeof...(Routing) > 0 or y_bf16.has_value() or y_fp8.has_value(), "provide at least one of y_bf16 and y_fp8");
     DJ_HOST_ASSERT(not (y_gemm_sf.has_value() and y_routed_sf.has_value()), "provide only one of y_gemm_sf and y_routed_sf");
     const auto& y_sf = y_routed_sf.has_value() ? y_routed_sf : y_gemm_sf;
     DJ_HOST_ASSERT(y_fp8.has_value() == y_sf.has_value(), "y_fp8 requires exactly one of y_gemm_sf and y_routed_sf, and vice versa");
@@ -150,19 +152,27 @@ static void mega_mhc(const torch::Tensor& x,
             DJ_HOST_ASSERT(y_sf->stride(0) == 1 and y_sf->stride(1) >= num_tokens and y_sf->stride(1) % 4 == 0,
                            "y_gemm_sf must be column-major with stride(0) == 1 and a T stride divisible by 4 and at least T");
     }
-    if (num_tokens == 0)
-        return;
-
-    launch_mega_mhc(x, residual, post_mix, comb_res_mix, new_residual, fn,
-                    mix_scales, mix_bases, new_prev_mix, new_post_mix, new_comb_res_mix,
-                    hc_norm_eps, hc_pre_eps, hc_post_scale, sinkhorn_eps, num_sinkhorn_iters, shifted_prev_mix,
-                    rmsnorm_weight, rmsnorm_eps, rmsnorm_scale,
-                    y_bf16, y_fp8, y_sf);
+    const auto launch = [&](const std::optional<torch::Tensor>& normalized, const MegaGateArgs* gate) {
+        launch_mega_mhc(x, residual, post_mix, comb_res_mix, new_residual, fn,
+                        mix_scales, mix_bases, new_prev_mix, new_post_mix, new_comb_res_mix,
+                        hc_norm_eps, hc_pre_eps, hc_post_scale, sinkhorn_eps, num_sinkhorn_iters, shifted_prev_mix,
+                        rmsnorm_weight, rmsnorm_eps, rmsnorm_scale, normalized, y_fp8, y_sf, gate);
+    };
+    if constexpr (sizeof...(Routing) == 0) {
+        if (num_tokens != 0)
+            launch(y_bf16, nullptr);
+    } else {
+        // Keep exactly the BF16 rounding seen by standalone MegaGate, including FP8-only callers.
+        const auto y = y_bf16 ? *y_bf16 : torch::empty_like(x);
+        return ::deep_gemm::mega_gate::bf16_mega_gate(y, routing..., [&](const MegaGateArgs& gate) {
+            launch(y, &gate);
+        });
+    }
 }
 
 static void register_apis(pybind11::module_& m) {
     m.def("mega_mhc",
-          &mega_mhc,
+          &mega_mhc<>,
           py::arg("x"),
           py::arg("residual"),
           py::arg("shifted_prev_mix"),
@@ -190,6 +200,32 @@ static void register_apis(pybind11::module_& m) {
           py::arg("y_routed_sf") = std::nullopt,
           py::arg("y_shared_sf") = std::nullopt,
           py::arg("shared_sf_block_m") = 0);
+    using Tensor = torch::Tensor;
+    using Opt = std::optional<Tensor>;
+    using Out = std::optional<std::tuple<Tensor, Tensor>>;
+    m.def("mega_mhc_gate",
+          &mega_mhc<Tensor, uint32_t, bool, uint32_t, float, int, std::string,
+                    Opt, Opt, Opt, Opt, Opt, Opt, Opt, Opt, Opt, Out>,
+          "Run shifted mHC and route its normalized BF16 activation in one kernel. "
+          "Returns (topk_idx, topk_weights); mHC outputs are written in place.",
+          py::arg("x"), py::arg("residual"), py::arg("shifted_prev_mix"), py::arg("post_mix"),
+          py::arg("comb_res_mix"), py::arg("fn"), py::arg("mix_scales"), py::arg("mix_bases"),
+          py::arg("hc_mult"), py::arg("hc_norm_eps"), py::arg("hc_pre_eps"), py::arg("hc_post_scale"),
+          py::arg("sinkhorn_eps"), py::arg("num_sinkhorn_iters"), py::arg("rmsnorm_weight"),
+          py::arg("rmsnorm_eps"), py::arg("rmsnorm_scale"), py::arg("new_residual"),
+          py::arg("new_prev_mix"), py::arg("new_post_mix"), py::arg("new_comb_res_mix"),
+          py::arg("y_bf16") = std::nullopt, py::arg("y_fp8") = std::nullopt,
+          py::arg("y_gemm_sf") = std::nullopt, py::arg("y_routed_sf") = std::nullopt,
+          py::arg("y_shared_sf") = std::nullopt, py::arg("shared_sf_block_m") = 0,
+          py::kw_only(), py::arg("gate_weight"), py::arg("num_topk"),
+          py::arg("use_shared_as_routed") = false, py::arg("num_shared_experts") = 0,
+          py::arg("routed_scaling_factor") = 1.0f, py::arg("ep_rank") = 0,
+          py::arg("scoring_func") = "sqrtsoftplus", py::arg("mask") = std::nullopt,
+          py::arg("bias") = std::nullopt, py::arg("image_bias") = std::nullopt,
+          py::arg("image_token_mask") = std::nullopt, py::arg("fix_routing_mask") = std::nullopt,
+          py::arg("to_physical_map") = std::nullopt, py::arg("logical_count") = std::nullopt,
+          py::arg("unmapped_topk_idx") = std::nullopt, py::arg("force_random") = std::nullopt,
+          py::arg("out") = std::nullopt);
 }
 
 } // namespace deep_gemm::mega_mhc

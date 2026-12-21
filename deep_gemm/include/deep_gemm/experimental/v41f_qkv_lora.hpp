@@ -385,9 +385,9 @@ __simd_vf__ inline void vf_nd_to_nz(__ubuf__ uint8_t* src, __ubuf__ uint8_t* dst
 }
 
 // Stage the first projection's weight tiles before Q/KV transformation
-template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t kNumL1Stages, bool kSingleMBlock, asc_load_l2_cache_mode kL2CtrlB>
+template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t kNumL1Stages, bool kSingleMBlock, asc_load_l2_cache_mode kL2CtrlB, uint32_t BLOCK_K>
 __aicore__ inline void stage_qkv_weight(__gm__ float8_e4m3_t* weights, uint32_t shape_m) {
-    constexpr uint32_t SHAPE_N = kQKVDim, SHAPE_K = kHidden, BLOCK_K = 256;
+    constexpr uint32_t SHAPE_N = kQKVDim, SHAPE_K = kHidden;
     constexpr uint32_t FRAC_K = get_frac_k<uint8_t>();
     constexpr uint32_t kNumRawStages = 2, kHalfN = BLOCK_N / 2, kNumKBlocks = SHAPE_K / BLOCK_K;
     constexpr uint32_t kNumMaxNZStages = UBSizeBytes / ((2 * kHalfN + 1) * BLOCK_K);
@@ -565,7 +565,17 @@ __aicore__ inline void stage_q_weight(__gm__ float8_e4m3_t* weights, uint32_t sh
 }
 
 // Project X into the Q and KV latent representations
-template <uint32_t kTileM, bool kSingleMBlock>
+// FP8 FRACTAL_NZ is [K/32, N/16, 16, 32]. A tail wave has fewer
+// live rows, but uses the full GM pitch and the original L1 tile pitch.
+template <uint32_t N>
+__aicore__ inline void load_projection_nz(l1_ptr<float8_e4m3_t> dst, __gm__ float8_e4m3_t* weight,
+                                           uint32_t n, uint32_t k, uint32_t rows, asc_load_l2_cache_mode ctrl) {
+    // Each K fragment spans N rows of 32 bytes in GM.
+    const gm_ptr<float8_e4m3_t> src(N, reinterpret_cast<uintptr_t>(weight));
+    copy_gm_to_l1<true>(dst, src.index(k, uint64_t(n) * kDataBlockBytes), rows, dst.shape_k, ctrl, 1, N);
+}
+
+template <uint32_t kTileM, bool kSingleMBlock, bool kWANZ>
 __aicore__ __forceinline__ void qkv_projection(
     __gm__ float8_e4m3_t* x, __gm__ float8_e4m3_t* wa,
     __gm__ int16_t* x_sf, __gm__ int16_t* wa_sf,
@@ -575,14 +585,20 @@ __aicore__ __forceinline__ void qkv_projection(
     const gm_ptr<float8_e4m3_t, Major::K> gm_b(kHidden, reinterpret_cast<uintptr_t>(wa));
     const gm_ptr<bfloat16_t, Major::K> gm_d(kQKVDim, reinterpret_cast<uintptr_t>(qkv));
     constexpr uint32_t BLOCK_M = kTileM <= 128 ? kTileM : aligned(kTileM / 2, 16u);
-    constexpr uint32_t BLOCK_N = kTileM <= 128 ? 64 : 112, BLOCK_K = 256;
+    constexpr uint32_t BLOCK_N = kTileM <= 128 ? 64 : 112;
+    // Stage a wider span of weights in L1 while keeping two independent L0 tiles.
+    constexpr bool kDecode = kSingleMBlock and kTileM == 16;
+    constexpr bool kWideK = not kWANZ and kSingleMBlock and (kTileM == 96 or kTileM == 128);
+    constexpr uint32_t MAD_K = kDecode ? 512 : 256;
+    constexpr uint32_t BLOCK_K = kDecode ? 2560 : (kWideK ? 1280 : MAD_K);
     constexpr uint32_t SHAPE_N = kQKVDim, SHAPE_K = kHidden, kNumKBlocks = SHAPE_K / BLOCK_K;
     constexpr uint32_t kNumL0Stages = 2, kNumL1SFStages = 2, kShapeSFK = SHAPE_K / MX_SF_DIVISOR;
-    constexpr uint32_t kNumL1Stages = 4, kSFPairsPerKBlock = BLOCK_K / MX_SF_DIVISOR;
+    constexpr uint32_t kNumL1Stages = (kDecode or kWideK) ? 2 : 1024 / BLOCK_K, kSFPairsPerKBlock = BLOCK_K / MX_SF_DIVISOR;
     constexpr uint32_t kChunkSFK = kNumL1Stages * kSFPairsPerKBlock;
-    static_assert(kNumKBlocks % kNumL1Stages == 0);
+    static_assert(SHAPE_K % BLOCK_K == 0 and BLOCK_K % MAD_K == 0 and kNumKBlocks % kNumL1Stages == 0);
     constexpr auto kL2CtrlA = asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
-    constexpr auto kL2CtrlB = kSingleMBlock ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
+    // Allow native NZ weights to remain resident across repeated decode calls.
+    constexpr auto kL2CtrlB = kSingleMBlock and not kWANZ ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
     constexpr auto kL2CtrlStoreCd = asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM;
     const gm_ptr<int16_t, Major::MN> gm_sfa(x_sf_stride, reinterpret_cast<uintptr_t>(x_sf), uint64_t(x_sf_stride) * kShapeSFK);
     const gm_ptr<int16_t, Major::MN> gm_sfb(SHAPE_N, reinterpret_cast<uintptr_t>(wa_sf), uint64_t(SHAPE_N) * kShapeSFK);
@@ -592,8 +608,8 @@ __aicore__ __forceinline__ void qkv_projection(
     constexpr l1_ptr<float8_e4m3_t, Major::K> l1b(BLOCK_N, BLOCK_K, l1a.offset(kNumL1Stages));
     constexpr l1_ptr<int16_t> l1_sfa(BLOCK_M, kChunkSFK, l1b.offset(kNumL1Stages));
     constexpr l1_ptr<int16_t> l1_sfb(BLOCK_N, kChunkSFK, l1_sfa.offset(kNumL1SFStages));
-    constexpr l0a_ptr<float8_e4m3_t> l0a(BLOCK_M, BLOCK_K);
-    constexpr l0b_ptr<float8_e4m3_t> l0b(BLOCK_N, BLOCK_K);
+    constexpr l0a_ptr<float8_e4m3_t> l0a(BLOCK_M, MAD_K);
+    constexpr l0b_ptr<float8_e4m3_t> l0b(BLOCK_N, MAD_K);
     constexpr l0c_ptr<float> l0c(BLOCK_M, BLOCK_N);
     static_assert(l1_sfb.offset(kNumL1SFStages) <= L1SizeBytes, "L1 overflow");
     static_assert(l0a.offset(kNumL0Stages) <= L0ASizeBytes and l0b.offset(kNumL0Stages) <= L0BSizeBytes and l0c.offset(1) <= L0CSizeBytes);
@@ -612,8 +628,10 @@ __aicore__ __forceinline__ void qkv_projection(
         notify<PIPE_MTE1, PIPE_MTE2, kNumL1Stages>(kL1Empty);
         notify<PIPE_MTE1, PIPE_MTE2, kNumL1SFStages>(kSFEmpty);
 
-        set_intra_blocks<PIPE_MTE1, kNumL1Stages, kWeightFreeEventBase>(0);
-        set_intra_blocks<PIPE_MTE1, kNumL1Stages, kWeightFreeEventBase>(1);
+        if constexpr (not kWANZ) {
+            set_intra_blocks<PIPE_MTE1, kNumL1Stages, kWeightFreeEventBase>(0);
+            set_intra_blocks<PIPE_MTE1, kNumL1Stages, kWeightFreeEventBase>(1);
+        }
 
         Scheduler<GemmType::Normal, BLOCK_M, BLOCK_N, kNumAICores> scheduler(core_idx, shape_m, SHAPE_N);
         uint32_t m_block_idx, n_block_idx, sf_stage_idx = 0, l0_stage_idx = 0;
@@ -627,13 +645,14 @@ __aicore__ __forceinline__ void qkv_projection(
             const auto sfb = gm_sfb.index(n_idx, 0);
             const uint32_t actual_m = scheduler.get_actual_m(m_block_idx);
             auto l0c_tile = l0c[0].as_mad_aligned(actual_m, BLOCK_N);
-            for (uint32_t k_block_idx = 0; k_block_idx < kNumKBlocks; ++ k_block_idx, l0_stage_idx = (l0_stage_idx + 1) % kNumL0Stages) {
+            for (uint32_t k_block_idx = 0; k_block_idx < kNumKBlocks; ++ k_block_idx) {
                 const uint32_t k_idx = k_block_idx * BLOCK_K, l1_stage_idx = k_block_idx % kNumL1Stages;
-                const auto sf_pair_idx = uint16_t(l1_stage_idx * kSFPairsPerKBlock);
 
                 // Load data and 4-block scale chunks from GM to L1
                 wait<PIPE_MTE1, PIPE_MTE2>(kL1Empty, l1_stage_idx);
                 copy_gm_to_l1(l1a[l1_stage_idx], a.index(0, k_idx), actual_m, BLOCK_K, kL2CtrlA);
+                if constexpr (kWANZ)
+                    load_projection_nz<SHAPE_N>(l1b[l1_stage_idx], wa, n_idx, k_idx, BLOCK_N, kL2CtrlB);
                 notify<PIPE_MTE2, PIPE_MTE1>(kL1Full, l1_stage_idx);
                 if (l1_stage_idx == 0) {
                     wait<PIPE_MTE1, PIPE_MTE2>(kSFEmpty, sf_stage_idx);
@@ -642,27 +661,33 @@ __aicore__ __forceinline__ void qkv_projection(
                     notify<PIPE_MTE2, PIPE_MTE1>(kSFFull, sf_stage_idx);
                 }
 
-                wait_intra_block(PIPE_MTE1, 0, kWeightReadyEventBase + l1_stage_idx);
-                wait_intra_block(PIPE_MTE1, 1, kWeightReadyEventBase + l1_stage_idx);
+                if constexpr (not kWANZ) {
+                    wait_intra_block(PIPE_MTE1, 0, kWeightReadyEventBase + l1_stage_idx);
+                    wait_intra_block(PIPE_MTE1, 1, kWeightReadyEventBase + l1_stage_idx);
+                }
                 wait<PIPE_MTE2, PIPE_MTE1>(kL1Full, l1_stage_idx);
 
-                auto l0a_tile = l0a[l0_stage_idx].as_mad_aligned(actual_m, BLOCK_K);
-                auto l0b_tile = l0b[l0_stage_idx].as_mad_aligned(BLOCK_N, BLOCK_K);
+                for (uint32_t inner_k = 0; inner_k < BLOCK_K; inner_k += MAD_K, l0_stage_idx = (l0_stage_idx + 1) % kNumL0Stages) {
+                    const auto sf_pair_idx = uint16_t(l1_stage_idx * kSFPairsPerKBlock + inner_k / MX_SF_DIVISOR);
+                    auto l0a_tile = l0a[l0_stage_idx].as_mad_aligned(actual_m, MAD_K);
+                    auto l0b_tile = l0b[l0_stage_idx].as_mad_aligned(BLOCK_N, MAD_K);
 
-                wait<PIPE_M, PIPE_MTE1>(kL0Empty, l0_stage_idx);
-                copy_l1_to_l0a(l0a_tile, l1a[l1_stage_idx], 0, 0);
-                copy_l1_to_l0b(l0b_tile, l1b[l1_stage_idx], 0, 0);
-                if (l1_stage_idx == 0)
-                    wait<PIPE_MTE2, PIPE_MTE1>(kSFFull, sf_stage_idx);
-                copy_l1_to_l0a_mx(l0a_tile, l1_sfa[sf_stage_idx], 0, sf_pair_idx, BLOCK_K);
-                copy_l1_to_l0b_mx(l0b_tile, l1_sfb[sf_stage_idx], 0, sf_pair_idx, BLOCK_K);
-                notify<PIPE_MTE1, PIPE_M>(kL0Full, l0_stage_idx);
+                    wait<PIPE_M, PIPE_MTE1>(kL0Empty, l0_stage_idx);
+                    copy_l1_to_l0a(l0a_tile, l1a[l1_stage_idx], 0, inner_k);
+                    copy_l1_to_l0b(l0b_tile, l1b[l1_stage_idx], 0, inner_k);
+                    if (l1_stage_idx == 0 and inner_k == 0)
+                        wait<PIPE_MTE2, PIPE_MTE1>(kSFFull, sf_stage_idx);
+                    copy_l1_to_l0a_mx(l0a_tile, l1_sfa[sf_stage_idx], 0, sf_pair_idx, MAD_K);
+                    copy_l1_to_l0b_mx(l0b_tile, l1_sfb[sf_stage_idx], 0, sf_pair_idx, MAD_K);
+                    notify<PIPE_MTE1, PIPE_M>(kL0Full, l0_stage_idx);
 
-                wait<PIPE_MTE1, PIPE_M>(kL0Full, l0_stage_idx);
-                mad(l0c_tile, l0a_tile, l0b_tile, actual_m, BLOCK_N, BLOCK_K,
-                    k_block_idx == kNumKBlocks - 1 ? asc_unit_flag_mode::ENABLE_UPDATE : asc_unit_flag_mode::ENABLE_KEEP,
-                    k_block_idx == 0);
-                notify<PIPE_M, PIPE_MTE1>(kL0Empty, l0_stage_idx);
+                    wait<PIPE_MTE1, PIPE_M>(kL0Full, l0_stage_idx);
+                    const bool last_mad = k_block_idx + 1 == kNumKBlocks and inner_k + MAD_K == BLOCK_K;
+                    mad(l0c_tile, l0a_tile, l0b_tile, actual_m, BLOCK_N, MAD_K,
+                        last_mad ? asc_unit_flag_mode::ENABLE_UPDATE : asc_unit_flag_mode::ENABLE_KEEP,
+                        k_block_idx == 0 and inner_k == 0);
+                    notify<PIPE_M, PIPE_MTE1>(kL0Empty, l0_stage_idx);
+                }
 
                 // Store the final accumulated tile directly from L0C to GM
                 if (k_block_idx == kNumKBlocks - 1)
@@ -670,8 +695,10 @@ __aicore__ __forceinline__ void qkv_projection(
                                    l0c_tile, actual_m, BLOCK_N, gm_d.stride_outer, kL2CtrlStoreCd);
 
                 // Release L1 data and completed scale chunks
-                set_intra_block(PIPE_MTE1, 0, kWeightFreeEventBase + l1_stage_idx);
-                set_intra_block(PIPE_MTE1, 1, kWeightFreeEventBase + l1_stage_idx);
+                if constexpr (not kWANZ) {
+                    set_intra_block(PIPE_MTE1, 0, kWeightFreeEventBase + l1_stage_idx);
+                    set_intra_block(PIPE_MTE1, 1, kWeightFreeEventBase + l1_stage_idx);
+                }
                 notify<PIPE_MTE1, PIPE_MTE2>(kL1Empty, l1_stage_idx);
                 if (l1_stage_idx + 1 == kNumL1Stages) {
                     notify<PIPE_MTE1, PIPE_MTE2>(kSFEmpty, sf_stage_idx);
@@ -679,8 +706,10 @@ __aicore__ __forceinline__ void qkv_projection(
                 }
             }
         }
-        wait_intra_block(PIPE_MTE1, 0, kWeightDrainEvent);
-        wait_intra_block(PIPE_MTE1, 1, kWeightDrainEvent);
+        if constexpr (not kWANZ) {
+            wait_intra_block(PIPE_MTE1, 0, kWeightDrainEvent);
+            wait_intra_block(PIPE_MTE1, 1, kWeightDrainEvent);
+        }
         wait<PIPE_M, PIPE_MTE1, kNumL0Stages>(kL0Empty);
         wait<PIPE_MTE1, PIPE_MTE2, kNumL1Stages>(kL1Empty);
         wait<PIPE_MTE1, PIPE_MTE2, kNumL1SFStages>(kSFEmpty);
@@ -690,13 +719,15 @@ __aicore__ __forceinline__ void qkv_projection(
         asc_sync_inter_wait(PIPE_FIX, 0);
         set_intra_block(PIPE_FIX, 0, kQKVReadyEvent);
         set_intra_block(PIPE_FIX, 1, kQKVReadyEvent);
-    } else {
-        stage_qkv_weight<BLOCK_M, BLOCK_N, kNumL1Stages, kSingleMBlock, kL2CtrlB>(gm_b.ptr(), shape_m);
+    } else if constexpr (not kWANZ) {
+        stage_qkv_weight<BLOCK_M, BLOCK_N, kNumL1Stages, kSingleMBlock, kL2CtrlB, BLOCK_K>(gm_b.ptr(), shape_m);
     }
 }
 
+#include <deep_gemm/experimental/v41f_qkv_lora_early_wb2.hpp>
+
 // Project the normalized and quantized Q latent representation
-template <uint32_t SHAPE_N, uint32_t BLOCK_M, bool kSingleMBlock>
+template <uint32_t SHAPE_N, uint32_t BLOCK_M, bool kSingleMBlock, bool kWANZ, bool kWBNZ>
 __aicore__ __forceinline__ void q_projection(
     __gm__ float8_e4m3_t* qa, __gm__ float8_e4m3_t* wb,
     __gm__ int16_t* qa_sf, __gm__ int16_t* wb_sf,
@@ -723,7 +754,7 @@ __aicore__ __forceinline__ void q_projection(
     constexpr uint32_t kNumMaxL1Stages = (L1SizeBytes - BLOCK_M * SHAPE_K - (BLOCK_M * kNumSFAStages + BLOCK_N * kNumL1SFStages) * kShapeSFK * sizeof(int16_t)) / (BLOCK_N * BLOCK_K);
     constexpr uint32_t kNumL1Stages = kNumMaxL1Stages < 4 ? kNumMaxL1Stages : 4;
     constexpr auto kL2CtrlA = asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
-    constexpr auto kL2CtrlB = kSingleMBlock ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
+    constexpr auto kL2CtrlB = kSingleMBlock and not kWBNZ ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
     constexpr auto kL2CtrlStoreCd = asc_store_l2_cache_mode::NOTALLOC_CLEAN;
 
     constexpr uint32_t kBlockSFK = BLOCK_K / MX_SF_DIVISOR, kRemainingSFK = kShapeSFK - kBlockSFK;
@@ -758,8 +789,16 @@ __aicore__ __forceinline__ void q_projection(
         notify<PIPE_MTE1, PIPE_MTE2, kNumL1Stages>(kL1Empty);
         notify<PIPE_MTE1, PIPE_MTE2, kNumL1SFStages>(kSFEmpty);
 
-        set_intra_blocks<PIPE_MTE1, kNumL1Stages - 1, kWeightFreeEventBase + 1>(0);
-        set_intra_blocks<PIPE_MTE1, kNumL1Stages - 1, kWeightFreeEventBase + 1>(1);
+        // The down projection has drained L1. Overlap initial NZ loads with
+        // normalization, before MTE2 waits for the first Q activation slice.
+        constexpr uint32_t kPrefetch = kNumL1Stages >= 2 ? 2 : 1;
+        if constexpr (kWBNZ) {
+            for (uint32_t i = 0; i < kPrefetch; ++ i)
+                load_projection_nz<SHAPE_N>(l1b[i], wb, core_idx * BLOCK_N, i * BLOCK_K, BLOCK_N, kL2CtrlB);
+        } else {
+            set_intra_blocks<PIPE_MTE1, kNumL1Stages - 1, kWeightFreeEventBase + 1>(0);
+            set_intra_blocks<PIPE_MTE1, kNumL1Stages - 1, kWeightFreeEventBase + 1>(1);
+        }
 
         // Preload the first B scales while arriving on idle PIPE_FIX as each Q slice finishes
         copy_gm_to_l1_mx(l1_sfb[0], gm_sfb.index(core_idx * BLOCK_N, 0), BLOCK_N, kShapeSFK, kL2CtrlB);
@@ -787,6 +826,10 @@ __aicore__ __forceinline__ void q_projection(
                     wait<PIPE_MTE1, PIPE_MTE2>(kL1Empty, l1_stage_idx);
                     if (first_n)
                         copy_gm_to_l1<true>(l1a[k_block_idx], gm_a.index(k_idx, uint64_t(m_idx) * kDataBlockBytes), actual_m, BLOCK_K, kL2CtrlA, 1, shape_m);
+                    if constexpr (kWBNZ) {
+                        if (m_idx != 0 or not first_n or k_block_idx >= kPrefetch)
+                            load_projection_nz<SHAPE_N>(l1b[l1_stage_idx], wb, n_idx, k_idx, tile_n, kL2CtrlB);
+                    }
                     notify<PIPE_MTE2, PIPE_MTE1>(kL1Full, l1_stage_idx);
 
                     // Load first-block and remaining Q scales separately on the initial N tile
@@ -803,7 +846,7 @@ __aicore__ __forceinline__ void q_projection(
                         notify<PIPE_MTE2, PIPE_MTE1>(kRemainingSFFull);
                     }
 
-                    if (MAD_N == BLOCK_N or tile_n < BLOCK_N) {
+                    if (not kWBNZ and (MAD_N == BLOCK_N or tile_n < BLOCK_N)) {
                         wait_intra_block(PIPE_MTE1, 0, kWeightReadyEventBase + l1_stage_idx);
                         wait_intra_block(PIPE_MTE1, 1, kWeightReadyEventBase + l1_stage_idx);
                     }
@@ -812,7 +855,7 @@ __aicore__ __forceinline__ void q_projection(
                     for (uint32_t m_mad_idx = 0, cd_stage_idx = 0; m_mad_idx < actual_m; m_mad_idx += MAD_M) {
                         for (uint32_t n_mad_idx = 0; n_mad_idx < tile_n; n_mad_idx += MAD_N, ++ cd_stage_idx) {
                             // Wait for each subblock's weight half before its MAD
-                            if (MAD_N < BLOCK_N and tile_n == BLOCK_N)
+                            if (not kWBNZ and MAD_N < BLOCK_N and tile_n == BLOCK_N)
                                 wait_intra_block(PIPE_MTE1, n_mad_idx / MAD_N, kWeightReadyEventBase + l1_stage_idx);
                             const auto mad_m = min(actual_m - m_mad_idx, MAD_M), mad_n = min(tile_n, MAD_N);
                             auto l0c_tile = l0c[cd_stage_idx].as_mad_aligned(mad_m, mad_n);
@@ -854,16 +897,20 @@ __aicore__ __forceinline__ void q_projection(
                     }
 
                     // Advance the L1 data ring cursor
-                    set_intra_block(PIPE_MTE1, 0, kWeightFreeEventBase + l1_stage_idx);
-                    set_intra_block(PIPE_MTE1, 1, kWeightFreeEventBase + l1_stage_idx);
+                    if constexpr (not kWBNZ) {
+                        set_intra_block(PIPE_MTE1, 0, kWeightFreeEventBase + l1_stage_idx);
+                        set_intra_block(PIPE_MTE1, 1, kWeightFreeEventBase + l1_stage_idx);
+                    }
                     notify<PIPE_MTE1, PIPE_MTE2>(kL1Empty, l1_stage_idx);
                     l1_stage_idx = (l1_stage_idx + 1) % kNumL1Stages;
                 }
                 notify<PIPE_MTE1, PIPE_MTE2>(kSFEmpty, sf_stage_idx);
             }
         }
-        wait_intra_block(PIPE_MTE1, 0, kWeightDrainEvent);
-        wait_intra_block(PIPE_MTE1, 1, kWeightDrainEvent);
+        if constexpr (not kWBNZ) {
+            wait_intra_block(PIPE_MTE1, 0, kWeightDrainEvent);
+            wait_intra_block(PIPE_MTE1, 1, kWeightDrainEvent);
+        }
         wait<PIPE_M, PIPE_MTE1, kNumL0Stages>(kL0Empty);
         wait<PIPE_MTE1, PIPE_MTE2, kNumL1Stages>(kL1Empty);
         wait<PIPE_MTE1, PIPE_MTE2, kNumL1SFStages>(kSFEmpty);
@@ -872,6 +919,12 @@ __aicore__ __forceinline__ void q_projection(
         const uint32_t subblock_idx = asc_get_sub_block_id();
         const auto run_transform = [&]<bool kIsQ>() __aicore__ {
             using Layout = TransformLayout<kIsQ>;
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+            constexpr bool kEarlyWB2 = not kWBNZ and kSingleMBlock and BLOCK_M == 96 and (kIsQ or kEarlyWB2Both);
+#else
+            constexpr bool kEarlyWB2 = false;
+#endif
+            const bool early_wb2 = kEarlyWB2 and shape_m == BLOCK_M;
             constexpr uint32_t kNumRows = Layout::kNumRows, kLatentDim = Layout::kLatentDim, kOutputStride = Layout::kOutputStride;
             static_assert(Layout::kEnd <= UBSizeBytes);
 
@@ -889,21 +942,36 @@ __aicore__ __forceinline__ void q_projection(
                 }
             };
 
-            // Preload normalization weights, RoPE tables and first Q weight block before QKV arrives
+            // The AIVs only stage the first up-projection weight when it is ND.
             const uint32_t num_rows_per_core = ceil_div(kSingleMBlock ? shape_m : BLOCK_M, kNumAICores);
             const uint32_t first_row = core_idx * num_rows_per_core;
             if (first_row < shape_m) {
                 asc_copy_gm2ub_align(Layout::kNormWeight.ptr(), kIsQ ? qw : kw, kLatentDim * sizeof(bfloat16_t));
                 load_rope(first_row, min(num_rows_per_core, shape_m - first_row));
             }
-            prestage_q_weight<BLOCK_M, BLOCK_N, kL2CtrlB>(gm_b.ptr(), core_idx, subblock_idx);
+            // With NZ down weights there is no AIV weight drain protecting
+            // the overlapping L1 region from the ND up-weight producer.
+            constexpr bool kWaitBeforePrestage = kWANZ and not kWBNZ;
+            if constexpr (kWaitBeforePrestage)
+                wait_intra_block(PIPE_MTE2, subblock_idx, kQKVReadyEvent);
+            if constexpr (not kWBNZ)
+                prestage_q_weight<BLOCK_M, BLOCK_N, kL2CtrlB>(gm_b.ptr(), core_idx, subblock_idx);
+            if (early_wb2)
+                notify<PIPE_MTE3, PIPE_MTE2>(kFirstWeightDone);
+            const auto prefetch_weights = [&]() __aicore__ {
+                if constexpr (not kWBNZ)
+                    prefetch_q_weight<BLOCK_N, kL2CtrlB>(gm_b.ptr(), core_idx, subblock_idx);
+                if (early_wb2)
+                    prefetch_early_wb2<kL2CtrlB>(gm_b.ptr(), core_idx, subblock_idx);
+            };
 
             // Transform QKV activations once every AIC finishes its stores
-            wait_intra_block(PIPE_MTE2, subblock_idx, kQKVReadyEvent);
+            if constexpr (not kWaitBeforePrestage)
+                wait_intra_block(PIPE_MTE2, subblock_idx, kQKVReadyEvent);
             if (first_row >= shape_m) {
                 if constexpr (kIsQ)
                     set_intra_block(PIPE_MTE3, subblock_idx, kQFirstReadyEvent);
-                prefetch_q_weight<BLOCK_N, kL2CtrlB>(gm_b.ptr(), core_idx, subblock_idx);
+                prefetch_weights();
             }
 
             for (uint32_t row_base = first_row; row_base < shape_m; row_base += kNumAICores * num_rows_per_core) {
@@ -916,7 +984,7 @@ __aicore__ __forceinline__ void q_projection(
                               kLatentDim * sizeof(bfloat16_t), kQKVDim * sizeof(bfloat16_t), kLatentDim * sizeof(bfloat16_t));
                 notify<PIPE_MTE2, PIPE_V>(kTransformFull);
                 if (row_base == first_row)
-                    prefetch_q_weight<BLOCK_N, kL2CtrlB>(gm_b.ptr(), core_idx, subblock_idx);
+                    prefetch_weights();
                 wait<PIPE_MTE2, PIPE_V>(kTransformFull);
 
                 // Publish the first Q K-block immediately so AIC overlaps L1A startup with remaining quantization
@@ -960,7 +1028,14 @@ __aicore__ __forceinline__ void q_projection(
 
             if constexpr (kIsQ)
                 set_intra_block(PIPE_MTE3, subblock_idx, kQReadyEvent);
-            stage_q_weight<SHAPE_N, BLOCK_M, BLOCK_N, kNumL1Stages, kSingleMBlock, kL2CtrlB>(gm_b.ptr(), shape_m);
+            if constexpr (kEarlyWB2) {
+                if (early_wb2) {
+                    stage_q_weight_early_wb2<SHAPE_N, BLOCK_M, BLOCK_N, kNumL1Stages, kL2CtrlB>(gm_b.ptr());
+                    return;
+                }
+            }
+            if constexpr (not kWBNZ)
+                stage_q_weight<SHAPE_N, BLOCK_M, BLOCK_N, kNumL1Stages, kSingleMBlock, kL2CtrlB>(gm_b.ptr(), shape_m);
         };
         if (subblock_idx == 0)
             run_transform.template operator()<true>();
@@ -969,7 +1044,7 @@ __aicore__ __forceinline__ void q_projection(
     }
 }
 
-template <uint32_t SHAPE_N, uint32_t BLOCK_M, bool kSingleMBlock>
+template <uint32_t SHAPE_N, uint32_t BLOCK_M, bool kSingleMBlock, bool kWANZ = false, bool kWBNZ = false>
 __global__ __mix__(1, 2) void v41f_qkv_lora_kernel(QKVLoRAArgs) {
     asc_init();
     const auto& [x, x_sf, wa, wa_sf, qkv, wb, shape_m, x_sf_stride, eps_hi, eps_lo,
@@ -977,10 +1052,10 @@ __global__ __mix__(1, 2) void v41f_qkv_lora_kernel(QKVLoRAArgs) {
                  num_slots, cache_block_size, cache_page_stride_bytes] = get_replicated_args<QKVLoRAArgs>();
 
     // Run QKV down projection and publish intermediate activations
-    qkv_projection<BLOCK_M, kSingleMBlock>(x, wa, x_sf, wa_sf, qkv, shape_m, x_sf_stride);
+    qkv_projection<BLOCK_M, kSingleMBlock, kWANZ>(x, wa, x_sf, wa_sf, qkv, shape_m, x_sf_stride);
 
     // Normalize Q/KV, update the cache and run Q up projection
-    q_projection<SHAPE_N, BLOCK_M, kSingleMBlock>(
+    q_projection<SHAPE_N, BLOCK_M, kSingleMBlock, kWANZ, kWBNZ>(
         qa, wb, qa_sf, wb_sf, q, shape_m, qkv, qw, kw, cos_sin, positions, slots, cache,
         num_slots, cache_block_size, cache_page_stride_bytes, eps_hi, eps_lo);
 }

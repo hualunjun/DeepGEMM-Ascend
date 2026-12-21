@@ -54,7 +54,28 @@ struct Config {
     uint32_t hidden;
     uint32_t intermediate_hidden;
 
-    const uint32_t shared_intermediate_hidden = num_shared_experts * intermediate_hidden;
+    bool linear1_fp4 = false;
+    bool linear2_fp4 = false;
+    bool shared_w8a8 = false;  // Separate FP8 shared input alongside routed FP4
+    bool routed_w8a8 = false;
+    bool m2_projected = false;
+
+    // Regular 1536-wide EP8 with one W8A8 shared expert. Mixed routed MMA,
+    // FP4 shared weights and projected M2 use their original schedules.
+    constexpr __aicore__ bool regular_w4_ep8() const {
+        return not m2_projected and num_ranks == 8 and num_experts == 512 and
+               num_topk == 12 and num_shared_experts == 1 and hidden == 1536 and
+               intermediate_hidden == 1536 and not routed_w8a8 and
+               (not linear1_fp4 or (linear2_fp4 and shared_w8a8));
+    }
+
+    const bool combine_shared = num_shared_experts > 0 and not m2_projected;
+    const uint32_t shared_hidden = m2_projected ? 3072 : hidden;
+    constexpr bool shared_l1_fp4() const { return linear1_fp4 and not shared_w8a8; }
+    constexpr bool shared_l2_fp4() const { return linear2_fp4 and not shared_w8a8; }
+    constexpr bool shared_l2_needs_dequant() const { return shared_l1_fp4() and not linear2_fp4; }
+
+    const uint32_t shared_intermediate_hidden = num_shared_experts * (m2_projected ? shared_hidden : intermediate_hidden);
     const uint32_t num_input_sf_pairs = hidden / MX_SF_DIVISOR;
 
     // Reserve complete sectors of packed index/weight entries
@@ -76,6 +97,8 @@ struct Config {
     constexpr __aicore__ uint32_t get_num_linear1_n_blocks() const { return intermediate_hidden / (BLOCK_N / 2); }
     constexpr __aicore__ uint32_t get_num_linear2_n_blocks() const { return hidden / BLOCK_N; }
     constexpr __aicore__ uint32_t get_num_shared_linear1_n_blocks() const { return shared_intermediate_hidden / (BLOCK_N / 2); }
+
+    constexpr __aicore__ uint32_t get_num_shared_linear2_n_blocks() const { return shared_hidden / BLOCK_N; }
 
     // Reserve for the larger of normal (BLOCK_M) and low-latency (BLOCK_M / 2, T <= kNumFastSrcSlotsPerExpert)
     constexpr __aicore__ uint64_t get_num_max_m_blocks() const {
@@ -168,7 +191,7 @@ struct Weights {
 };
 
 struct RetiredState {
-    uint64_t epoch, num_experts, metadata_end, reserved;
+    uint64_t epoch, num_experts, metadata_end, shared_weights_tag;
 };
 
 // GM workspace layout; all offsets are relative to the allocation base
@@ -184,12 +207,12 @@ private:
 #endif
 
 public:
-    struct FP8Buffer {
+    struct ActivationBuffer {
         Buffer<fp8_t> data;
         Buffer<int16_t> sf;
 
-        constexpr __aicore__ FP8Buffer(uint64_t& offset, uint64_t num_rows, uint32_t num_cols):
-            data{offset, num_rows * num_cols, kNumBufferAlignmentBytes},
+        constexpr __aicore__ ActivationBuffer(uint64_t& offset, uint64_t num_rows, uint32_t num_cols, bool packed_fp4):
+            data{offset, num_rows * (num_cols / (packed_fp4 ? 2 : 1)), kNumBufferAlignmentBytes},
             sf{offset, num_rows * ceil_div(num_cols, MX_SF_DIVISOR), kNumBufferAlignmentBytes} {}
     };
 
@@ -225,40 +248,43 @@ public:
     Buffer<uint32_t> expert_token_topk_idx{next_offset, config.num_src_indices, kNumBufferAlignmentBytes};
 
     struct {
-        FP8Buffer acts;
+        ActivationBuffer acts;
         Buffer<int64_t> topk_idx;
         Buffer<float> topk_weights;
     } input{
-        .acts = {next_offset, config.num_max_tokens_per_rank, config.hidden},
+        .acts = {next_offset, config.num_max_tokens_per_rank, config.hidden, config.linear1_fp4},
         .topk_idx = {next_offset, static_cast<uint64_t>(config.num_max_tokens_per_rank) * config.num_topk, kNumBufferAlignmentBytes},
         .topk_weights = {next_offset, static_cast<uint64_t>(config.num_max_tokens_per_rank) * config.num_topk, kNumBufferAlignmentBytes},
     };
 
     struct {
-        FP8Buffer l1_acts;
+        ActivationBuffer l1_acts;
 
         // Metadata uses logical rows and never wraps
         Buffer<float> topk_weights;
         Buffer<uint32_t> src_metadata;
 
         // Input SF is token-major; quantized Linear2 SF is K-major within each M-block
-        FP8Buffer l2_acts;
+        ActivationBuffer l2_acts;
         Buffer<bf16_t> output;
     } routed{
-        .l1_acts = {next_offset, config.num_ring_rows, config.hidden},
+        .l1_acts = {next_offset, config.num_ring_rows, config.hidden, config.linear1_fp4},
         .topk_weights = {next_offset, config.num_full_pool_rows, kNumBufferAlignmentBytes},
         .src_metadata = {next_offset, config.num_full_pool_rows, kNumBufferAlignmentBytes},
-        .l2_acts = {next_offset, config.num_ring_rows, config.intermediate_hidden},
+        .l2_acts = {next_offset, config.num_ring_rows, config.intermediate_hidden, config.linear2_fp4},
         .output = {next_offset, config.num_ring_rows * config.hidden, kNumBufferAlignmentBytes},
     };
 
     // One BF16 slot per route, plus one combined shared slot
     Buffer<bf16_t> combine_input{
-        next_offset, static_cast<uint64_t>(config.num_topk + (config.num_shared_experts > 0)) * config.num_max_tokens_per_rank * config.hidden,
+        next_offset, static_cast<uint64_t>(config.num_max_tokens_per_rank) *
+            (config.num_topk * config.hidden + (config.num_shared_experts > 0 ? config.shared_hidden : 0)),
         kNumBufferAlignmentBytes};
 
-    // Shared Linear2 inputs; Linear1 reads original tokens
-    FP8Buffer shared_l2_acts{next_offset, config.num_shared_experts > 0 ? config.num_padded_shared_rows : 0, config.shared_intermediate_hidden};
+    // Shared Linear1 aliases routed input unless it needs its own FP8 tokens.
+    ActivationBuffer shared_l1_acts = config.shared_w8a8 or config.m2_projected ?
+        ActivationBuffer{next_offset, config.num_max_tokens_per_rank, config.shared_hidden, false} : input.acts;
+    ActivationBuffer shared_l2_acts{next_offset, config.num_shared_experts > 0 ? config.num_padded_shared_rows : 0, config.shared_intermediate_hidden, config.shared_l2_fp4()};
 
     // Per token/topk: rank [31:24], block [23:0]; block 0xffffff waits for the rank, UINT32_MAX masks the route
     Buffer<uint32_t> token_dst_metadata{

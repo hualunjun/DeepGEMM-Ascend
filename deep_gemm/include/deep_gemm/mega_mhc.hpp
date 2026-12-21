@@ -12,15 +12,17 @@ template <
     uint32_t SHAPE_K, uint32_t NORM_BLOCK_H, uint32_t kNumL1CoeffStages,
     bool kIsSFRowMajor = false, bool kStoreBF16 = true, bool kStoreFP8 = true,
     uint32_t kEpilogueBlockM = 16, bool kMixOnTailAIVs = false,
-    uint32_t BLOCK_M = layout::mega_mhc::BLOCK_M, bool kSplitNormQuant = false, bool kFullMBlocks = false
+    uint32_t BLOCK_M = layout::mega_mhc::BLOCK_M, bool kSplitNormQuant = false, bool kFullMBlocks = false,
+    typename Gate = void
 >
-__global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
+__global__ __mix__(1, 2) void mega_mhc_kernel(std::conditional_t<std::is_void_v<Gate>, KernelArgs, FusedKernelArgs>) {
     static_assert(BLOCK_M == 16 or BLOCK_M == 32);
     static_assert(kEpilogueBlockM == 8 or kEpilogueBlockM == 16);
     constexpr uint32_t SUB_BLOCK_M = BLOCK_M / kNumSubAIVs;
     static_assert(kStoreBF16 or kStoreFP8);
     asc_init();
-    const auto& args = get_replicated_args<KernelArgs>();
+    constexpr bool kWithGate = not std::is_void_v<Gate>;
+    const auto& args = get_replicated_args<KernelArgs, kWithGate ? kGateArgStride : kArgCopyStrideBytes>();
     const auto &gm_residual = args.gm_residual, &gm_layer_input = args.gm_layer_input;
     const auto &gm_fn = args.gm_fn, &gm_shifted_prev_mix = args.gm_shifted_prev_mix,
                &gm_post_mix = args.gm_post_mix, &gm_comb_res_mix = args.gm_comb_res_mix;
@@ -92,7 +94,7 @@ __global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
     constexpr uint32_t kIntraL1XFlagOffset = kIntraL1NewResidualFlagOffset + kNumL1NewResidualStages;
     constexpr uint32_t kIntraUBNewResidualFlagOffset = kIntraL1XFlagOffset + kNumL1XStages;
     constexpr uint32_t kIntraPrenormFlagOffset = kIntraUBNewResidualFlagOffset + kNumPostVFBlocks * kNumUBNewResidualStages;
-    static_assert(kIntraPrenormFlagOffset + kNumChunkStages <= 16);
+    static_assert(kIntraPrenormFlagOffset + kNumChunkStages <= (kWithGate ? kGateInputReady : 16));
 
     // FFTS notifications
     constexpr uint32_t kFFTSChunkFlagOffset = 0;
@@ -783,10 +785,14 @@ __global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
         }
 
         // Admit the final chunk and finish all remaining epilogue work
-        epilogue.drain_steps();
+        epilogue.template drain_steps<kWithGate>();
         epilogue.drain_flags();
     }
     asc_set_atomic_none();
+    if constexpr (kWithGate) {
+        asc_sync_pipe(PIPE_ALL);
+        Gate::run(get_replicated_args<FusedKernelArgs, kGateArgStride>().gate);
+    }
 }
 
 } // namespace deep_gemm::mega_mhc

@@ -1,0 +1,4 @@
+case,samples,qw_us,k_us,split_us,fused_us,speedup,target_us,time_change_percent,samples_at_1_5x,median_pass
+q96-k96-b64,90,10.139,6.751,16.986,11.6565,1.457213,11.3240,-31.376,35,False
+q4096-k4096-b128,90,67.853,18.141,85.960,82.018,1.048063,57.3067,-4.586,0,False
+q4096-k2048-b64,90,68.049,12.8865,80.9215,81.141,0.997295,53.9477,0.271,0,False

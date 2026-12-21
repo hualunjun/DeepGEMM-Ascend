@@ -8,6 +8,7 @@
 
 #include <deep_gemm/layout/mega_mhc.hpp>
 
+#include "mega_gate.hpp"
 #include "../jit/jit.hpp"
 #include "../utils/math.hpp"
 
@@ -46,6 +47,55 @@ static uint32_t get_main_block_m(int64_t shape_m, int64_t shape_h, int epilogue_
     return max_rows_per_aic(BLOCK_M) - max_rows_per_aic(BLOCK_M / 2) >= BLOCK_M / 2 ? BLOCK_M / 2 : BLOCK_M;
 }
 
+static std::shared_ptr<AscendJIT::Kernel> compile_mega_mhc(
+    int64_t shape_m, int64_t shape_h, bool is_sf_row_major, bool store_bf16, bool store_fp8,
+    uint32_t num_ai_cores, const MegaGateArgs* gate) {
+    using namespace layout::mega_mhc;
+    const int epilogue_block_m = get_epilogue_block_m(shape_m);
+    const uint32_t norm_block_h = get_norm_block_h(shape_m, shape_h, epilogue_block_m);
+    // Assign Mix from the last AIV if its M blocks and the Norm/Quant H tiles fit on separate cores
+    const auto tasks_per_m_block = 1 + shape_h / norm_block_h;
+    const bool mix_on_tail_aivs = shape_m <= epilogue_block_m * (kNumAIVCores / tasks_per_m_block);
+    const uint32_t block_m = get_main_block_m(shape_m, shape_h, epilogue_block_m, norm_block_h);
+    // Keep one coefficient block per resident M block on the busiest AIC
+    const uint32_t num_l1_coeff_stages = ceil_div(std::min<int64_t>(shape_m, kNumTokensPerChunk), kNumAICoresPerSplit * block_m);
+    DJ_HOST_ASSERT(not mix_on_tail_aivs or shape_m <= kNumTokensPerChunk);
+    // Keep early BF16/SF stores independent of the RMS workspace layout
+    const bool split_norm_quant = store_bf16 and store_fp8 and mix_on_tail_aivs;
+    const bool full_m_blocks = shape_m % block_m == 0;
+    const auto mhc_params = std::format("{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}",
+        shape_h * kNumRoutes, norm_block_h, num_l1_coeff_stages, is_sf_row_major, store_bf16,
+        store_fp8, epilogue_block_m, mix_on_tail_aivs, block_m, split_norm_quant, full_m_blocks);
+    std::string gate_stage;
+    deep_jit::Ascend::CompilerOptions compiler_options{.optimize_level = "3"};
+    if (gate) {
+        const auto gate_config = specialize_mega_gate(*gate);
+        DJ_HOST_ASSERT(gate->config.launch_options.num_blocks.value() == num_ai_cores);
+        gate_stage = std::format(R"(
+#include <deep_gemm/mega_gate.hpp>
+struct GateStage {{
+    static __aicore__ __forceinline__ void run(const deep_gemm::mega_gate::layout::KernelArgs<bfloat16_t>& args) {{
+        deep_gemm::mega_gate::run_mega_gate<{}, deep_gemm::layout::mega_mhc::kGateWaveFlag>(args);
+    }}
+}};
+)", gate_config.params);
+        compiler_options.extra_bisheng_flags = {"-fno-fast-math", "-mllvm", "-cce-loop-vfcall-specialization=false"};
+    }
+    const auto code = std::format(R"(
+#include <deep_gemm/mega_mhc.hpp>
+{}
+static void __instantiate() {{
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_mhc::mega_mhc_kernel<{}{}>);
+}}
+)", gate_stage, mhc_params, gate ? ", GateStage" : "");
+    const char* name = gate ? "mega_mhc_gate" : "mega_mhc";
+    if (runtime->get_dry_run()) {
+        jit->compile_without_load(name, code, compiler_options);
+        return nullptr;
+    }
+    return jit->compile(name, code, compiler_options);
+}
+
 // Compile and launch on the current stream
 static void launch_mega_mhc(const torch::Tensor& x, const torch::Tensor& residual,
                             const torch::Tensor& post_mix, const torch::Tensor& comb_res_mix,
@@ -58,7 +108,7 @@ static void launch_mega_mhc(const torch::Tensor& x, const torch::Tensor& residua
                             const torch::Tensor& shifted_prev_mix,
                             const torch::Tensor& rmsnorm_weight, float rmsnorm_eps, float rmsnorm_scale,
                             const std::optional<torch::Tensor>& y_bf16, const std::optional<torch::Tensor>& y_fp8,
-                            const std::optional<torch::Tensor>& y_sf) {
+                            const std::optional<torch::Tensor>& y_sf, const MegaGateArgs* gate = nullptr) {
     using namespace layout::mega_mhc;
 
     const auto shape_m = x.size(0);
@@ -67,42 +117,48 @@ static void launch_mega_mhc(const torch::Tensor& x, const torch::Tensor& residua
     const c10::OptionalDeviceGuard device_guard(x.is_meta() ? std::nullopt : std::make_optional(x.device()));
     const uint32_t num_ai_cores = runtime->get_num_sms();
     DJ_HOST_ASSERT(num_ai_cores == kNumAICores);
-    const int epilogue_block_m = get_epilogue_block_m(shape_m);
-    const uint32_t norm_block_h = get_norm_block_h(shape_m, shape_h, epilogue_block_m);
-    // Assign Mix from the last AIV if its M blocks and the Norm/Quant H tiles fit on separate cores
-    const auto tasks_per_m_block = 1 + shape_h / norm_block_h;
-    const bool mix_on_tail_aivs = shape_m <= epilogue_block_m * (kNumAIVCores / tasks_per_m_block);
-    const uint32_t block_m = get_main_block_m(shape_m, shape_h, epilogue_block_m, norm_block_h);
-    // Keep one coefficient block per resident M block on the busiest AIC
-    const uint32_t num_l1_coeff_stages = ceil_div(std::min<int64_t>(shape_m, kNumTokensPerChunk), kNumAICoresPerSplit * block_m);
-    DJ_HOST_ASSERT(not mix_on_tail_aivs or shape_m <= kNumTokensPerChunk);
-    // Keep early BF16/SF stores independent of the RMS workspace layout
-    const bool split_norm_quant = y_bf16.has_value() and y_fp8.has_value() and mix_on_tail_aivs;
-    const bool full_m_blocks = shape_m % block_m == 0;
-    const auto code = std::format(R"(
-#include <deep_gemm/mega_mhc.hpp>
-
-static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&deep_gemm::mega_mhc::mega_mhc_kernel<
-        {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
-}}
-)", shape_h * kNumRoutes, norm_block_h, num_l1_coeff_stages,
-        is_sf_row_major, y_bf16.has_value(), y_fp8.has_value(), epilogue_block_m, mix_on_tail_aivs, block_m, split_norm_quant, full_m_blocks);
-    if (runtime->get_dry_run()) {
-        jit->compile_without_load("mega_mhc", code, {.optimize_level = "3"});
-        return;
+    const auto compile = [&] {
+        return compile_mega_mhc(shape_m, shape_h, is_sf_row_major, y_bf16.has_value(),
+                                y_fp8.has_value(), num_ai_cores, gate);
+    };
+    std::shared_ptr<AscendJIT::Kernel> kernel;
+    if (gate and not runtime->get_dry_run()) {
+        // The Gate fitter owns an immutable config per (M,N,H,topk,shared,cores,
+        // routing class, deterministic rows). Distinguish the remaining JIT flags.
+        const auto key = std::make_tuple(&gate->config, x.device().index(), runtime->get_npu_arch(),
+            is_sf_row_major, y_bf16.has_value(), y_fp8.has_value(), gate->gate.num_duplicate_experts,
+            gate->has_bias, gate->has_image_bias, gate->has_mask, gate->has_fixed_routing,
+            gate->has_physical_map, gate->has_unmapped_output, gate->has_random_routing);
+        struct LastKernel {
+            std::decay_t<decltype(key)> key_fields;
+            std::weak_ptr<AscendJIT> owner;
+            std::weak_ptr<AscendJIT::Kernel> kernel;
+        };
+        static thread_local LastKernel last{};
+        const auto owner = jit.get();
+        if (last.key_fields == key and last.owner.lock() == owner)
+            kernel = last.kernel.lock();
+        if (not kernel) {
+            kernel = compile();
+            last = {key, owner, kernel};
+        }
+    } else {
+        kernel = compile();
+        if (not kernel)
+            return;  // compile-only path
     }
-    const auto kernel = jit->compile("mega_mhc", code, {.optimize_level = "3"});
 
     const MegaHCWorkspaceLayout<kNumHCOutputs, kNumKSplits> workspace_layout(shape_m);
     // Shifted needs intermediate BF16 Y even when only FP8 is requested
     const uint64_t num_y_bytes = !y_bf16.has_value() ? uint64_t(shape_m) * shape_h * sizeof(uint16_t) : 0;
-    const auto workspace = torch::empty({static_cast<int64_t>(workspace_layout.num_bytes + num_y_bytes)}, x.options().dtype(torch::kByte));
+    const uint64_t scratch_offset = workspace_layout.num_bytes + num_y_bytes;
+    const uint64_t scratch_bytes = gate ? uint64_t(shape_m) * gate->num_k_splits * aligned(gate->num_experts, FRAC_MN) * sizeof(float) : 0;
+    const auto workspace = torch::empty({static_cast<int64_t>(scratch_offset + scratch_bytes)}, x.options().dtype(torch::kByte));
     const uintptr_t y_bf16_addr = y_bf16.has_value() ? reinterpret_cast<uintptr_t>(y_bf16->data_ptr()) :
         reinterpret_cast<uintptr_t>(workspace.data_ptr()) + workspace_layout.num_bytes;
     if (deep_jit::get_env<int>("DG_PRINT_CONFIGS"))
-        printf("%s\n", std::format("Mega shifted mHC: M={}, H={}, cores={}, workspace={} bytes",
-                                   shape_m, shape_h, num_ai_cores, workspace_layout.num_bytes + num_y_bytes).c_str());
+        printf("%s\n", std::format("{}: M={}, H={}, cores={}, workspace={} bytes", gate ? "Mega mHC+Gate" : "Mega shifted mHC",
+                                   shape_m, shape_h, num_ai_cores, scratch_offset + scratch_bytes).c_str());
 
     const MixArgs mix_args{
         .scales = gm_ptr<float>{3, reinterpret_cast<uintptr_t>(mix_scales.data_ptr())},
@@ -122,7 +178,7 @@ static void __instantiate() {{
         .y_sf = gm_ptr<uint16_t>{static_cast<uint64_t>(shape_h / MX_SF_DIVISOR), y_sf.has_value() ? reinterpret_cast<uintptr_t>(y_sf->data_ptr()) : 0},
         .y_sf_stride = y_sf.has_value() ? static_cast<uint32_t>(y_sf->stride(is_sf_row_major ? 0 : 1)) : 0u};
 
-    launch_replicated(kernel, {.num_blocks = static_cast<int>(num_ai_cores)}, KernelArgs{
+    const KernelArgs mhc_args{
         .gm_residual = gm_ptr<uint16_t>{static_cast<uint64_t>(kNumRoutes * shape_h), reinterpret_cast<uintptr_t>(residual.data_ptr())},
         .gm_fn = gm_ptr<float>{static_cast<uint64_t>(kNumRoutes * shape_h), reinterpret_cast<uintptr_t>(fn.data_ptr())},
         .workspace = reinterpret_cast<float*>(workspace.data_ptr()),
@@ -131,7 +187,15 @@ static void __instantiate() {{
         .gm_shifted_prev_mix = gm_ptr<float>{kNumRoutes, reinterpret_cast<uintptr_t>(shifted_prev_mix.data_ptr())},
         .gm_post_mix = gm_ptr<float>{kNumRoutes, reinterpret_cast<uintptr_t>(post_mix.data_ptr())},
         .gm_comb_res_mix = gm_ptr<float>{kNumRoutes, reinterpret_cast<uintptr_t>(comb_res_mix.data_ptr()), kNumRoutes * kNumRoutes},
-        .mix_args = mix_args});
+        .mix_args = mix_args};
+    deep_jit::ascend::LaunchOptions options{.num_blocks = static_cast<int>(num_ai_cores)};
+    if (gate) {
+        const uintptr_t scratch = reinterpret_cast<uintptr_t>(workspace.data_ptr()) + scratch_offset;
+        launch_replicated<kGateArgStride>(kernel, options,
+            FusedKernelArgs{mhc_args, pack_mega_gate(*gate, aligned(gate->num_experts, FRAC_MN), scratch)});
+    } else {
+        launch_replicated(kernel, options, mhc_args);
+    }
 }
 
 } // namespace deep_gemm::mega_mhc

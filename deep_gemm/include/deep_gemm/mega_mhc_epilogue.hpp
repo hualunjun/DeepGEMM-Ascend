@@ -507,11 +507,17 @@ struct MegaHCEpilogue {
         }
     }
 
+    template <bool kWithGate = false>
     __aicore__ inline void drain_steps() {
         // Y and statistics are ready before the final Prenorm FIX completes
         asc_sync_inter_wait(PIPE_MTE2, kFFTSChunkFlagOffset + kNumChunkStages);
         norm_quant.prepare(kNumEpilogueMBlocksPerChunk);
         norm_quant.drain();
+        if constexpr (kWithGate) {
+            // Publish local Y stores immediately: AIVs can now enter Sinkhorn
+            // while the cube group joins the per-core notifications.
+            set_intra_block(PIPE_MTE3, asc_get_sub_block_id(), kGateInputReady);
+        }
 
         // Mix also needs the final Prenorm partials
         asc_sync_inter_wait(PIPE_MTE2, kFFTSChunkFlagOffset + chunk_stage_idx);

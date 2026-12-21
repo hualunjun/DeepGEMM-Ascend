@@ -2,6 +2,7 @@
 
 #include <deep_gemm/ascend.hpp>
 #include <deep_gemm/layout/sparse_mqa_logits.hpp>
+#include <deep_gemm/mqa_topk_select.hpp>
 #include <deep_gemm/simd/sparse_mqa_logits.hpp>
 #include <simt_api/asc_simt.h>
 
@@ -41,10 +42,11 @@ __simt_vf__ __launch_bounds__(kRows) inline void paged_sparse_mqa_gather_sf(
 
 // Prefetch token-major DATA/SF into the RAW buffers.
 template <uint32_t kSplitKV, uint64_t kPageStride, uint32_t kPageKV, bool kIsFP4, uint32_t kSparseBlockKV,
-          bool kSimtSF = kIsFP4 && kSparseBlockKV == 8 && kPageStride % sizeof(uint64_t) == 0>
+          bool kSimtSF = kIsFP4 && kSparseBlockKV == 8 && kPageStride % sizeof(uint64_t) == 0,
+          bool kFastPairs = false>
 __aicore__ inline void paged_sparse_mqa_prefetch_kv(
     __gm__ uint8_t* raw_kv, __gm__ uint32_t* physical_kv_token_starts, uint32_t page, uint32_t num_rows,
-    __ubuf__ uint8_t* scratch, uint32_t chunk_begin, uint32_t chunk_end
+    __ubuf__ uint8_t* scratch, uint32_t chunk_begin, uint32_t chunk_end, uint32_t valid_blocks = 0
 ) {
     constexpr uint32_t kDataBytes = kHeadDim / (kIsFP4 ? 2 : 1);
     if constexpr (kSimtSF) {
@@ -68,29 +70,61 @@ __aicore__ inline void paged_sparse_mqa_prefetch_kv(
         auto raw = scratch + chunk_idx * kStageBytes;
         const uint32_t rows = min(kRows, num_rows - chunk_idx * kRows);
         asc_sync_wait(PIPE_V, PIPE_MTE2, event);
-        for (uint32_t block_idx = 0; block_idx < rows / kSparseBlockKV; block_idx += 2) {
-            const uint32_t offset = page * (kCompactPageTokens / kSparseBlockKV) + chunk_idx * (kRows / kSparseBlockKV) + block_idx;
-            const uint32_t first = physical_kv_token_starts[offset], second = physical_kv_token_starts[offset + 1];
-            if (first == 0xffffffffu)
-                continue;  // Prepare sorts invalid blocks last.
-            const auto copy_region = [&](uint32_t token_bytes, __gm__ uint8_t* src, __ubuf__ uint8_t* dst) __aicore__ {
-                const uint32_t block_bytes = kSparseBlockKV * token_bytes;
-                dst += block_idx * block_bytes;
-                const uint64_t stride = byte_offset(second, token_bytes) - byte_offset(first, token_bytes);
-                if (second != 0xffffffffu && second != first && stride <= (1ull << 40) - 1) {
-                    copy_gm_to_ub(dst, src + byte_offset(first, token_bytes),
-                                  2, block_bytes, stride, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
-                    return;
-                }
-                copy_gm_to_ub(dst, src + byte_offset(first, token_bytes),
-                              1, block_bytes, block_bytes, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
-                if (second != 0xffffffffu)
-                    copy_gm_to_ub(dst + block_bytes, src + byte_offset(second, token_bytes),
-                                  1, block_bytes, block_bytes, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+        if constexpr (kFastPairs && kSimtSF && kPageStride == kPageKV * kTokenBytes) {
+            const uint32_t base = chunk_idx * (kRows / kSparseBlockKV);
+            const uint32_t active = valid_blocks > base ? min(valid_blocks - base, kRows / kSparseBlockKV) : 0;
+            auto* packed = reinterpret_cast<__gm__ uint64_t*>(
+                physical_kv_token_starts + page * (kCompactPageTokens / kSparseBlockKV) + base);
+            constexpr uint32_t kBlockBytes = kSparseBlockKV * kDataBytes;
+            const auto data_offset = [](uint32_t token) __aicore__ {
+                return static_cast<uint64_t>(token) * kDataBytes +
+                       static_cast<uint64_t>(token & ~(kPageKV - 1u)) * kSparseSFBytes;
             };
-            copy_region(kDataBytes, raw_kv, raw);
-            if constexpr (!kSimtSF)
-                copy_region(kSparseSFBytes, raw_kv + kPageKV * kDataBytes, raw + kRows * kDataBytes);
+            // Prepare sorts each physical pair. Only the final block can be unpaired.
+            for (uint32_t b = 0; b + 1 < active; b += 2) {
+                const uint64_t pair = packed[b / 2];
+                const uint32_t first = static_cast<uint32_t>(pair), second = static_cast<uint32_t>(pair >> 32);
+                auto* src = raw_kv + data_offset(first);
+                auto* dst = raw + b * kBlockBytes;
+                if (first != second) {
+                    const uint64_t delta = static_cast<uint64_t>(second - first) * kDataBytes +
+                        static_cast<uint64_t>((second & ~(kPageKV - 1u)) - (first & ~(kPageKV - 1u))) * kSparseSFBytes;
+                    copy_gm_to_ub(dst, src, 2, kBlockBytes, delta, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+                } else {
+                    copy_gm_to_ub(dst, src, 1, kBlockBytes, kBlockBytes, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+                    copy_gm_to_ub(dst + kBlockBytes, src, 1, kBlockBytes, kBlockBytes, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+                }
+            }
+            if (active & 1u) {
+                const uint32_t first = static_cast<uint32_t>(packed[active / 2]);
+                copy_gm_to_ub(raw + (active - 1) * kBlockBytes, raw_kv + data_offset(first),
+                              1, kBlockBytes, kBlockBytes, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+            }
+        } else {
+            for (uint32_t block_idx = 0; block_idx < rows / kSparseBlockKV; block_idx += 2) {
+                const uint32_t offset = page * (kCompactPageTokens / kSparseBlockKV) + chunk_idx * (kRows / kSparseBlockKV) + block_idx;
+                const uint32_t first = physical_kv_token_starts[offset], second = physical_kv_token_starts[offset + 1];
+                if (first == 0xffffffffu)
+                    continue;  // Prepare sorts invalid blocks last.
+                const auto copy_region = [&](uint32_t token_bytes, __gm__ uint8_t* src, __ubuf__ uint8_t* dst) __aicore__ {
+                    const uint32_t block_bytes = kSparseBlockKV * token_bytes;
+                    dst += block_idx * block_bytes;
+                    const uint64_t stride = byte_offset(second, token_bytes) - byte_offset(first, token_bytes);
+                    if (second != 0xffffffffu && second != first && stride <= (1ull << 40) - 1) {
+                        copy_gm_to_ub(dst, src + byte_offset(first, token_bytes),
+                                      2, block_bytes, stride, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+                        return;
+                    }
+                    copy_gm_to_ub(dst, src + byte_offset(first, token_bytes),
+                                  1, block_bytes, block_bytes, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+                    if (second != 0xffffffffu)
+                        copy_gm_to_ub(dst + block_bytes, src + byte_offset(second, token_bytes),
+                                      1, block_bytes, block_bytes, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+                };
+                copy_region(kDataBytes, raw_kv, raw);
+                if constexpr (!kSimtSF)
+                    copy_region(kSparseSFBytes, raw_kv + kPageKV * kDataBytes, raw + kRows * kDataBytes);
+            }
         }
         asc_sync_notify(PIPE_MTE2, PIPE_V, event);
     }
@@ -105,7 +139,7 @@ __aicore__ inline void paged_sparse_mqa_prefetch_kv(
 }
 
 // Convert KV and publish it to compact storage and L1.
-template <uint32_t kSplitKV, bool kIsFP4>
+template <uint32_t kSplitKV, bool kIsFP4, bool kPublishL1 = true>
 __aicore__ inline void paged_sparse_mqa_publish_kv(
     __gm__ uint8_t* compact, uint32_t page, uint32_t num_rows, __ubuf__ uint8_t* scratch,
     __cbuf__ uint8_t* l1_data, __cbuf__ uint8_t* l1_sf
@@ -136,27 +170,50 @@ __aicore__ inline void paged_sparse_mqa_publish_kv(
                              rows * kSparseSFBytes, rows * kSparseSFBytes);
         asc_copy_ub2gm_align(output + begin * 32, data, kDataBytes / 32, rows * 32,
                              asc_store_l2_cache_mode::NOTALLOC_CLEAN, num_rows * 32, kRows * 32);
-        for (uint32_t frag_idx = 0; frag_idx < kDataBytes / 32; ++ frag_idx)
-            asc_copy_ub2l1(l1_data + (frag_idx * kSplitKV + begin) * 32,
-                           data + frag_idx * kRows * 32, aligned(rows, 128u) * 32);
-        asc_copy_ub2l1(l1_sf + begin * kSparseSFBytes, scales, aligned(rows, 128u) * kSparseSFBytes);
+        if constexpr (kPublishL1) {
+            for (uint32_t frag_idx = 0; frag_idx < kDataBytes / 32; ++ frag_idx)
+                asc_copy_ub2l1(l1_data + (frag_idx * kSplitKV + begin) * 32,
+                               data + frag_idx * kRows * 32, aligned(rows, 128u) * 32);
+            asc_copy_ub2l1(l1_sf + begin * kSparseSFBytes, scales, aligned(rows, 128u) * kSparseSFBytes);
+        }
         asc_sync_notify(PIPE_MTE3, PIPE_V, event);
     }
 }
 
-template <bool kFirst, bool kIsFP4, uint32_t kNumHeads, uint32_t kSparseBlockKV, uint64_t kPageStride, uint32_t kPageKV>
-__global__ __mix__(1, 2) void paged_sparse_mqa_logits_impl(
+__aicore__ inline void paged_sparse_mqa_emit_all(
+    uint32_t row, uint32_t step, uint32_t num_q_tokens, uint32_t topk, uint32_t stride,
+    __gm__ uint32_t* row_info, __gm__ int32_t* indices
+) {
+    auto* packed = reinterpret_cast<__ubuf__ int32_t*>(0);
+    for (; row < num_q_tokens; row += step)
+        mqa_topk::finish_row(nullptr, nullptr, packed, indices + static_cast<uint64_t>(row) * stride,
+                             row_info[row] & 65535u, topk);
+}
+
+template <uint32_t = 0>
+__global__ __vector__ void paged_sparse_mqa_all_indices(
+    uint32_t num_q_tokens, uint32_t topk, uint32_t stride, __gm__ uint32_t* row_info, __gm__ int32_t* indices
+) {
+    asc_init();
+    paged_sparse_mqa_emit_all(get_block_idx(), get_block_num(), num_q_tokens, topk, stride, row_info, indices);
+}
+
+template <bool kFirst, bool kIsFP4, uint32_t kNumHeads, uint32_t kSparseBlockKV, uint64_t kPageStride,
+          uint32_t kPageKV, bool kSelect = false, bool kAllFit = false, uint32_t kLocalTokens = kMaxOutputTokens>
+__aicore__ inline void run_paged_sparse_mqa_logits(
     uint32_t weights_stride, uint32_t logits_stride,
     __gm__ uint8_t* q, __gm__ int16_t* sf_q, __gm__ uint8_t* raw_kv,
     __gm__ uint8_t* compact, __gm__ bfloat16_t* weights, __gm__ bfloat16_t* logits,
-    __gm__ uint32_t* physical_kv_token_starts, __gm__ uint16_t* mapping, __gm__ uint32_t* kv_splits
+    __gm__ uint32_t* physical_kv_token_starts, __gm__ uint16_t* mapping, __gm__ uint32_t* kv_splits,
+    uint32_t num_q_tokens, uint32_t topk, uint32_t work_stride, __gm__ bfloat16_t* workspace, __gm__ uint32_t* row_info
 ) {
     using qk_dtype_t = std::conditional_t<kIsFP4, float4_e2m1x2_t, float8_e4m3_t>;
     constexpr uint32_t kHeadPitch = (kNumHeads + 15) / 16 * 16;
     constexpr uint32_t kSplitKV = get_split_kv(true, kIsFP4);
     constexpr uint32_t kDataBytes = kIsFP4 ? 64 : 128, kTokenBytes = kDataBytes + kSparseSFBytes;
     static_assert(kNumHeads >= 4 && kNumHeads <= kNumMaxHeads && kNumHeads % 4 == 0);
-    constexpr uint32_t kNumScoreStages = kFirst ? 1 : 2;
+    constexpr bool kShortFirst = kFirst && kSelect && !kAllFit && kLocalTokens < kMaxOutputTokens;
+    constexpr uint32_t kNumScoreStages = kFirst && !kShortFirst ? 1 : 2;
     constexpr uint32_t kNumKVStages = 6;
     constexpr uint32_t kPageBytes = kCompactPageTokens * kTokenBytes;
     constexpr uint32_t kKVStageBytes = kSplitKV * (kFirst ? kDataBytes : kTokenBytes);
@@ -175,18 +232,22 @@ __global__ __mix__(1, 2) void paged_sparse_mqa_logits_impl(
     constexpr l0c_ptr<float> l0c(2 * kHeadPitch, kSplitKV);
     constexpr ub_ptr<bfloat16_t> ub_score(2 * kHeadPitch, kSplitKV);
     constexpr ub_ptr<bfloat16_t> ub_weights(1, aligned(2 * kNumHeads, 16u), ub_score.offset(kNumScoreStages));
-    constexpr ub_ptr<bfloat16_t> ub_q_block_logits(1, 2 * kMaxOutputTokens, ub_weights.offset(1));
-    constexpr ub_ptr<uint16_t> ub_mapping(1, 2 * kMaxOutputTokens / kSparseBlockKV + 128, ub_q_block_logits.offset(1));
+    constexpr ub_ptr<bfloat16_t> ub_q_block_logits(1, 2 * kLocalTokens, ub_weights.offset(1));
+    constexpr ub_ptr<uint16_t> ub_mapping(1, 2 * kLocalTokens / kSparseBlockKV + 128, ub_q_block_logits.offset(1));
     constexpr ub_ptr<bfloat16_t> next_weights(1, aligned(2 * kNumHeads, 16u), ub_mapping.offset(1));
-    constexpr ub_ptr<uint16_t> next_ub_mapping(1, 2 * kMaxOutputTokens / kSparseBlockKV + 128, next_weights.offset(1));
+    constexpr ub_ptr<uint16_t> next_ub_mapping(1, 2 * kLocalTokens / kSparseBlockKV + 128, next_weights.offset(1));
     static_assert(next_ub_mapping.offset(1) <= kSparseUBBytes);
     // Two kSplitKV/2-row chunks, each holding RAW DATA/SF and its converted copy.
     constexpr ub_ptr<uint8_t> ub_first_scratch(1, 2 * kSplitKV * kTokenBytes,
                                                kFirst ? next_ub_mapping.offset(1) : ub_mapping.offset(1));
     static_assert(!kFirst || ub_first_scratch.offset(1) <= kSparseUBBytes);
+    constexpr uint32_t kPositionBase = aligned(kFirst ? ub_first_scratch.offset(1) : next_ub_mapping.offset(1), 256u);
+    constexpr ub_ptr<uint16_t> spare_positions(1, mqa_topk::kMaxK, kPositionBase);
+    constexpr bool kPositionsInMapping = ub_mapping.size_per_stage() >= mqa_topk::kMaxK * sizeof(uint16_t);
+    static_assert(!kSelect || kPositionsInMapping || spare_positions.offset(1) <= kSparseUBBytes);
+    static_assert(kShortFirst || mqa_topk::kMaxK * sizeof(int32_t) <= kLocalTokens * sizeof(bfloat16_t));
     static_assert(l1_sf_kv.offset(kNumKVStages) <= L1SizeBytes);
     static_assert(single.offset(4) <= L0ASizeBytes && l0c.offset(2) <= L0CSizeBytes);
-    asc_init();
     const auto ranges = reinterpret_cast<__gm__ SplitKVRange*>(kv_splits);
     const uint32_t first_begin = ranges[2 * block_idx].begin, second_begin = ranges[2 * block_idx + 1].begin;
     const uint32_t num_first_kv_splits = ranges[2 * block_idx].end - first_begin;
@@ -195,6 +256,32 @@ __global__ __mix__(1, 2) void paged_sparse_mqa_logits_impl(
     const auto get_kv_split = [&](uint64_t kv_split_idx) __aicore__ {
         return kv_split_records + (kv_split_idx < num_first_kv_splits ? first_begin + kv_split_idx : second_begin + kv_split_idx - num_first_kv_splits);
     };
+    auto* indices = reinterpret_cast<__gm__ int32_t*>(logits);
+    if constexpr (kAllFit) {
+        if ASCEND_IS_AIV {
+            const uint32_t aiv_idx = asc_get_sub_block_id();
+            // FIRST must create the same compact KV snapshot consumed by either REUSE entry.
+            if constexpr (kFirst) {
+                set_flags<PIPE_V, PIPE_MTE2, 2>();
+                set_flags<PIPE_MTE3, PIPE_V, 2>();
+                for (uint64_t i = aiv_idx; i < num_kv_splits; i += 2) {
+                    const auto record = get_kv_split(i);
+                    const uint32_t n = aligned(SplitKV::num_blocks(record->control) * kSparseBlockKV, kCompactPageTokens);
+                    paged_sparse_mqa_prefetch_kv<kSplitKV, kPageStride, kPageKV, kIsFP4, kSparseBlockKV,
+                                                 kIsFP4 && kSparseBlockKV == 8 && kPageStride % 8 == 0, kSelect>(
+                        raw_kv, physical_kv_token_starts, record->compact_page_idx, n, ub_first_scratch.ptr(), 0, 2,
+                        SplitKV::num_blocks(record->control));
+                    paged_sparse_mqa_publish_kv<kSplitKV, kIsFP4, false>(
+                        compact, record->compact_page_idx, n, ub_first_scratch.ptr(), nullptr, nullptr);
+                }
+                wait_flags<PIPE_V, PIPE_MTE2, 2>();
+                wait_flags<PIPE_MTE3, PIPE_V, 2>();
+            }
+            paged_sparse_mqa_emit_all(2 * block_idx + aiv_idx, 2 * get_block_num(), num_q_tokens, topk,
+                                      logits_stride, row_info, indices);
+        }
+        return;
+    }
     if ASCEND_IS_AIC {
         asc_set_mmad_direction_n();
         set_flags<PIPE_M, PIPE_MTE1, kNumL0BStages>();
@@ -371,9 +458,11 @@ __global__ __mix__(1, 2) void paged_sparse_mqa_logits_impl(
                 if (kv_split_idx >= num_kv_splits || aiv_idx != ((stage ^ 1u) & 1u))
                     return;
                 const auto record = get_kv_split(kv_split_idx);
-                paged_sparse_mqa_prefetch_kv<kSplitKV, kPageStride, kPageKV, kIsFP4, kSparseBlockKV>(
+                paged_sparse_mqa_prefetch_kv<kSplitKV, kPageStride, kPageKV, kIsFP4, kSparseBlockKV,
+                                                 kIsFP4 && kSparseBlockKV == 8 && kPageStride % 8 == 0, kSelect>(
                     raw_kv, physical_kv_token_starts,
-                    record->compact_page_idx, aligned(SplitKV::num_blocks(record->control) * kSparseBlockKV, kCompactPageTokens), ub_first_scratch.ptr(), chunk_begin, chunk_end);
+                    record->compact_page_idx, aligned(SplitKV::num_blocks(record->control) * kSparseBlockKV, kCompactPageTokens), ub_first_scratch.ptr(), chunk_begin, chunk_end,
+                    SplitKV::num_blocks(record->control));
             }
         };
         const auto publish_kv = [&](uint64_t kv_split_idx) __aicore__ {
@@ -413,9 +502,15 @@ __global__ __mix__(1, 2) void paged_sparse_mqa_logits_impl(
                 copy_gm_to_ub(dst_weights, weights + static_cast<uint64_t>(query_begin + aiv_idx * 2) * weights_stride,
                               weights_stride == kNumHeads ? 1 : num_owned_queries, weights_stride == kNumHeads ? num_owned_queries * kNumHeads : kNumHeads,
                               static_cast<uint64_t>(weights_stride == kNumHeads ? num_owned_queries * kNumHeads : weights_stride) * sizeof(bfloat16_t));
-                copy_gm_to_ub(dst_mapping, mapping + static_cast<uint64_t>(query_begin + aiv_idx * 2) * (kMaxOutputTokens / kSparseBlockKV),
-                              1, num_owned_queries * (kMaxOutputTokens / kSparseBlockKV), num_owned_queries * (kMaxOutputTokens / kSparseBlockKV) * sizeof(uint16_t),
-                              asc_load_l2_cache_mode::NOTALLOC_KEEP);
+                constexpr uint32_t kGlobalMapStride = kMaxOutputTokens / kSparseBlockKV;
+                constexpr uint32_t kLocalMapStride = kLocalTokens / kSparseBlockKV;
+                auto* src_mapping = mapping + static_cast<uint64_t>(query_begin + aiv_idx * 2) * kGlobalMapStride;
+                if constexpr (kShortFirst)
+                    copy_gm_to_ub(dst_mapping, src_mapping, num_owned_queries, kLocalMapStride,
+                                  kGlobalMapStride * sizeof(uint16_t), asc_load_l2_cache_mode::NOTALLOC_KEEP);
+                else
+                    copy_gm_to_ub(dst_mapping, src_mapping, 1, num_owned_queries * kGlobalMapStride,
+                                  num_owned_queries * kGlobalMapStride * sizeof(uint16_t), asc_load_l2_cache_mode::NOTALLOC_KEEP);
             }
             asc_sync_notify(PIPE_MTE2, PIPE_V, event);
         };
@@ -454,15 +549,23 @@ __global__ __mix__(1, 2) void paged_sparse_mqa_logits_impl(
                         // Keep VF selection counts independent to avoid compiler-generated stack spills.
                         const auto control = reinterpret_cast<__gm__ volatile uint32_t*>(&kv_split->control);
                         const uint32_t num_blocks1 = (*control >> SplitKV::kNumBlocksShift) & 127u;
-                        const uint32_t begin0 = (kv_split->map_begins[pair_idx] & 65535u);
-                        const uint32_t begin1 = (kv_split->map_begins[pair_idx] >> 16);
+                        const auto local_map = [](uint32_t offset) __aicore__ {
+                            if constexpr (kShortFirst) {
+                                constexpr uint32_t global_stride = kMaxOutputTokens / kSparseBlockKV;
+                                if (offset >= global_stride)
+                                    return offset - global_stride + kLocalTokens / kSparseBlockKV;
+                            }
+                            return offset;
+                        };
+                        const uint32_t begin0 = local_map(kv_split->map_begins[pair_idx] & 65535u);
+                        const uint32_t begin1 = local_map(kv_split->map_begins[pair_idx] >> 16);
                         if (query_mask == 3)
-                            vf_sparse_mqa_logits_reduce_scatter<kSparseBlockKV, kNumElems, kNumHeads, 2>(
+                            vf_sparse_mqa_logits_reduce_scatter<kSparseBlockKV, kNumElems, kNumHeads, 2, kLocalTokens>(
                                 ub_score[score_stage_idx].ptr(), current_weights, ub_q_block_logits.ptr(), current_mapping, begin0, begin1, num_blocks, num_blocks1, output_begins[0], output_begins[1]);
                         else
-                            vf_sparse_mqa_logits_reduce_scatter<kSparseBlockKV, kNumElems, kNumHeads, 1>(
+                            vf_sparse_mqa_logits_reduce_scatter<kSparseBlockKV, kNumElems, kNumHeads, 1, kLocalTokens>(
                                 ub_score[score_stage_idx].ptr(), current_weights + (query_mask == 2 ? kNumHeads : 0),
-                                ub_q_block_logits.ptr() + (query_mask == 2 ? kMaxOutputTokens : 0),
+                                ub_q_block_logits.ptr() + (query_mask == 2 ? kLocalTokens : 0),
                                 current_mapping, begin0, begin1, num_blocks, num_blocks1, output_begins[query_mask == 2], 0);
                     };
                     switch (issued_n) {
@@ -478,8 +581,8 @@ __global__ __mix__(1, 2) void paged_sparse_mqa_logits_impl(
                 if (release_kv)
                     publish_kv(kv_split_idx + kNumKVStages);
                 if (release_kv && (kv_split->control & SplitKV::kQBlockEnd)) {
-                    asc_sync_notify(PIPE_V, PIPE_MTE2, static_cast<event_t>(2 + q_block_stage));
-                    q_block_stage ^= 1u;
+                    if constexpr (!kSelect || !kPositionsInMapping)
+                        asc_sync_notify(PIPE_V, PIPE_MTE2, static_cast<event_t>(2 + q_block_stage));
                     const uint32_t query_begin = kv_split->query_begin, num_q_block_queries = SplitKV::num_q_block_queries(kv_split->control);
                     const uint32_t num_owned_queries = get_num_owned_queries(num_q_block_queries, aiv_idx);
                     asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID2);
@@ -488,11 +591,37 @@ __global__ __mix__(1, 2) void paged_sparse_mqa_logits_impl(
                     for (uint32_t local_query_idx = 0; local_query_idx < num_owned_queries; ++ local_query_idx) {
                         const uint32_t q_idx = aiv_idx * 2 + local_query_idx, range = kv_split->output_ranges[q_idx];
                         const uint32_t begin = output_begins[local_query_idx], count = (range & 65535u) + (range >> 16) - begin;
-                        if (count)
-                            copy_ub_to_gm(logits + static_cast<uint64_t>(query_begin + q_idx) * logits_stride + begin,
-                                          ub_q_block_logits.ptr() + local_query_idx * kMaxOutputTokens, 1, count, count * sizeof(bfloat16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+                        if (!count)
+                            continue;
+                        const uint32_t row = query_begin + q_idx;
+                        auto* scores = ub_q_block_logits.ptr() + local_query_idx * kLocalTokens;
+                        if constexpr (kSelect) {
+                            const uint32_t info = row_info[row], valid = info & 65535u;
+                            if (valid <= topk)
+                                continue;  // The distributed epilogue emits all indices for this row.
+                            if (info & kSplitRowFlag) {
+                                copy_ub_to_gm(workspace + static_cast<uint64_t>(row) * work_stride + begin, scores,
+                                              1, count, count * sizeof(bfloat16_t), asc_store_l2_cache_mode::NORMAL_LAST_VICTIM);
+                            } else {
+                                auto* keys = reinterpret_cast<__ubuf__ uint16_t*>(scores);
+                                mqa_topk::stage_row_vf<true>(keys, keys, valid);
+                                // Return this mapping stage to the prefetcher after both row selections.
+                                auto* positions = kPositionsInMapping ?
+                                    (q_block_stage ? next_ub_mapping.ptr() : ub_mapping.ptr()) : spare_positions.ptr();
+                                // pack_row finishes reading keys before writing the int32 output.
+                                auto* packed = reinterpret_cast<__ubuf__ int32_t*>(scores);
+                                mqa_topk::finish_row(keys, positions, packed,
+                                                     indices + static_cast<uint64_t>(row) * logits_stride, valid, topk);
+                            }
+                        } else {
+                            copy_ub_to_gm(logits + static_cast<uint64_t>(row) * logits_stride + begin, scores,
+                                          1, count, count * sizeof(bfloat16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+                        }
                     }
                     asc_sync_notify(PIPE_MTE3, PIPE_V, EVENT_ID2);
+                    if constexpr (kSelect && kPositionsInMapping)
+                        asc_sync_notify(PIPE_V, PIPE_MTE2, static_cast<event_t>(2 + q_block_stage));
+                    q_block_stage ^= 1u;
                 }
             }
         }
@@ -503,7 +632,49 @@ __global__ __mix__(1, 2) void paged_sparse_mqa_logits_impl(
             wait_flags<PIPE_MTE3, PIPE_V, 2>();
         }
         wait_intra_block(PIPE_MTE3, aiv_idx, kFinishFlag);
+        if constexpr (kSelect) {
+            if (row_info[num_q_tokens]) {
+                asc_sync_inter_arrive(PIPE_MTE3, 0);
+                asc_sync_inter_wait(PIPE_MTE2, 0);
+            }
+            for (uint32_t row = 2 * block_idx + aiv_idx; row < num_q_tokens; row += 2 * get_block_num()) {
+                const uint32_t info = row_info[row], valid = info & 65535u;
+                auto* dst = indices + static_cast<uint64_t>(row) * logits_stride;
+                auto* positions = reinterpret_cast<__ubuf__ uint16_t*>(ub_q_block_logits.ptr() + kLocalTokens);
+                auto* packed = reinterpret_cast<__ubuf__ int32_t*>(ub_q_block_logits.ptr());
+                if (valid <= topk) {
+                    mqa_topk::finish_row(nullptr, nullptr, packed, dst, valid, topk);
+                } else if (info & kSplitRowFlag) {
+                    auto* scores = ub_q_block_logits.ptr();
+                    copy_gm_to_ub(scores, workspace + static_cast<uint64_t>(row) * work_stride,
+                                  1, valid, valid * sizeof(bfloat16_t));
+                    asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID4);
+                    asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID4);
+                    auto* keys = reinterpret_cast<__ubuf__ uint16_t*>(scores);
+                    mqa_topk::stage_row_vf<true>(keys, keys, valid);
+                    mqa_topk::finish_row(keys, positions, packed, dst, valid, topk);
+                    asc_sync_notify(PIPE_V, PIPE_MTE2, EVENT_ID4);
+                    asc_sync_wait(PIPE_V, PIPE_MTE2, EVENT_ID4);
+                }
+            }
+        }
     }
+}
+
+template <bool kFirst, bool kIsFP4, uint32_t kNumHeads, uint32_t kSparseBlockKV, uint64_t kPageStride,
+          uint32_t kPageKV, bool kSelect = false, bool kAllFit = false, uint32_t kLocalTokens = kMaxOutputTokens>
+__global__ __mix__(1, 2) void paged_sparse_mqa_logits_impl(
+    uint32_t weights_stride, uint32_t logits_stride,
+    __gm__ uint8_t* q, __gm__ int16_t* sf_q, __gm__ uint8_t* raw_kv,
+    __gm__ uint8_t* compact, __gm__ bfloat16_t* weights, __gm__ bfloat16_t* logits,
+    __gm__ uint32_t* physical_kv_token_starts, __gm__ uint16_t* mapping, __gm__ uint32_t* kv_splits,
+    uint32_t num_q_tokens, uint32_t topk, uint32_t work_stride, __gm__ bfloat16_t* workspace, __gm__ uint32_t* row_info
+) {
+    asc_init();
+    run_paged_sparse_mqa_logits<kFirst, kIsFP4, kNumHeads, kSparseBlockKV, kPageStride, kPageKV,
+                                 kSelect, kAllFit, kLocalTokens>(
+        weights_stride, logits_stride, q, sf_q, raw_kv, compact, weights, logits, physical_kv_token_starts,
+        mapping, kv_splits, num_q_tokens, topk, work_stride, workspace, row_info);
 }
 
 } // namespace deep_gemm

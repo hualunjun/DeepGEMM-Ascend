@@ -26,7 +26,13 @@ struct MegaGateArgs {
     bool has_physical_map, has_unmapped_output, has_random_routing;
 };
 
-static void launch_mega_gate(const MegaGateArgs& args) {
+struct MegaGateSpecialization {
+    std::string params;
+    uint32_t stride;
+    uint64_t num_ubuf_bytes;
+};
+
+static MegaGateSpecialization specialize_mega_gate(const MegaGateArgs& args) {
     const auto& config = args.config;
     const auto& gate = args.gate;
     const bool has_bias = args.has_bias;
@@ -67,22 +73,8 @@ static void launch_mega_gate(const MegaGateArgs& args) {
         config.block_m, config.block_n, config.mad_m, mad_n, ub_layout.num_bytes, pipeline);
     DJ_HOST_ASSERT(num_ubuf_bytes <= UBSizeBytes);
 
-    const auto code = std::format(R"(
-#include <deep_gemm/mega_gate.hpp>
-
-static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&deep_gemm::mega_gate::mega_gate_impl<
-        {}, {},
-        {}, {}, {},
-        {}, {}, {},
-        {}, {}, {},
-        {}, {},
-        {}, {}, {},
-        {}, {}, {}, {}, {}, {}, {},
-        {}, {}, {}>);
-}}
-
-)",
+    const auto params = std::format(
+        "{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}",
         args.num_experts, args.hidden / args.num_k_splits,
         config.block_m, config.block_n, config.block_k,
         config.mad_m, mad_n, config.mad_k,
@@ -91,6 +83,27 @@ static void __instantiate() {{
         args.num_topk, args.num_shared_experts, num_cached_duplicates,
         has_bias, has_image_bias, has_mask, has_fixed_routing,
         has_physical_map, has_unmapped_output, has_random_routing, num_rows, args.num_k_splits, pipeline);
+    return {params, ub_layout.stride, num_ubuf_bytes};
+}
+
+static mega_gate::layout::KernelArgs<uint16_t> pack_mega_gate(
+    const MegaGateArgs& args, uint32_t stride, uintptr_t scratch) {
+    return {
+        gm_ptr<uint16_t>{args.hidden, reinterpret_cast<uintptr_t>(args.x), args.hidden / args.num_k_splits},
+        gm_ptr<uint16_t>{args.hidden, reinterpret_cast<uintptr_t>(args.weight), args.hidden / args.num_k_splits},
+        gm_ptr<float>{stride * args.num_k_splits, scratch, stride},
+        args.num_tokens, args.gate};
+}
+
+static void launch_mega_gate(const MegaGateArgs& args) {
+    const auto& config = args.config;
+    const auto [params, stride, num_ubuf_bytes] = specialize_mega_gate(args);
+    const auto code = std::format(R"(
+#include <deep_gemm/mega_gate.hpp>
+static void __instantiate() {{
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_gate::mega_gate_impl<{}>);
+}}
+)", params);
     // Bisheng 15 VF-call loop specialization allocates a stack for the single-row gate.
     const deep_jit::Ascend::CompilerOptions compiler_options{
         .extra_bisheng_flags = {"-fno-fast-math", "-mllvm", "-cce-loop-vfcall-specialization=false"}};
@@ -103,21 +116,16 @@ static void __instantiate() {{
     if (deep_jit::get_env<int>("DG_PRINT_CONFIGS"))
         printf("%s\n", std::format("Mega gate: M={}, N={}, K={}, block={}/{}/{}, splits={}, cores={}, UB={} bytes",
                args.num_tokens, args.num_experts, args.hidden, config.block_m, config.block_n,
-               config.block_k, args.num_k_splits, num_ai_cores, ub_layout.num_bytes).c_str());
+               config.block_k, args.num_k_splits, config.launch_options.num_blocks.value(), num_ubuf_bytes).c_str());
 
     auto options = jit->default_launch_options.override_with(config.launch_options);
     options.num_ubuf_bytes = num_ubuf_bytes;
     std::optional<c10_npu::NPUStreamGuard> stream_guard;
     if (options.stream)
         stream_guard.emplace(c10_npu::getStreamFromExternal(*options.stream, c10_npu::getCurrentNPUStream().device_index()).unwrap());
-    const size_t num_scratch_bytes = size_t(args.num_tokens) * args.num_k_splits * ub_layout.stride * sizeof(float);
+    const size_t num_scratch_bytes = size_t(args.num_tokens) * args.num_k_splits * stride * sizeof(float);
     const auto scratch = c10::GetAllocator(c10::DeviceType::PrivateUse1)->allocate(num_scratch_bytes);
-    const mega_gate::layout::KernelArgs<uint16_t> kernel_args{
-        gm_ptr<uint16_t>{args.hidden, reinterpret_cast<uintptr_t>(args.x), args.hidden / args.num_k_splits},
-        gm_ptr<uint16_t>{args.hidden, reinterpret_cast<uintptr_t>(args.weight), args.hidden / args.num_k_splits},
-        gm_ptr<float>{ub_layout.stride * args.num_k_splits, reinterpret_cast<uintptr_t>(scratch.get()), ub_layout.stride},
-        args.num_tokens, gate};
-    launch_replicated(kernel, options, kernel_args);
+    launch_replicated(kernel, options, pack_mega_gate(args, stride, reinterpret_cast<uintptr_t>(scratch.get())));
 }
 
 } // namespace deep_gemm

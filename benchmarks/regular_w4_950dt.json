@@ -1,0 +1,3265 @@
+{
+  "meta": {
+    "date": "2026-12-15",
+    "device": "Ascend950DT",
+    "cann": "9.3",
+    "torch": "2.10.0",
+    "torch_npu": "2.10.0.post8",
+    "target": "c8af9478244dcebcfbfcbc64d53b5646c8dfb58b",
+    "tested": "37b61aed22396c104aadf2bc6969dc3e64e77f03",
+    "w4_control": "f97ea3e922bdf4226714b175457d5d90f73f9e3d",
+    "legacy_control": "fd5d22d85e17d6b47bab5587a53cde4a7c3c7cf7",
+    "matched_sources": {
+      "csrc/apis/aclnn.hpp": "4bdcd26abdc1ae55ad74a5791d616716a69bc655c9a32ea70a73f9a553e8b93e",
+      "csrc/apis/mega_moe.hpp": "f9777d2f1098e7e9d3c22f84dec6a1e3fbcc0020cde7ce32c1fe9358df7ef0ea",
+      "csrc/jit_kernels/mega_moe.hpp": "8b408c2fa3c89960e39041aaca23844bd500212a987b814c449e163fe8a13f8c",
+      "deep_gemm/include/deep_gemm/bf16_gemm.hpp": "c67c83600b4564288cc1dc3ac8d48f50809adf010fa50f4d33e520622820e13c",
+      "deep_gemm/include/deep_gemm/comm/mega_moe.hpp": "9ce7c3aaf6f83b01157bcf9dbf0554164e3f54e2dddb1a397903f6732f20a6f5",
+      "deep_gemm/include/deep_gemm/layout/mega_moe.hpp": "1895b82838637a344898a683aa3ae8aee32d387f76b0851a25d46ea4727f40e5",
+      "deep_gemm/include/deep_gemm/m2_prefill_output.hpp": "e810739d616a4aae387667b606b23b7a8357a999c61ca1654044bcd8af32d8cc",
+      "deep_gemm/include/deep_gemm/m2_prepare.hpp": "e863cc9134494df05b40a58fc76c5cda731fe6ecef7dcf8d854363d2a0df6bbb",
+      "deep_gemm/include/deep_gemm/m2_prepare_prefill.hpp": "e6587628128ffb46be54bc137b59ad555019fab60974f05b63d87593c92aa660",
+      "deep_gemm/include/deep_gemm/m2_project_output.hpp": "5a04c7dadd9be3c5696229d18ffc141f89157ad663f2357a2b513a25cd3c517e",
+      "deep_gemm/include/deep_gemm/m2_routes.hpp": "ae35e93d77f199a852a519ca6e26742e383aff8df55fc4d480ae82b88152dca7",
+      "deep_gemm/include/deep_gemm/m2_shared_sum.hpp": "1bde33f77e233439ad764a92657eb525b835a1d70875bc412263aa5101456294",
+      "deep_gemm/include/deep_gemm/mega_moe.hpp": "c57db80662cd832ce98e50134f3fe269d3241cbe946b45bd24c38849bb66a5af",
+      "deep_gemm/include/deep_gemm/regular_prepare.hpp": "fa5e928919908ac613240b95e7d9f63fafc3edd4909c6e1dfb91a5b1ac5056cc",
+      "deep_gemm/include/deep_gemm/scheduler/mega_moe.hpp": "dbe4ff9ad5b42f8a5febea99f9c8f1aba206c09f7ff890afa8c5acb9d21d117c",
+      "deep_gemm/include/deep_gemm/simd/mega_moe.hpp": "61a973962e73dc5a7b0caec3b41c5074ed8dfe9fa68cb6a31d38311e2525c156",
+      "deep_gemm/mega/__init__.py": "2987053e5d9229b2d076df1dfbc6c183c9a511c080fa54a791a3a6fca4f3f10a",
+      "deep_gemm/mega/inference.py": "708301f96a4933b6894e8f09f6cb5ba3124c7e571f8e053a84572e1424a2b17a",
+      "docs/m2_mega_moe_接入指南.md": "00ee69059917ebb73db3261390940e3d3ebbfa72b616f82a556e1d22b56450aa",
+      "scripts/profiling/msprof_mega_moe.py": "9ea16c3abea0d61185d4bdf9b4bfbaf61da84e81cdd1292e03791ac1c1464859",
+      "tests/mega_moe_reference.py": "6bccb1ccfd64f59a755ec1622c74bb68795a50a3ef9682d851bacad093cb6515",
+      "tests/test_m2_projected_moe.py": "67aa7ce5f45f3c6da62e32f27b08688c96a1468466f298a9a7e790aaa87eef32",
+      "tests/test_m2_projected_precision.py": "f6e8d2461373a7d25817218c53a97c4910ef64edfcc0982cf992a6ba8b858725",
+      "tests/test_m2_routed_moe.py": "fe723eaf940f2ab2f899e81e4637f6177f935da000ff35f16b88876529cb9d42",
+      "tests/test_mega_moe.py": "9ec3a25490b366a8f820b13768b09159b5927b26a66399e5407ed7ed007f2bf7",
+      "tests/test_regular_w4_ep8.py": "f1a786af22d21d7d7c9270f23e18256d92b6ff5effdbc3bc6d2ac02bbfbcc9a0",
+      "csrc/jit/jit.hpp": "a5f704d9f35bafebd1fab8ce65aacd008bbf537ba6fb47cdebe87200a8416a1d",
+      "deep_gemm/include/deep_gemm/ascend.hpp": "1f93b7ba2924efb3b4787f86bbf09d4fa4df4a5748fcd414a1ae1ba630c69988",
+      "setup.py": "8ebe2fc58544439fb77d7e61be2f7fa7693f5c36e99d384ccc6defd9648589de",
+      "deep_gemm/tilelang_ops/__init__.py": "f21df88a12b14f6cd88bb825403821d338ef9eddb438319dd7da9ea2ffab787d",
+      "tests/generators.py": "ee677165c9ecf6292eeb6784d0dbe88cb7d4d9c354625a576205d80802d36336",
+      "csrc/backends/hccl.hpp": "88129f34aa874132da9967a23268f76696da59d44efa3aa3367a7a9a31168d46",
+      "csrc/backends/urma.hpp": "3944a139210d1a128916943aed24eaaa6a6e7a038ba40551d76e6d585dbc03e7",
+      "deep_gemm/include/deep_gemm/common.hpp": "efc62f950f8377ac08b204041dd45d30ce16263b4f771013adcc23a0a09a1b98",
+      "deep_gemm/include/deep_gemm/layout/sym_buffer.hpp": "7760df3089acd723bf37950e61ac9e53957f8923745e28a89cfdbc5c4142de22",
+      "deep_gemm/include/deep_gemm/ascend/copy.hpp": "bc5f91930c0a6a01d1382c63e7aba0592381a7c310155a39545f5225b63a4eb1",
+      "deep_gemm/include/deep_gemm/ascend/sync.hpp": "4076d98cd1f406950c3185cf6a6ce24647b449aa1ed687b0747458e533604c86",
+      "deep_gemm/include/deep_gemm/ascend/tile_ptr.hpp": "c161d41dc84356c24f9aad2da77f826d2833245255025389ebf59d2d7a039a4f"
+    },
+    "ep8_compile_only": {
+      "sha256": {
+        "ep8-binaries/w4a4-balanced/kernel.o": "4fa162d17401e93bf6e5f77267820626ef9c0aa4b1f2e9408ecab4cc549fc032",
+        "ep8-binaries/w4a4-peer/kernel.o": "27f9af82c08de2f613ee640c6873007e64d5f9036674f79778406cf7ef22990e",
+        "ep8-binaries/w4a4-prefill/kernel.o": "e3e6357605014d3539c223fb8e5cf42182719918a61d4640a277bcaed0b2b8e8",
+        "ep8-binaries/w4a4-tail/kernel.o": "2b4045bb21f906c88f80d57d7722d0b24c72fad5e7c58d1d5b1b0a2dc98d0e52",
+        "ep8-binaries/w4a8-balanced/kernel.o": "6230d3371ea4b572d118084611decb05902c9bc2bcb283308899702531a1026b",
+        "ep8-binaries/w4a8-peer/kernel.o": "4f46714477272fc109bf579c9677689253da59ae481934a3e9c3c0c393f03b94",
+        "ep8-binaries/w4a8-prefill/kernel.o": "ce459314eaef5b80709a23fce4680306590411a3a7230e5ee59f30b4f9e805e7",
+        "ep8-binaries/w4a8-tail/kernel.o": "b86c9214eb2f16fa362889f2a2e132c06dee9a260f95ad029c57cecd22c6dc29"
+      },
+      "parameters": {
+        "ep8-binaries/w4a4-balanced/kernel.o": "8, 512, 1, 4096, 12, 1536, 1536, true, 3152, bfloat16_t, false, true, true, true, true, false, false, false, true, false, true, false",
+        "ep8-binaries/w4a4-peer/kernel.o": "8, 512, 1, 4096, 12, 1536, 1536, true, 3152, bfloat16_t, false, true, true, true, true, false, false, false, true, false, false, true",
+        "ep8-binaries/w4a4-prefill/kernel.o": "8, 512, 1, 4096, 12, 1536, 1536, false, 3152, bfloat16_t, false, true, true, true, true, false, false, false, true, false, false, false",
+        "ep8-binaries/w4a4-tail/kernel.o": "8, 512, 1, 4096, 12, 1536, 1536, true, 3152, bfloat16_t, false, true, true, true, true, false, false, false, true, false, false, false",
+        "ep8-binaries/w4a8-balanced/kernel.o": "8, 512, 1, 4096, 12, 1536, 1536, true, 3152, bfloat16_t, false, false, false, false, false, false, false, false, true, false, true, false",
+        "ep8-binaries/w4a8-peer/kernel.o": "8, 512, 1, 4096, 12, 1536, 1536, true, 3152, bfloat16_t, false, false, false, false, false, false, false, false, true, false, false, true",
+        "ep8-binaries/w4a8-prefill/kernel.o": "8, 512, 1, 4096, 12, 1536, 1536, false, 3152, bfloat16_t, false, false, false, false, false, false, false, false, true, false, false, false",
+        "ep8-binaries/w4a8-tail/kernel.o": "8, 512, 1, 4096, 12, 1536, 1536, true, 3152, bfloat16_t, false, false, false, false, false, false, false, false, true, false, false, false"
+      }
+    }
+  },
+  "ep2": {
+    "w4a4": {
+      "control": [
+        {
+          "mode": "w4a4",
+          "ep": 2,
+          "m": 1,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 1,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 156.48699951171875,
+          "samples_us": [
+            155.34600830078125,
+            156.5243682861328,
+            155.30812072753906,
+            155.7054443359375,
+            156.48699951171875,
+            156.8546905517578,
+            156.8975067138672,
+            157.30650329589844,
+            156.06124877929688
+          ],
+          "hashes": [
+            "ef0279657b86f9dbb0a2b6e19bd4966d166bcbd05d7fc3839822c051f6b93095",
+            "5611105b163822634cdc192ceb6021a0fef5cb9a4288c4368f619c71a7b01fc7"
+          ]
+        },
+        {
+          "mode": "w4a4",
+          "ep": 2,
+          "m": 16,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 16,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 367.3349304199219,
+          "samples_us": [
+            367.12188720703125,
+            367.3760070800781,
+            367.54144287109375,
+            367.20855712890625,
+            367.33795166015625,
+            367.4204406738281,
+            367.3349304199219,
+            366.7659912109375,
+            367.17120361328125
+          ],
+          "hashes": [
+            "0e9e39c04b7ae33b27d0a0209c2cdda9e98ba0e966a25706f202ba0585f6b3ad",
+            "f6c8016dc5352de10f4339470ece05fc830107e167fa6ff55b2e3d2b8ebcc8e2"
+          ]
+        },
+        {
+          "mode": "w4a4",
+          "ep": 2,
+          "m": 64,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 32,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 547.0709228515625,
+          "samples_us": [
+            547.56982421875,
+            546.3486938476562,
+            547.5052490234375,
+            547.0709228515625,
+            546.8910522460938,
+            546.7273559570312,
+            547.4596557617188,
+            547.0900268554688,
+            546.6956787109375
+          ],
+          "hashes": [
+            "96b859900f291db4be8a0a92870e6c87473b795f8f47408c47b7c4f93c997a27",
+            "2807b746e60a8ada0e15ddf0632d45f79a4a39783b6908ef4ef271a6e154e5a3"
+          ]
+        },
+        {
+          "mode": "w4a4",
+          "ep": 2,
+          "m": 96,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 32,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 564.8505859375,
+          "samples_us": [
+            565.1063842773438,
+            564.6767578125,
+            564.4765625,
+            565.3828125,
+            564.7280883789062,
+            564.8505859375,
+            564.165283203125,
+            565.9268188476562,
+            564.999755859375
+          ],
+          "hashes": [
+            "5289c02b6428cc33c391698c31a68f8295e8d935553901333d88d05c432c8761",
+            "d850df1fb61ad893299df2ccce3e96d9427a32e0c497c8c665bf51047d3aecac"
+          ]
+        },
+        {
+          "mode": "w4a4",
+          "ep": 2,
+          "m": 256,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 32,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 593.8245239257812,
+          "samples_us": [
+            595.4016723632812,
+            593.5255126953125,
+            592.692626953125,
+            594.9117431640625,
+            594.4049072265625,
+            593.2791748046875,
+            594.0647583007812,
+            593.7877197265625,
+            593.8245239257812
+          ],
+          "hashes": [
+            "2029e5ce0401c400fbe5559b4e82bbbff5f40ce9f8894b5aa9add60e25c0465a",
+            "5ad295db6ce8af0ab5c9236865e1033a22d9f001a0b1ac0c07d7e08bcead8db3"
+          ]
+        },
+        {
+          "mode": "w4a4",
+          "ep": 2,
+          "m": 640,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 32,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 704.7626953125,
+          "samples_us": [
+            704.072265625,
+            704.0994873046875,
+            705.68896484375,
+            704.7626953125,
+            705.1921997070312,
+            707.07421875,
+            704.462646484375,
+            704.4601440429688,
+            706.642578125
+          ],
+          "hashes": [
+            "4233c13da69d073280c4f3795ef08b613a8b5bae0e8f9db1d9003877b4289622",
+            "06c411b1fc4a5cbe0256997c3df566765c8ccb67f06eedc218bb36a4e8625ba9"
+          ]
+        },
+        {
+          "mode": "w4a4",
+          "ep": 2,
+          "m": 1024,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 32,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 1010.5322875976562,
+          "samples_us": [
+            1010.7640991210938,
+            1012.4775390625,
+            1010.5322875976562,
+            1009.9196166992188,
+            1010.712890625,
+            1010.3370971679688,
+            1008.1695556640625,
+            1010.111572265625,
+            1011.0355834960938
+          ],
+          "hashes": [
+            "4fbb76f3206a64081823a613bfff1cd60cb89972dd93e298365f0ca409aacaea",
+            "e918bcbadb3522ffa3269cc6658659656347908d6dcf1c334d5ba8a59f5af247"
+          ]
+        },
+        {
+          "mode": "w4a4",
+          "ep": 2,
+          "m": 1025,
+          "capacity": 4096,
+          "low_latency": false,
+          "reference_rows_per_rank": 32,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 1075.599853515625,
+          "samples_us": [
+            1074.32666015625,
+            1074.5123291015625,
+            1077.7235107421875,
+            1075.599853515625,
+            1076.793701171875,
+            1077.2225341796875,
+            1074.9775390625,
+            1076.12744140625,
+            1075.4400634765625
+          ],
+          "hashes": [
+            "abf7665d77827dbdf3f981beb2f9f6b4d0a9569467d7613052706360143dd760",
+            "fd947e6ee867e064296b45c447c83c16a05f11f12adcd2e3c77f380199e4a846"
+          ]
+        },
+        {
+          "mode": "w4a4",
+          "ep": 2,
+          "m": 4096,
+          "capacity": 4096,
+          "low_latency": false,
+          "reference_rows_per_rank": 32,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 3596.115478515625,
+          "samples_us": [
+            3592.00537109375,
+            3596.115478515625,
+            3596.05859375,
+            3597.854248046875,
+            3593.98876953125,
+            3597.638671875,
+            3600.775390625,
+            3593.200439453125,
+            3600.29736328125
+          ],
+          "hashes": [
+            "443b77793d11cd7696cac412558227396c577f32a9940e72ec10028dca1e6699",
+            "89b0fd7a95ab43c5aab9185e3dacc031104f4ba1101552b2db04a054f62b86a5"
+          ]
+        }
+      ],
+      "candidate": [
+        {
+          "mode": "w4a4",
+          "ep": 2,
+          "m": 1,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 1,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 159.00411987304688,
+          "samples_us": [
+            698.0623779296875,
+            678.6980590820312,
+            284.8663635253906,
+            159.44293212890625,
+            157.96824645996094,
+            159.00411987304688,
+            158.3297576904297,
+            158.18338012695312,
+            158.0398712158203
+          ],
+          "hashes": [
+            "ef0279657b86f9dbb0a2b6e19bd4966d166bcbd05d7fc3839822c051f6b93095",
+            "5611105b163822634cdc192ceb6021a0fef5cb9a4288c4368f619c71a7b01fc7"
+          ]
+        },
+        {
+          "mode": "w4a4",
+          "ep": 2,
+          "m": 16,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 16,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 368.9593200683594,
+          "samples_us": [
+            367.66912841796875,
+            368.5006103515625,
+            367.6031799316406,
+            368.65386962890625,
+            369.2438659667969,
+            369.25189208984375,
+            369.3040466308594,
+            369.49017333984375,
+            368.9593200683594
+          ],
+          "hashes": [
+            "0e9e39c04b7ae33b27d0a0209c2cdda9e98ba0e966a25706f202ba0585f6b3ad",
+            "f6c8016dc5352de10f4339470ece05fc830107e167fa6ff55b2e3d2b8ebcc8e2"
+          ]
+        },
+        {
+          "mode": "w4a4",
+          "ep": 2,
+          "m": 64,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 32,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 550.093017578125,
+          "samples_us": [
+            549.2103271484375,
+            549.201171875,
+            550.093017578125,
+            549.7839965820312,
+            550.729248046875,
+            550.32177734375,
+            550.6708984375,
+            551.5917358398438,
+            549.5838012695312
+          ],
+          "hashes": [
+            "96b859900f291db4be8a0a92870e6c87473b795f8f47408c47b7c4f93c997a27",
+            "2807b746e60a8ada0e15ddf0632d45f79a4a39783b6908ef4ef271a6e154e5a3"
+          ]
+        },
+        {
+          "mode": "w4a4",
+          "ep": 2,
+          "m": 96,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 32,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 566.6080932617188,
+          "samples_us": [
+            567.7941284179688,
+            566.0819091796875,
+            566.4044799804688,
+            567.1067504882812,
+            566.6080932617188,
+            566.2230224609375,
+            566.067138671875,
+            566.6432495117188,
+            567.6361694335938
+          ],
+          "hashes": [
+            "5289c02b6428cc33c391698c31a68f8295e8d935553901333d88d05c432c8761",
+            "d850df1fb61ad893299df2ccce3e96d9427a32e0c497c8c665bf51047d3aecac"
+          ]
+        },
+        {
+          "mode": "w4a4",
+          "ep": 2,
+          "m": 256,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 32,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 597.0616455078125,
+          "samples_us": [
+            597.0616455078125,
+            597.8285522460938,
+            596.4609985351562,
+            597.083740234375,
+            597.4985961914062,
+            595.6300048828125,
+            596.5132446289062,
+            595.5130004882812,
+            597.620361328125
+          ],
+          "hashes": [
+            "2029e5ce0401c400fbe5559b4e82bbbff5f40ce9f8894b5aa9add60e25c0465a",
+            "5ad295db6ce8af0ab5c9236865e1033a22d9f001a0b1ac0c07d7e08bcead8db3"
+          ]
+        },
+        {
+          "mode": "w4a4",
+          "ep": 2,
+          "m": 640,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 32,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 706.146484375,
+          "samples_us": [
+            706.146484375,
+            706.3790893554688,
+            704.3106079101562,
+            707.0321655273438,
+            707.1178588867188,
+            704.691162109375,
+            707.2608642578125,
+            705.0478515625,
+            704.5343627929688
+          ],
+          "hashes": [
+            "4233c13da69d073280c4f3795ef08b613a8b5bae0e8f9db1d9003877b4289622",
+            "06c411b1fc4a5cbe0256997c3df566765c8ccb67f06eedc218bb36a4e8625ba9"
+          ]
+        },
+        {
+          "mode": "w4a4",
+          "ep": 2,
+          "m": 1024,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 32,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 1009.1616821289062,
+          "samples_us": [
+            1008.8005981445312,
+            1008.978515625,
+            1009.677978515625,
+            1007.89306640625,
+            1008.4462280273438,
+            1010.2575073242188,
+            1010.1815185546875,
+            1009.1616821289062,
+            1010.40625
+          ],
+          "hashes": [
+            "4fbb76f3206a64081823a613bfff1cd60cb89972dd93e298365f0ca409aacaea",
+            "e918bcbadb3522ffa3269cc6658659656347908d6dcf1c334d5ba8a59f5af247"
+          ]
+        },
+        {
+          "mode": "w4a4",
+          "ep": 2,
+          "m": 1025,
+          "capacity": 4096,
+          "low_latency": false,
+          "reference_rows_per_rank": 32,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 1077.871826171875,
+          "samples_us": [
+            1077.078125,
+            1076.349609375,
+            1078.27587890625,
+            1077.871826171875,
+            1079.7755126953125,
+            1078.49755859375,
+            1075.4178466796875,
+            1077.958251953125,
+            1075.640380859375
+          ],
+          "hashes": [
+            "abf7665d77827dbdf3f981beb2f9f6b4d0a9569467d7613052706360143dd760",
+            "fd947e6ee867e064296b45c447c83c16a05f11f12adcd2e3c77f380199e4a846"
+          ]
+        },
+        {
+          "mode": "w4a4",
+          "ep": 2,
+          "m": 4096,
+          "capacity": 4096,
+          "low_latency": false,
+          "reference_rows_per_rank": 32,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 3597.677978515625,
+          "samples_us": [
+            3597.677978515625,
+            3598.834228515625,
+            3597.719482421875,
+            3598.20556640625,
+            3590.153564453125,
+            3594.46826171875,
+            3600.71240234375,
+            3594.625732421875,
+            3594.39453125
+          ],
+          "hashes": [
+            "443b77793d11cd7696cac412558227396c577f32a9940e72ec10028dca1e6699",
+            "89b0fd7a95ab43c5aab9185e3dacc031104f4ba1101552b2db04a054f62b86a5"
+          ]
+        }
+      ],
+      "all_rows": [
+        {
+          "mode": "w4a4",
+          "ep": 2,
+          "m": 1,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 1,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 157.0078125,
+          "samples_us": [
+            157.21055603027344,
+            157.0078125,
+            156.36643981933594,
+            157.95669555664062,
+            156.89373779296875,
+            156.9585723876953,
+            156.9871826171875,
+            157.14361572265625,
+            157.48825073242188
+          ],
+          "hashes": [
+            "ef0279657b86f9dbb0a2b6e19bd4966d166bcbd05d7fc3839822c051f6b93095",
+            "5611105b163822634cdc192ceb6021a0fef5cb9a4288c4368f619c71a7b01fc7"
+          ]
+        },
+        {
+          "mode": "w4a4",
+          "ep": 2,
+          "m": 16,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 16,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 368.39892578125,
+          "samples_us": [
+            368.4831848144531,
+            367.6221923828125,
+            367.88543701171875,
+            368.1985778808594,
+            368.39892578125,
+            367.89239501953125,
+            368.5276794433594,
+            369.29705810546875,
+            368.74493408203125
+          ],
+          "hashes": [
+            "0e9e39c04b7ae33b27d0a0209c2cdda9e98ba0e966a25706f202ba0585f6b3ad",
+            "f6c8016dc5352de10f4339470ece05fc830107e167fa6ff55b2e3d2b8ebcc8e2"
+          ]
+        },
+        {
+          "mode": "w4a4",
+          "ep": 2,
+          "m": 64,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 64,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 548.6774291992188,
+          "samples_us": [
+            548.5205688476562,
+            549.7271118164062,
+            548.348876953125,
+            548.8273315429688,
+            548.6774291992188,
+            548.6503295898438,
+            548.742431640625,
+            549.0919799804688,
+            548.6458740234375
+          ],
+          "hashes": [
+            "96b859900f291db4be8a0a92870e6c87473b795f8f47408c47b7c4f93c997a27",
+            "2807b746e60a8ada0e15ddf0632d45f79a4a39783b6908ef4ef271a6e154e5a3"
+          ]
+        },
+        {
+          "mode": "w4a4",
+          "ep": 2,
+          "m": 96,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 96,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 566.8074951171875,
+          "samples_us": [
+            566.5728149414062,
+            565.7755737304688,
+            565.7814331054688,
+            568.358154296875,
+            568.2716064453125,
+            566.8712158203125,
+            566.8074951171875,
+            567.88525390625,
+            565.9989013671875
+          ],
+          "hashes": [
+            "5289c02b6428cc33c391698c31a68f8295e8d935553901333d88d05c432c8761",
+            "d850df1fb61ad893299df2ccce3e96d9427a32e0c497c8c665bf51047d3aecac"
+          ]
+        },
+        {
+          "mode": "w4a4",
+          "ep": 2,
+          "m": 256,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 256,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 595.0205688476562,
+          "samples_us": [
+            596.0044555664062,
+            595.1406860351562,
+            594.5587768554688,
+            595.2259521484375,
+            594.6373291015625,
+            595.184814453125,
+            594.6686401367188,
+            595.0205688476562,
+            594.9365844726562
+          ],
+          "hashes": [
+            "2029e5ce0401c400fbe5559b4e82bbbff5f40ce9f8894b5aa9add60e25c0465a",
+            "5ad295db6ce8af0ab5c9236865e1033a22d9f001a0b1ac0c07d7e08bcead8db3"
+          ]
+        },
+        {
+          "mode": "w4a4",
+          "ep": 2,
+          "m": 640,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 640,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 705.1383056640625,
+          "samples_us": [
+            705.1383056640625,
+            706.0258178710938,
+            704.2340087890625,
+            705.377685546875,
+            704.4749145507812,
+            705.7719116210938,
+            705.1009521484375,
+            706.5023803710938,
+            705.1119384765625
+          ],
+          "hashes": [
+            "4233c13da69d073280c4f3795ef08b613a8b5bae0e8f9db1d9003877b4289622",
+            "06c411b1fc4a5cbe0256997c3df566765c8ccb67f06eedc218bb36a4e8625ba9"
+          ]
+        },
+        {
+          "mode": "w4a4",
+          "ep": 2,
+          "m": 1024,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 1024,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 1006.3493041992188,
+          "samples_us": [
+            1005.720947265625,
+            1006.35205078125,
+            1006.7489013671875,
+            1006.3493041992188,
+            1006.6398315429688,
+            1006.3440551757812,
+            1005.45751953125,
+            1006.1112670898438,
+            1006.5828857421875
+          ],
+          "hashes": [
+            "4fbb76f3206a64081823a613bfff1cd60cb89972dd93e298365f0ca409aacaea",
+            "e918bcbadb3522ffa3269cc6658659656347908d6dcf1c334d5ba8a59f5af247"
+          ]
+        },
+        {
+          "mode": "w4a4",
+          "ep": 2,
+          "m": 1025,
+          "capacity": 4096,
+          "low_latency": false,
+          "reference_rows_per_rank": 1025,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 1077.293701171875,
+          "samples_us": [
+            1076.3870849609375,
+            1078.113037109375,
+            1077.293701171875,
+            1078.025390625,
+            1076.18017578125,
+            1078.1434326171875,
+            1076.9859619140625,
+            1076.717041015625,
+            1077.610107421875
+          ],
+          "hashes": [
+            "abf7665d77827dbdf3f981beb2f9f6b4d0a9569467d7613052706360143dd760",
+            "fd947e6ee867e064296b45c447c83c16a05f11f12adcd2e3c77f380199e4a846"
+          ]
+        },
+        {
+          "mode": "w4a4",
+          "ep": 2,
+          "m": 4096,
+          "capacity": 4096,
+          "low_latency": false,
+          "reference_rows_per_rank": 4096,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 3594.968505859375,
+          "samples_us": [
+            3593.269287109375,
+            3597.88916015625,
+            3590.42724609375,
+            3597.075439453125,
+            3592.63916015625,
+            3599.91357421875,
+            3591.156494140625,
+            3598.11865234375,
+            3594.968505859375
+          ],
+          "hashes": [
+            "443b77793d11cd7696cac412558227396c577f32a9940e72ec10028dca1e6699",
+            "89b0fd7a95ab43c5aab9185e3dacc031104f4ba1101552b2db04a054f62b86a5"
+          ]
+        }
+      ]
+    },
+    "w4a8": {
+      "control": [
+        {
+          "mode": "w4a8",
+          "ep": 2,
+          "m": 1,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 1,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 156.7842559814453,
+          "samples_us": [
+            156.99818420410156,
+            156.7261199951172,
+            156.24456787109375,
+            157.17030334472656,
+            157.26255798339844,
+            156.2699432373047,
+            157.0291748046875,
+            156.7842559814453,
+            156.71412658691406
+          ],
+          "hashes": [
+            "a8a32f26236b7e3db5766834f3727d5f4a09e6f16ed756cf7ce47d3366bafbcf",
+            "50a37296193ee0db7fe3bdbebd3c495bc928bbb37bae2b116a9bedbba6c629d1"
+          ]
+        },
+        {
+          "mode": "w4a8",
+          "ep": 2,
+          "m": 16,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 16,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 368.0531311035156,
+          "samples_us": [
+            367.174560546875,
+            368.4829406738281,
+            367.3583984375,
+            369.25537109375,
+            367.6263122558594,
+            369.8338317871094,
+            368.0531311035156,
+            368.2063293457031,
+            367.79229736328125
+          ],
+          "hashes": [
+            "1a6604b85e4c3949429fbbbfe4d56d7774c187fabba52fff0e8a697bac13c9b6",
+            "7d093e58d3ff5b1f3c577e60ee90731c268afcdb40c24886ab5c7c1b109ab83e"
+          ]
+        },
+        {
+          "mode": "w4a8",
+          "ep": 2,
+          "m": 64,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 32,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 549.6139526367188,
+          "samples_us": [
+            550.0542602539062,
+            549.4008178710938,
+            549.6139526367188,
+            550.0186767578125,
+            549.5665893554688,
+            549.7730712890625,
+            549.5223388671875,
+            549.6680908203125,
+            548.7362670898438
+          ],
+          "hashes": [
+            "fff9d21b2a8790d0b2c896b7ae876ca79f1f38d3a41e704b28df869eec9996f3",
+            "7e0f3c743e7f65797d655cee39a8d25fd4c09853c933864c72c9e48ec972013b"
+          ]
+        },
+        {
+          "mode": "w4a8",
+          "ep": 2,
+          "m": 96,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 32,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 571.3509521484375,
+          "samples_us": [
+            570.228759765625,
+            571.5314331054688,
+            572.7655029296875,
+            570.2998657226562,
+            571.930419921875,
+            571.391845703125,
+            570.5907592773438,
+            571.3509521484375,
+            570.2950439453125
+          ],
+          "hashes": [
+            "5564c2ac5611a24ba0b7e20f5f023824565ed41a237294c0c8b0acb20df27277",
+            "99c63c10d488df072c80aaccb2e0a278c7f71f2fc0921bcc9f69eb3df013ba0e"
+          ]
+        },
+        {
+          "mode": "w4a8",
+          "ep": 2,
+          "m": 256,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 32,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 592.0042114257812,
+          "samples_us": [
+            591.947265625,
+            592.7206420898438,
+            592.0042114257812,
+            592.25341796875,
+            592.2176513671875,
+            591.7461547851562,
+            591.4882202148438,
+            592.6336059570312,
+            591.3776245117188
+          ],
+          "hashes": [
+            "5ab37ec41bf9529ab38429b033dedc34c63b3fc7cd67c2d142623e0ca68cd27c",
+            "15a9852875178e84c17adab18896ab9bcce113a3c2408a293ebd45bd1798ff57"
+          ]
+        },
+        {
+          "mode": "w4a8",
+          "ep": 2,
+          "m": 640,
+          "capacity": 4096,
+          "low_latency": false,
+          "reference_rows_per_rank": 32,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 859.6217041015625,
+          "samples_us": [
+            861.1312866210938,
+            859.6217041015625,
+            859.6744995117188,
+            858.1142578125,
+            859.05810546875,
+            859.2031860351562,
+            857.8616943359375,
+            860.541748046875,
+            860.243408203125
+          ],
+          "hashes": [
+            "395aa88389087aaf55e66d8e72843e6fd1c8982fe5aeaf151a422381f2343beb",
+            "8eded55e1d1bb77195e9bb866da5c6fbf91f1805f6261954b18d96502c0957ff"
+          ]
+        },
+        {
+          "mode": "w4a8",
+          "ep": 2,
+          "m": 1024,
+          "capacity": 4096,
+          "low_latency": false,
+          "reference_rows_per_rank": 32,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 1165.9261474609375,
+          "samples_us": [
+            1163.0648193359375,
+            1167.528076171875,
+            1166.287353515625,
+            1166.5860595703125,
+            1165.9788818359375,
+            1164.3740234375,
+            1164.66162109375,
+            1164.901611328125,
+            1165.9261474609375
+          ],
+          "hashes": [
+            "98ab8ad15f39ec42f51bf5c6613ef9314e7ad18c939b5b5999303f71ed868948",
+            "d7b9419d89dd8e20c4d1f427eb3816e2c2018d292d0fb0f5aa85cdcfa6047824"
+          ]
+        },
+        {
+          "mode": "w4a8",
+          "ep": 2,
+          "m": 1025,
+          "capacity": 4096,
+          "low_latency": false,
+          "reference_rows_per_rank": 32,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 1174.2318115234375,
+          "samples_us": [
+            1173.775146484375,
+            1175.4439697265625,
+            1173.587158203125,
+            1173.58447265625,
+            1174.6690673828125,
+            1174.2318115234375,
+            1174.4334716796875,
+            1173.287353515625,
+            1176.8634033203125
+          ],
+          "hashes": [
+            "df9f8b79a1b85421b6e140fc950dd796a8b252f66d4c3c1300a75696fb9c673a",
+            "1d9fab479d6e7f80443314d5e224294467885de34fcb72bcf1d6ee0b20e81bee"
+          ]
+        },
+        {
+          "mode": "w4a8",
+          "ep": 2,
+          "m": 4096,
+          "capacity": 4096,
+          "low_latency": false,
+          "reference_rows_per_rank": 32,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 4044.9453125,
+          "samples_us": [
+            4043.390869140625,
+            4043.402099609375,
+            4038.849365234375,
+            4040.83251953125,
+            4046.169189453125,
+            4044.9453125,
+            4045.38671875,
+            4046.989990234375,
+            4053.10107421875
+          ],
+          "hashes": [
+            "9915f05a863711f87ccf8da9a59610189363bd5897067ae03764cdd2609565c5",
+            "48e37bf3701add3d6e36e5655181500be5ecda298ff89e7d2db267f4ef231858"
+          ]
+        }
+      ],
+      "candidate": [
+        {
+          "mode": "w4a8",
+          "ep": 2,
+          "m": 1,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 1,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 156.6195068359375,
+          "samples_us": [
+            156.81936645507812,
+            156.84193420410156,
+            156.41824340820312,
+            156.6195068359375,
+            156.6818084716797,
+            155.7221221923828,
+            156.0262451171875,
+            157.3093719482422,
+            156.59356689453125
+          ],
+          "hashes": [
+            "a8a32f26236b7e3db5766834f3727d5f4a09e6f16ed756cf7ce47d3366bafbcf",
+            "50a37296193ee0db7fe3bdbebd3c495bc928bbb37bae2b116a9bedbba6c629d1"
+          ]
+        },
+        {
+          "mode": "w4a8",
+          "ep": 2,
+          "m": 16,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 16,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 367.07275390625,
+          "samples_us": [
+            367.8651123046875,
+            367.07275390625,
+            367.1261901855469,
+            366.26629638671875,
+            366.6136169433594,
+            367.2726135253906,
+            366.7471008300781,
+            367.4311218261719,
+            367.0476989746094
+          ],
+          "hashes": [
+            "1a6604b85e4c3949429fbbbfe4d56d7774c187fabba52fff0e8a697bac13c9b6",
+            "7d093e58d3ff5b1f3c577e60ee90731c268afcdb40c24886ab5c7c1b109ab83e"
+          ]
+        },
+        {
+          "mode": "w4a8",
+          "ep": 2,
+          "m": 64,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 32,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 547.8609619140625,
+          "samples_us": [
+            547.8609619140625,
+            548.8051147460938,
+            548.0383911132812,
+            548.074462890625,
+            547.9097900390625,
+            547.4949951171875,
+            547.6365356445312,
+            546.8578491210938,
+            547.83203125
+          ],
+          "hashes": [
+            "fff9d21b2a8790d0b2c896b7ae876ca79f1f38d3a41e704b28df869eec9996f3",
+            "7e0f3c743e7f65797d655cee39a8d25fd4c09853c933864c72c9e48ec972013b"
+          ]
+        },
+        {
+          "mode": "w4a8",
+          "ep": 2,
+          "m": 96,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 32,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 568.2193603515625,
+          "samples_us": [
+            569.085205078125,
+            569.215087890625,
+            569.682861328125,
+            567.081298828125,
+            568.2193603515625,
+            568.06640625,
+            568.749755859375,
+            568.1871337890625,
+            566.935302734375
+          ],
+          "hashes": [
+            "5564c2ac5611a24ba0b7e20f5f023824565ed41a237294c0c8b0acb20df27277",
+            "99c63c10d488df072c80aaccb2e0a278c7f71f2fc0921bcc9f69eb3df013ba0e"
+          ]
+        },
+        {
+          "mode": "w4a8",
+          "ep": 2,
+          "m": 256,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 32,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 590.9558715820312,
+          "samples_us": [
+            590.849609375,
+            592.2188110351562,
+            591.4190063476562,
+            590.5463256835938,
+            591.0997314453125,
+            590.9558715820312,
+            591.6625366210938,
+            590.2349243164062,
+            590.33837890625
+          ],
+          "hashes": [
+            "5ab37ec41bf9529ab38429b033dedc34c63b3fc7cd67c2d142623e0ca68cd27c",
+            "15a9852875178e84c17adab18896ab9bcce113a3c2408a293ebd45bd1798ff57"
+          ]
+        },
+        {
+          "mode": "w4a8",
+          "ep": 2,
+          "m": 640,
+          "capacity": 4096,
+          "low_latency": false,
+          "reference_rows_per_rank": 32,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 858.8485717773438,
+          "samples_us": [
+            858.8485717773438,
+            858.8942260742188,
+            858.2059326171875,
+            859.218505859375,
+            859.6331176757812,
+            857.5526123046875,
+            857.4566650390625,
+            858.81884765625,
+            861.2675170898438
+          ],
+          "hashes": [
+            "395aa88389087aaf55e66d8e72843e6fd1c8982fe5aeaf151a422381f2343beb",
+            "8eded55e1d1bb77195e9bb866da5c6fbf91f1805f6261954b18d96502c0957ff"
+          ]
+        },
+        {
+          "mode": "w4a8",
+          "ep": 2,
+          "m": 1024,
+          "capacity": 4096,
+          "low_latency": false,
+          "reference_rows_per_rank": 32,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 1165.7529296875,
+          "samples_us": [
+            1165.7529296875,
+            1167.140869140625,
+            1166.899169921875,
+            1165.1116943359375,
+            1167.1170654296875,
+            1164.2530517578125,
+            1164.80078125,
+            1170.14794921875,
+            1164.9696044921875
+          ],
+          "hashes": [
+            "98ab8ad15f39ec42f51bf5c6613ef9314e7ad18c939b5b5999303f71ed868948",
+            "d7b9419d89dd8e20c4d1f427eb3816e2c2018d292d0fb0f5aa85cdcfa6047824"
+          ]
+        },
+        {
+          "mode": "w4a8",
+          "ep": 2,
+          "m": 1025,
+          "capacity": 4096,
+          "low_latency": false,
+          "reference_rows_per_rank": 32,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 1173.2694091796875,
+          "samples_us": [
+            1170.158447265625,
+            1173.8951416015625,
+            1173.2694091796875,
+            1174.249267578125,
+            1172.2799072265625,
+            1173.6527099609375,
+            1172.676513671875,
+            1173.2806396484375,
+            1171.9610595703125
+          ],
+          "hashes": [
+            "df9f8b79a1b85421b6e140fc950dd796a8b252f66d4c3c1300a75696fb9c673a",
+            "1d9fab479d6e7f80443314d5e224294467885de34fcb72bcf1d6ee0b20e81bee"
+          ]
+        },
+        {
+          "mode": "w4a8",
+          "ep": 2,
+          "m": 4096,
+          "capacity": 4096,
+          "low_latency": false,
+          "reference_rows_per_rank": 32,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 4042.068115234375,
+          "samples_us": [
+            4034.505859375,
+            4048.638427734375,
+            4042.068115234375,
+            4042.732666015625,
+            4040.009033203125,
+            4037.87841796875,
+            4041.68701171875,
+            4043.796630859375,
+            4048.939208984375
+          ],
+          "hashes": [
+            "9915f05a863711f87ccf8da9a59610189363bd5897067ae03764cdd2609565c5",
+            "48e37bf3701add3d6e36e5655181500be5ecda298ff89e7d2db267f4ef231858"
+          ]
+        }
+      ],
+      "all_rows": [
+        {
+          "mode": "w4a8",
+          "ep": 2,
+          "m": 1,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 1,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 156.72769165039062,
+          "samples_us": [
+            156.51812744140625,
+            156.17906188964844,
+            156.52268981933594,
+            156.72769165039062,
+            157.22862243652344,
+            157.39999389648438,
+            156.4713134765625,
+            156.8295135498047,
+            157.15245056152344
+          ],
+          "hashes": [
+            "a8a32f26236b7e3db5766834f3727d5f4a09e6f16ed756cf7ce47d3366bafbcf",
+            "50a37296193ee0db7fe3bdbebd3c495bc928bbb37bae2b116a9bedbba6c629d1"
+          ]
+        },
+        {
+          "mode": "w4a8",
+          "ep": 2,
+          "m": 16,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 16,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 366.5276184082031,
+          "samples_us": [
+            366.5276184082031,
+            368.10333251953125,
+            367.1915588378906,
+            366.4513244628906,
+            366.5231018066406,
+            365.9783630371094,
+            366.26556396484375,
+            368.12982177734375,
+            366.70281982421875
+          ],
+          "hashes": [
+            "1a6604b85e4c3949429fbbbfe4d56d7774c187fabba52fff0e8a697bac13c9b6",
+            "7d093e58d3ff5b1f3c577e60ee90731c268afcdb40c24886ab5c7c1b109ab83e"
+          ]
+        },
+        {
+          "mode": "w4a8",
+          "ep": 2,
+          "m": 64,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 64,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 548.1864624023438,
+          "samples_us": [
+            548.1864624023438,
+            548.9183959960938,
+            547.3977661132812,
+            548.89453125,
+            547.824462890625,
+            548.680908203125,
+            548.4517211914062,
+            547.968505859375,
+            546.9981079101562
+          ],
+          "hashes": [
+            "fff9d21b2a8790d0b2c896b7ae876ca79f1f38d3a41e704b28df869eec9996f3",
+            "7e0f3c743e7f65797d655cee39a8d25fd4c09853c933864c72c9e48ec972013b"
+          ]
+        },
+        {
+          "mode": "w4a8",
+          "ep": 2,
+          "m": 96,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 96,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 568.6599731445312,
+          "samples_us": [
+            569.23486328125,
+            568.6599731445312,
+            568.5623168945312,
+            568.2810668945312,
+            569.2861938476562,
+            569.1949462890625,
+            567.6561889648438,
+            567.4468383789062,
+            568.98193359375
+          ],
+          "hashes": [
+            "5564c2ac5611a24ba0b7e20f5f023824565ed41a237294c0c8b0acb20df27277",
+            "99c63c10d488df072c80aaccb2e0a278c7f71f2fc0921bcc9f69eb3df013ba0e"
+          ]
+        },
+        {
+          "mode": "w4a8",
+          "ep": 2,
+          "m": 256,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 256,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 590.8356323242188,
+          "samples_us": [
+            592.136962890625,
+            590.0790405273438,
+            591.9154663085938,
+            590.440185546875,
+            590.8356323242188,
+            590.5850830078125,
+            590.1942138671875,
+            591.4723510742188,
+            591.2578735351562
+          ],
+          "hashes": [
+            "5ab37ec41bf9529ab38429b033dedc34c63b3fc7cd67c2d142623e0ca68cd27c",
+            "15a9852875178e84c17adab18896ab9bcce113a3c2408a293ebd45bd1798ff57"
+          ]
+        },
+        {
+          "mode": "w4a8",
+          "ep": 2,
+          "m": 640,
+          "capacity": 4096,
+          "low_latency": false,
+          "reference_rows_per_rank": 640,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 859.6490478515625,
+          "samples_us": [
+            859.8997802734375,
+            859.2109375,
+            859.6490478515625,
+            860.5075073242188,
+            859.5846557617188,
+            859.6051635742188,
+            859.8187866210938,
+            862.0452270507812,
+            858.1665649414062
+          ],
+          "hashes": [
+            "395aa88389087aaf55e66d8e72843e6fd1c8982fe5aeaf151a422381f2343beb",
+            "8eded55e1d1bb77195e9bb866da5c6fbf91f1805f6261954b18d96502c0957ff"
+          ]
+        },
+        {
+          "mode": "w4a8",
+          "ep": 2,
+          "m": 1024,
+          "capacity": 4096,
+          "low_latency": false,
+          "reference_rows_per_rank": 1024,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 1168.688232421875,
+          "samples_us": [
+            1169.1976318359375,
+            1169.0635986328125,
+            1168.688232421875,
+            1167.96142578125,
+            1167.8822021484375,
+            1167.4542236328125,
+            1172.3408203125,
+            1167.9215087890625,
+            1169.9415283203125
+          ],
+          "hashes": [
+            "98ab8ad15f39ec42f51bf5c6613ef9314e7ad18c939b5b5999303f71ed868948",
+            "d7b9419d89dd8e20c4d1f427eb3816e2c2018d292d0fb0f5aa85cdcfa6047824"
+          ]
+        },
+        {
+          "mode": "w4a8",
+          "ep": 2,
+          "m": 1025,
+          "capacity": 4096,
+          "low_latency": false,
+          "reference_rows_per_rank": 1025,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 1175.5872802734375,
+          "samples_us": [
+            1175.5048828125,
+            1174.6094970703125,
+            1173.777587890625,
+            1176.7454833984375,
+            1174.518798828125,
+            1175.90673828125,
+            1175.8516845703125,
+            1175.922119140625,
+            1175.5872802734375
+          ],
+          "hashes": [
+            "df9f8b79a1b85421b6e140fc950dd796a8b252f66d4c3c1300a75696fb9c673a",
+            "1d9fab479d6e7f80443314d5e224294467885de34fcb72bcf1d6ee0b20e81bee"
+          ]
+        },
+        {
+          "mode": "w4a8",
+          "ep": 2,
+          "m": 4096,
+          "capacity": 4096,
+          "low_latency": false,
+          "reference_rows_per_rank": 4096,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 4045.091064453125,
+          "samples_us": [
+            4049.15380859375,
+            4048.62744140625,
+            4044.859375,
+            4043.29833984375,
+            4042.023193359375,
+            4051.6728515625,
+            4044.427490234375,
+            4045.091064453125,
+            4045.447265625
+          ],
+          "hashes": [
+            "9915f05a863711f87ccf8da9a59610189363bd5897067ae03764cdd2609565c5",
+            "48e37bf3701add3d6e36e5655181500be5ecda298ff89e7d2db267f4ef231858"
+          ]
+        }
+      ]
+    },
+    "legacy": {
+      "control": [
+        {
+          "mode": "legacy",
+          "ep": 2,
+          "m": 1,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 1,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 156.5448760986328,
+          "samples_us": [
+            694.2429809570312,
+            679.318115234375,
+            563.8002319335938,
+            156.2890625,
+            156.5448760986328,
+            156.452880859375,
+            156.5056915283203,
+            157.28594970703125,
+            156.20855712890625
+          ],
+          "hashes": [
+            "7092125c4bc5a3f33dd3bb18f742f1bcd0d893094978e1d017741f98fbd74eba",
+            "250d512c2309b5d0541323f4d0d7bb08ce788bd06e257762a34ed1b3b598a127"
+          ]
+        },
+        {
+          "mode": "legacy",
+          "ep": 2,
+          "m": 16,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 16,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 361.7403259277344,
+          "samples_us": [
+            362.0384826660156,
+            361.656494140625,
+            361.8923645019531,
+            361.6516418457031,
+            362.7022399902344,
+            361.20758056640625,
+            362.2200012207031,
+            361.47137451171875,
+            361.7403259277344
+          ],
+          "hashes": [
+            "cecf98594344d62cfffca137cf1b98af6d9cbf67ff9346d647943075c063ad24",
+            "424c27cee2fe2c7966155968148a643cad3f555c46f61e3578230bd95957a626"
+          ]
+        },
+        {
+          "mode": "legacy",
+          "ep": 2,
+          "m": 64,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 32,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 540.46435546875,
+          "samples_us": [
+            539.9170532226562,
+            540.0726318359375,
+            540.6151123046875,
+            541.4928588867188,
+            539.2047729492188,
+            540.4658813476562,
+            540.46435546875,
+            541.1009521484375,
+            539.6248779296875
+          ],
+          "hashes": [
+            "4233fe2ef00862f82b496e2cfc86e7bcbcbb391979d849aa87922b978f641b73",
+            "03711fbe9faaa2fc2c4bd44ba36110b230aefecfe52836b4670aa6b3f94683cc"
+          ]
+        },
+        {
+          "mode": "legacy",
+          "ep": 2,
+          "m": 96,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 32,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 558.8184814453125,
+          "samples_us": [
+            558.7810668945312,
+            558.829345703125,
+            558.2222290039062,
+            558.666748046875,
+            559.814453125,
+            558.2083129882812,
+            559.149658203125,
+            559.0490112304688,
+            558.8184814453125
+          ],
+          "hashes": [
+            "5a0be78b7611cb47d01b8560cc3f4ad7810436fd271ca8e53a94a4a2428c29b7",
+            "6ff021f3dd9d078c18a4686e2cf084ecddb3b2c8543aedec70b5ede4af0a41b1"
+          ]
+        },
+        {
+          "mode": "legacy",
+          "ep": 2,
+          "m": 256,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 32,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 571.6838989257812,
+          "samples_us": [
+            571.6838989257812,
+            571.5941772460938,
+            571.7003173828125,
+            571.6627807617188,
+            571.8427734375,
+            572.8843994140625,
+            572.3135375976562,
+            571.5059204101562,
+            570.755126953125
+          ],
+          "hashes": [
+            "e6f4b7a859e979f242ba6c0c8222ac299ccaf691fb0e28f48c5c329e750e3a21",
+            "e5966a2f809c50e461da2d69a4bcc1a47c129afc776bfb9622904169e7c12a14"
+          ]
+        },
+        {
+          "mode": "legacy",
+          "ep": 2,
+          "m": 640,
+          "capacity": 4096,
+          "low_latency": false,
+          "reference_rows_per_rank": 32,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 834.8741455078125,
+          "samples_us": [
+            836.18505859375,
+            835.6361083984375,
+            835.369873046875,
+            836.2874755859375,
+            833.7003784179688,
+            834.8741455078125,
+            834.3181762695312,
+            834.844970703125,
+            834.6472778320312
+          ],
+          "hashes": [
+            "fa3e131492c6d057b1f3554e72c8790cef7dc50e820fa60034f962021c404963",
+            "32bb40a5b86476cad34f39fe365c7d1009488c793ba7260ccdf204f30abf7842"
+          ]
+        },
+        {
+          "mode": "legacy",
+          "ep": 2,
+          "m": 1024,
+          "capacity": 4096,
+          "low_latency": false,
+          "reference_rows_per_rank": 32,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 1126.9859619140625,
+          "samples_us": [
+            1127.958740234375,
+            1125.8258056640625,
+            1127.10302734375,
+            1129.2222900390625,
+            1126.2039794921875,
+            1126.0841064453125,
+            1125.290771484375,
+            1128.062744140625,
+            1126.9859619140625
+          ],
+          "hashes": [
+            "1c73de1263cb438a5d3327a799e6fbe1f8f2876e733a8bbbce978b47f73729d6",
+            "8e7a8d71bd58940294f33bcb6487361e717d5403372240d52673ffd14399eaa1"
+          ]
+        },
+        {
+          "mode": "legacy",
+          "ep": 2,
+          "m": 1025,
+          "capacity": 4096,
+          "low_latency": false,
+          "reference_rows_per_rank": 32,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 1134.6658935546875,
+          "samples_us": [
+            1134.789794921875,
+            1135.0611572265625,
+            1136.1922607421875,
+            1138.715087890625,
+            1134.576904296875,
+            1134.2125244140625,
+            1134.308349609375,
+            1133.9517822265625,
+            1134.6658935546875
+          ],
+          "hashes": [
+            "bb075da00d9503677ee6fbb95033f321f40d687286a7ed9aaa3ca48f6cf08e40",
+            "cbab14394b47e6ab765bbdb29e30576674b71f87356b72fb1ed05d87946deb8c"
+          ]
+        },
+        {
+          "mode": "legacy",
+          "ep": 2,
+          "m": 4096,
+          "capacity": 4096,
+          "low_latency": false,
+          "reference_rows_per_rank": 32,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 3899.007080078125,
+          "samples_us": [
+            3899.007080078125,
+            3895.836181640625,
+            3900.076904296875,
+            3898.0986328125,
+            3900.4619140625,
+            3899.533203125,
+            3898.703857421875,
+            3896.296142578125,
+            3899.85595703125
+          ],
+          "hashes": [
+            "b206bb8abc72c7e95ba540b7a36fc3962af4276c02beffd13b21e18b7af83fa8",
+            "b1f569427a6597bb96f61c32b5203c94b0d091cc5cdd34f784f5f7f4c61a5ed3"
+          ]
+        }
+      ],
+      "candidate": [
+        {
+          "mode": "legacy",
+          "ep": 2,
+          "m": 1,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 1,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 157.0419921875,
+          "samples_us": [
+            158.26724243164062,
+            157.19961547851562,
+            156.8119354248047,
+            156.9833221435547,
+            157.18637084960938,
+            156.39437866210938,
+            157.0419921875,
+            157.09255981445312,
+            155.78318786621094
+          ],
+          "hashes": [
+            "7092125c4bc5a3f33dd3bb18f742f1bcd0d893094978e1d017741f98fbd74eba",
+            "250d512c2309b5d0541323f4d0d7bb08ce788bd06e257762a34ed1b3b598a127"
+          ]
+        },
+        {
+          "mode": "legacy",
+          "ep": 2,
+          "m": 16,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 16,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 361.55462646484375,
+          "samples_us": [
+            361.05999755859375,
+            361.1183776855469,
+            362.4727478027344,
+            361.56732177734375,
+            361.55462646484375,
+            361.5938720703125,
+            361.08819580078125,
+            361.7095642089844,
+            360.8993835449219
+          ],
+          "hashes": [
+            "cecf98594344d62cfffca137cf1b98af6d9cbf67ff9346d647943075c063ad24",
+            "424c27cee2fe2c7966155968148a643cad3f555c46f61e3578230bd95957a626"
+          ]
+        },
+        {
+          "mode": "legacy",
+          "ep": 2,
+          "m": 64,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 32,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 540.2808227539062,
+          "samples_us": [
+            540.720458984375,
+            539.8882446289062,
+            540.7179565429688,
+            540.6630249023438,
+            539.9278564453125,
+            539.4725952148438,
+            540.2808227539062,
+            539.5569458007812,
+            540.7193603515625
+          ],
+          "hashes": [
+            "4233fe2ef00862f82b496e2cfc86e7bcbcbb391979d849aa87922b978f641b73",
+            "03711fbe9faaa2fc2c4bd44ba36110b230aefecfe52836b4670aa6b3f94683cc"
+          ]
+        },
+        {
+          "mode": "legacy",
+          "ep": 2,
+          "m": 96,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 32,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 557.9918823242188,
+          "samples_us": [
+            557.9918823242188,
+            558.544677734375,
+            558.5848388671875,
+            558.199462890625,
+            557.1795043945312,
+            557.4315795898438,
+            558.3873291015625,
+            557.2747192382812,
+            557.498046875
+          ],
+          "hashes": [
+            "5a0be78b7611cb47d01b8560cc3f4ad7810436fd271ca8e53a94a4a2428c29b7",
+            "6ff021f3dd9d078c18a4686e2cf084ecddb3b2c8543aedec70b5ede4af0a41b1"
+          ]
+        },
+        {
+          "mode": "legacy",
+          "ep": 2,
+          "m": 256,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 32,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 571.4950561523438,
+          "samples_us": [
+            571.7457275390625,
+            571.4950561523438,
+            570.4047241210938,
+            572.0858764648438,
+            571.3601684570312,
+            572.463134765625,
+            570.5955200195312,
+            572.4237060546875,
+            571.354736328125
+          ],
+          "hashes": [
+            "e6f4b7a859e979f242ba6c0c8222ac299ccaf691fb0e28f48c5c329e750e3a21",
+            "e5966a2f809c50e461da2d69a4bcc1a47c129afc776bfb9622904169e7c12a14"
+          ]
+        },
+        {
+          "mode": "legacy",
+          "ep": 2,
+          "m": 640,
+          "capacity": 4096,
+          "low_latency": false,
+          "reference_rows_per_rank": 32,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 831.9916381835938,
+          "samples_us": [
+            830.8697509765625,
+            831.8460083007812,
+            832.218505859375,
+            831.885498046875,
+            831.82568359375,
+            832.5338134765625,
+            831.9940185546875,
+            832.3087158203125,
+            831.9916381835938
+          ],
+          "hashes": [
+            "fa3e131492c6d057b1f3554e72c8790cef7dc50e820fa60034f962021c404963",
+            "32bb40a5b86476cad34f39fe365c7d1009488c793ba7260ccdf204f30abf7842"
+          ]
+        },
+        {
+          "mode": "legacy",
+          "ep": 2,
+          "m": 1024,
+          "capacity": 4096,
+          "low_latency": false,
+          "reference_rows_per_rank": 32,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 1127.4544677734375,
+          "samples_us": [
+            1128.322265625,
+            1126.070068359375,
+            1126.930908203125,
+            1127.4544677734375,
+            1127.9425048828125,
+            1137.892822265625,
+            1127.432373046875,
+            1126.5321044921875,
+            1128.15771484375
+          ],
+          "hashes": [
+            "1c73de1263cb438a5d3327a799e6fbe1f8f2876e733a8bbbce978b47f73729d6",
+            "8e7a8d71bd58940294f33bcb6487361e717d5403372240d52673ffd14399eaa1"
+          ]
+        },
+        {
+          "mode": "legacy",
+          "ep": 2,
+          "m": 1025,
+          "capacity": 4096,
+          "low_latency": false,
+          "reference_rows_per_rank": 32,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 1136.2081298828125,
+          "samples_us": [
+            1135.967041015625,
+            1135.6435546875,
+            1135.7432861328125,
+            1136.70703125,
+            1136.2081298828125,
+            1136.5753173828125,
+            1136.56396484375,
+            1135.3878173828125,
+            1136.2861328125
+          ],
+          "hashes": [
+            "bb075da00d9503677ee6fbb95033f321f40d687286a7ed9aaa3ca48f6cf08e40",
+            "cbab14394b47e6ab765bbdb29e30576674b71f87356b72fb1ed05d87946deb8c"
+          ]
+        },
+        {
+          "mode": "legacy",
+          "ep": 2,
+          "m": 4096,
+          "capacity": 4096,
+          "low_latency": false,
+          "reference_rows_per_rank": 32,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 3900.271484375,
+          "samples_us": [
+            3898.47900390625,
+            3900.271484375,
+            3896.994873046875,
+            3900.2548828125,
+            3902.55126953125,
+            3902.65234375,
+            3901.634521484375,
+            3898.8544921875,
+            3902.453857421875
+          ],
+          "hashes": [
+            "b206bb8abc72c7e95ba540b7a36fc3962af4276c02beffd13b21e18b7af83fa8",
+            "b1f569427a6597bb96f61c32b5203c94b0d091cc5cdd34f784f5f7f4c61a5ed3"
+          ]
+        }
+      ],
+      "all_rows": [
+        {
+          "mode": "legacy",
+          "ep": 2,
+          "m": 1,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 1,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 156.64712524414062,
+          "samples_us": [
+            156.64712524414062,
+            155.53199768066406,
+            155.77499389648438,
+            156.01649475097656,
+            160.49900817871094,
+            156.914306640625,
+            156.9041290283203,
+            156.91436767578125,
+            156.0411376953125
+          ],
+          "hashes": [
+            "7092125c4bc5a3f33dd3bb18f742f1bcd0d893094978e1d017741f98fbd74eba",
+            "250d512c2309b5d0541323f4d0d7bb08ce788bd06e257762a34ed1b3b598a127"
+          ]
+        },
+        {
+          "mode": "legacy",
+          "ep": 2,
+          "m": 16,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 16,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 361.3086242675781,
+          "samples_us": [
+            361.30413818359375,
+            360.8534851074219,
+            361.3086242675781,
+            361.54180908203125,
+            361.50762939453125,
+            361.4058837890625,
+            360.695068359375,
+            361.9872741699219,
+            361.07598876953125
+          ],
+          "hashes": [
+            "cecf98594344d62cfffca137cf1b98af6d9cbf67ff9346d647943075c063ad24",
+            "424c27cee2fe2c7966155968148a643cad3f555c46f61e3578230bd95957a626"
+          ]
+        },
+        {
+          "mode": "legacy",
+          "ep": 2,
+          "m": 64,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 64,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 539.9052124023438,
+          "samples_us": [
+            539.9052124023438,
+            539.4617309570312,
+            540.6497802734375,
+            539.36767578125,
+            540.1676635742188,
+            540.2662963867188,
+            540.0390014648438,
+            539.480224609375,
+            539.574462890625
+          ],
+          "hashes": [
+            "4233fe2ef00862f82b496e2cfc86e7bcbcbb391979d849aa87922b978f641b73",
+            "03711fbe9faaa2fc2c4bd44ba36110b230aefecfe52836b4670aa6b3f94683cc"
+          ]
+        },
+        {
+          "mode": "legacy",
+          "ep": 2,
+          "m": 96,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 96,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 557.4071655273438,
+          "samples_us": [
+            557.9415283203125,
+            558.2929077148438,
+            559.160400390625,
+            557.4071655273438,
+            556.80322265625,
+            557.332275390625,
+            556.5213012695312,
+            557.1884155273438,
+            559.5209350585938
+          ],
+          "hashes": [
+            "5a0be78b7611cb47d01b8560cc3f4ad7810436fd271ca8e53a94a4a2428c29b7",
+            "6ff021f3dd9d078c18a4686e2cf084ecddb3b2c8543aedec70b5ede4af0a41b1"
+          ]
+        },
+        {
+          "mode": "legacy",
+          "ep": 2,
+          "m": 256,
+          "capacity": 4096,
+          "low_latency": true,
+          "reference_rows_per_rank": 256,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 571.8677978515625,
+          "samples_us": [
+            571.216064453125,
+            572.3787841796875,
+            571.9332885742188,
+            572.2820434570312,
+            571.8677978515625,
+            571.5718383789062,
+            571.5680541992188,
+            572.0368041992188,
+            571.7988891601562
+          ],
+          "hashes": [
+            "e6f4b7a859e979f242ba6c0c8222ac299ccaf691fb0e28f48c5c329e750e3a21",
+            "e5966a2f809c50e461da2d69a4bcc1a47c129afc776bfb9622904169e7c12a14"
+          ]
+        },
+        {
+          "mode": "legacy",
+          "ep": 2,
+          "m": 640,
+          "capacity": 4096,
+          "low_latency": false,
+          "reference_rows_per_rank": 640,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 831.5516357421875,
+          "samples_us": [
+            832.2322998046875,
+            831.146484375,
+            830.8540649414062,
+            833.6473999023438,
+            831.5516357421875,
+            830.301025390625,
+            830.5210571289062,
+            832.469970703125,
+            831.6167602539062
+          ],
+          "hashes": [
+            "fa3e131492c6d057b1f3554e72c8790cef7dc50e820fa60034f962021c404963",
+            "32bb40a5b86476cad34f39fe365c7d1009488c793ba7260ccdf204f30abf7842"
+          ]
+        },
+        {
+          "mode": "legacy",
+          "ep": 2,
+          "m": 1024,
+          "capacity": 4096,
+          "low_latency": false,
+          "reference_rows_per_rank": 1024,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 1128.0537109375,
+          "samples_us": [
+            1127.5634765625,
+            1128.3848876953125,
+            1127.77294921875,
+            1128.7991943359375,
+            1127.3245849609375,
+            1128.7935791015625,
+            1128.5548095703125,
+            1127.87939453125,
+            1128.0537109375
+          ],
+          "hashes": [
+            "1c73de1263cb438a5d3327a799e6fbe1f8f2876e733a8bbbce978b47f73729d6",
+            "8e7a8d71bd58940294f33bcb6487361e717d5403372240d52673ffd14399eaa1"
+          ]
+        },
+        {
+          "mode": "legacy",
+          "ep": 2,
+          "m": 1025,
+          "capacity": 4096,
+          "low_latency": false,
+          "reference_rows_per_rank": 1025,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 1135.293212890625,
+          "samples_us": [
+            1137.10400390625,
+            1138.6134033203125,
+            1135.293212890625,
+            1135.0897216796875,
+            1133.9559326171875,
+            1135.698974609375,
+            1135.6160888671875,
+            1134.5654296875,
+            1133.885009765625
+          ],
+          "hashes": [
+            "bb075da00d9503677ee6fbb95033f321f40d687286a7ed9aaa3ca48f6cf08e40",
+            "cbab14394b47e6ab765bbdb29e30576674b71f87356b72fb1ed05d87946deb8c"
+          ]
+        },
+        {
+          "mode": "legacy",
+          "ep": 2,
+          "m": 4096,
+          "capacity": 4096,
+          "low_latency": false,
+          "reference_rows_per_rank": 4096,
+          "max_relative_rms": 0.0,
+          "max_abs": 0.0,
+          "median_us": 3896.75341796875,
+          "samples_us": [
+            3894.90283203125,
+            3890.27490234375,
+            3897.354736328125,
+            3896.52978515625,
+            3896.75341796875,
+            3896.610595703125,
+            3897.8134765625,
+            3899.611328125,
+            3897.385009765625
+          ],
+          "hashes": [
+            "b206bb8abc72c7e95ba540b7a36fc3962af4276c02beffd13b21e18b7af83fa8",
+            "b1f569427a6597bb96f61c32b5203c94b0d091cc5cdd34f784f5f7f4c61a5ed3"
+          ]
+        }
+      ]
+    }
+  },
+  "prepare": [
+    {
+      "mode": "prepare",
+      "format": "w4a4",
+      "m": 1,
+      "bitwise": true,
+      "split_us": [
+        4.918859340250492,
+        4.873171914368868,
+        4.847312346100807,
+        4.853515420109034,
+        4.847078118473291,
+        4.853390622884035,
+        4.863515496253967,
+        4.875765647739172,
+        4.884578287601471,
+        4.878421779721975,
+        4.859718959778547
+      ],
+      "fused_us": [
+        2.4094530381262302,
+        2.438390627503395,
+        2.3929530289024115,
+        2.4663126096129417,
+        2.439343836158514,
+        2.3802812211215496,
+        2.414859365671873,
+        2.3991249036043882,
+        2.3873907048255205,
+        2.449281280860305,
+        2.5109373964369297
+      ],
+      "speedup": 2.0139953346313475
+    },
+    {
+      "mode": "prepare",
+      "format": "w4a4",
+      "m": 3,
+      "bitwise": true,
+      "split_us": [
+        7.25523428991437,
+        7.224406115710735,
+        7.230984512716532,
+        7.228203117847443,
+        7.224546745419502,
+        7.2392188012599945,
+        7.21993762999773,
+        7.220203056931496,
+        7.233984302729368,
+        7.220281288027763,
+        7.222015410661697
+      ],
+      "fused_us": [
+        2.774265594780445,
+        2.7828437741845846,
+        2.7896405663341284,
+        2.785000018775463,
+        2.7771249879151583,
+        2.7815313078463078,
+        2.7770469896495342,
+        2.7720313519239426,
+        2.7586561627686024,
+        2.7635626029223204,
+        2.7917656116187572
+      ],
+      "speedup": 2.601448179991031
+    },
+    {
+      "mode": "prepare",
+      "format": "w4a4",
+      "m": 4,
+      "bitwise": true,
+      "split_us": [
+        7.289797067642212,
+        7.247593719512224,
+        7.256968878209591,
+        7.243265397846699,
+        7.25471880286932,
+        7.262187544256449,
+        7.233156356960535,
+        7.252593524754047,
+        7.255000062286854,
+        7.210921961814165,
+        7.250671740621328
+      ],
+      "fused_us": [
+        2.7453594375401735,
+        2.768046921119094,
+        2.75321863591671,
+        2.7680625207722187,
+        2.761359326541424,
+        2.763203112408519,
+        2.776328008621931,
+        2.7720469515770674,
+        2.7704844251275063,
+        2.7459843549877405,
+        2.7644687797874212
+      ],
+      "speedup": 2.6235035019320234
+    },
+    {
+      "mode": "prepare",
+      "format": "w4a4",
+      "m": 5,
+      "bitwise": true,
+      "split_us": [
+        7.029046770185232,
+        7.01475003734231,
+        6.998640485107899,
+        7.004890590906143,
+        6.990031339228153,
+        7.00223445892334,
+        7.0086875930428505,
+        7.017734460532665,
+        6.9998749531805515,
+        7.00826570391655,
+        7.018312346190214
+      ],
+      "fused_us": [
+        2.6223594322800636,
+        2.6344219222664833,
+        2.612640615552664,
+        2.6355155277997255,
+        2.631640527397394,
+        2.6258749421685934,
+        2.620578045025468,
+        2.6285937055945396,
+        2.6245468761771917,
+        2.6377500034868717,
+        2.627749927341938
+      ],
+      "speedup": 2.667021557491073
+    },
+    {
+      "mode": "prepare",
+      "format": "w4a4",
+      "m": 16,
+      "bitwise": true,
+      "split_us": [
+        6.602812558412552,
+        6.548812612891197,
+        6.559640634804964,
+        6.559750065207481,
+        6.574421655386686,
+        6.576359272003174,
+        6.574296858161688,
+        6.553343962877989,
+        6.561421789228916,
+        6.548796780407429,
+        6.577796768397093
+      ],
+      "fused_us": [
+        2.3724373895674944,
+        2.3762343917042017,
+        2.3831562139093876,
+        2.3927500005811453,
+        2.3948438465595245,
+        2.4084062315523624,
+        2.3822656366974115,
+        2.406796906143427,
+        2.4032811634242535,
+        2.3672187235206366,
+        2.467265585437417
+      ],
+      "speedup": 2.7422095027208417
+    },
+    {
+      "mode": "prepare",
+      "format": "w4a4",
+      "m": 17,
+      "bitwise": true,
+      "split_us": [
+        6.808672100305557,
+        6.786578334867954,
+        6.801624782383442,
+        6.802812684327364,
+        6.785656325519085,
+        6.752422079443932,
+        6.810296792536974,
+        6.823562551289797,
+        6.7879376001656055,
+        6.762343924492598,
+        6.7946407943964005
+      ],
+      "fused_us": [
+        2.3943125270307064,
+        2.400484401732683,
+        2.378203207626939,
+        2.450171858072281,
+        2.3836407344788313,
+        2.4271407164633274,
+        2.3618906270712614,
+        2.4393750354647636,
+        2.379203215241432,
+        2.3781561758369207,
+        2.377312397584319
+      ],
+      "speedup": 2.850530575398145
+    },
+    {
+      "mode": "prepare",
+      "format": "w4a4",
+      "m": 31,
+      "bitwise": true,
+      "split_us": [
+        7.004968822002411,
+        6.980906240642071,
+        6.987874861806631,
+        6.990359164774418,
+        6.976140663027763,
+        6.990468595176935,
+        7.008968852460384,
+        6.998296827077866,
+        6.991031114012003,
+        6.985437590628862,
+        7.009577937424183
+      ],
+      "fused_us": [
+        2.411453053355217,
+        2.3938906379044056,
+        2.4690625723451376,
+        2.408359432592988,
+        2.4634532164782286,
+        2.4086718913167715,
+        2.4212657008320093,
+        2.4804999120533466,
+        2.456453163176775,
+        2.391609363257885,
+        2.392031252384186
+      ],
+      "speedup": 2.898861574539312
+    },
+    {
+      "mode": "prepare",
+      "format": "w4a4",
+      "m": 64,
+      "bitwise": true,
+      "split_us": [
+        7.2787185199558735,
+        7.25520309060812,
+        7.228546775877476,
+        7.239624857902527,
+        7.231093943119049,
+        7.241515442728996,
+        7.245734333992004,
+        7.242156192660332,
+        7.242952939122915,
+        7.244734559208155,
+        7.246437482535839
+      ],
+      "fused_us": [
+        2.5663436390459538,
+        2.5672188494354486,
+        2.5670782197266817,
+        2.5675157085061073,
+        2.5645000860095024,
+        2.572624944150448,
+        2.57157813757658,
+        2.8102656360715628,
+        2.564953174442053,
+        2.5701874401420355,
+        2.580000087618828
+      ],
+      "speedup": 2.820996543517617
+    },
+    {
+      "mode": "prepare",
+      "format": "w4a4",
+      "m": 96,
+      "bitwise": true,
+      "split_us": [
+        7.801750209182501,
+        7.75465602055192,
+        7.743546739220619,
+        7.750921882688999,
+        7.740593980997801,
+        7.78840621933341,
+        7.737140636891127,
+        7.7470154501497746,
+        7.769421674311161,
+        7.75271886959672,
+        7.757015526294708
+      ],
+      "fused_us": [
+        2.794843865558505,
+        2.7900156565010548,
+        2.7931092772632837,
+        2.7864687144756317,
+        2.7925625909119844,
+        2.787140663713217,
+        2.786515513435006,
+        2.798703033477068,
+        2.7921563014388084,
+        2.7951563242822886,
+        2.7905781753361225
+      ],
+      "speedup": 2.776606333105964
+    },
+    {
+      "mode": "prepare",
+      "format": "w4a4",
+      "m": 128,
+      "bitwise": true,
+      "split_us": [
+        7.300140801817179,
+        7.26723438128829,
+        7.291187532246113,
+        7.293578237295151,
+        7.289406377822161,
+        7.276640739291906,
+        7.283062674105167,
+        7.288640830665827,
+        7.2859530337154865,
+        7.27506261318922,
+        7.293421775102615
+      ],
+      "fused_us": [
+        2.9657811392098665,
+        2.967593725770712,
+        2.96629685908556,
+        2.959656296297908,
+        2.964093815535307,
+        2.9763905331492424,
+        2.959375036880374,
+        2.97229690477252,
+        2.9641406144946814,
+        2.9687811620533466,
+        2.9721094761043787
+      ],
+      "speedup": 2.457151518177026
+    },
+    {
+      "mode": "prepare",
+      "format": "w4a4",
+      "m": 129,
+      "bitwise": true,
+      "split_us": [
+        7.408468518406153,
+        7.3725939728319645,
+        7.403265684843063,
+        7.383171934634447,
+        7.409015670418739,
+        7.389687467366457,
+        7.420843932777643,
+        7.3941252194345,
+        7.380468770861626,
+        7.401515729725361,
+        7.373593747615814
+      ],
+      "fused_us": [
+        3.0762343667447567,
+        3.075937507674098,
+        3.0802967958152294,
+        3.0687188263982534,
+        3.0649062246084213,
+        3.07975010946393,
+        3.085046773776412,
+        3.0805000569671392,
+        3.0741719529032707,
+        3.061703173443675,
+        3.0812188051640987
+      ],
+      "speedup": 2.403628702470708
+    },
+    {
+      "mode": "prepare",
+      "format": "w4a4",
+      "m": 256,
+      "bitwise": true,
+      "split_us": [
+        7.534390781074762,
+        7.509484421461821,
+        7.514703087508678,
+        7.5099533423781395,
+        7.502937689423561,
+        7.511281408369541,
+        7.515390403568745,
+        7.507062517106533,
+        7.502249907702208,
+        7.518078200519085,
+        7.506968919187784
+      ],
+      "fused_us": [
+        3.9067501202225685,
+        3.8969218730926514,
+        3.9056718815118074,
+        3.9215157739818096,
+        3.9187967777252197,
+        3.920156043022871,
+        3.8914375472813845,
+        3.9109373465180397,
+        3.9134686812758446,
+        3.928156103938818,
+        3.894265741109848
+      ],
+      "speedup": 1.9202438384916476
+    },
+    {
+      "mode": "prepare",
+      "format": "w4a4",
+      "m": 512,
+      "bitwise": true,
+      "split_us": [
+        7.954328320920467,
+        7.940765470266342,
+        7.928359322249889,
+        7.9337190836668015,
+        7.930734194815159,
+        7.928015664219856,
+        7.929000072181225,
+        7.9307034611701965,
+        7.9451873898506165,
+        7.921249605715275,
+        7.919265888631344
+      ],
+      "fused_us": [
+        5.825640633702278,
+        5.86823420599103,
+        5.880734417587519,
+        5.891468841582537,
+        5.8588748797774315,
+        5.8960625901818275,
+        5.882046651095152,
+        5.870656110346317,
+        5.864796694368124,
+        5.874374881386757,
+        5.8842189610004425
+      ],
+      "speedup": 1.3500506217774793
+    },
+    {
+      "mode": "prepare",
+      "format": "w4a4",
+      "m": 640,
+      "bitwise": true,
+      "split_us": [
+        8.220531046390533,
+        8.237453177571297,
+        8.234827779233456,
+        8.227312937378883,
+        8.203859440982342,
+        8.213344030082226,
+        8.207391016185284,
+        8.237718604505062,
+        8.191687054932117,
+        8.222156204283237,
+        8.239906281232834
+      ],
+      "fused_us": [
+        6.937859579920769,
+        6.946437526494265,
+        6.896171718835831,
+        6.941640749573708,
+        6.926015485078096,
+        6.939562503248453,
+        6.923797074705362,
+        6.928953342139721,
+        6.920156069099903,
+        6.930656265467405,
+        6.945609580725431
+      ],
+      "speedup": 1.186345980719148
+    },
+    {
+      "mode": "prepare",
+      "format": "w4a4",
+      "m": 1023,
+      "bitwise": true,
+      "split_us": [
+        9.238578379154205,
+        9.234297089278698,
+        9.248640388250351,
+        9.211218915879726,
+        9.210062213242054,
+        9.197547100484371,
+        9.217453189194202,
+        9.209859184920788,
+        9.202859364449978,
+        9.195875376462936,
+        9.195031598210335
+      ],
+      "fused_us": [
+        10.493890382349491,
+        10.483000427484512,
+        10.482734069228172,
+        10.474984534084797,
+        10.443578474223614,
+        10.481249541044235,
+        10.448562912642956,
+        10.429171845316887,
+        10.456468909978867,
+        10.445515625178814,
+        10.442109778523445
+      ],
+      "speedup": 0.8808004205370576
+    },
+    {
+      "mode": "prepare",
+      "format": "w4a4",
+      "m": 1024,
+      "bitwise": true,
+      "split_us": [
+        9.221218526363373,
+        9.229578077793121,
+        9.208078496158123,
+        9.229827672243118,
+        9.189734235405922,
+        9.226781316101551,
+        9.20278113335371,
+        9.227859787642956,
+        9.212437085807323,
+        9.222734719514847,
+        9.195031598210335
+      ],
+      "fused_us": [
+        10.408281348645687,
+        10.427156463265419,
+        10.409155860543251,
+        10.396609082818031,
+        10.416812263429165,
+        10.424952954053879,
+        10.437062941491604,
+        10.440000332891941,
+        10.441937483847141,
+        10.428890585899353,
+        10.419781319797039
+      ],
+      "speedup": 0.8845333467694529
+    },
+    {
+      "mode": "prepare",
+      "format": "w4a8",
+      "m": 1,
+      "bitwise": true,
+      "split_us": [
+        2.581421984359622,
+        2.557484433054924,
+        2.5585624389350414,
+        2.558093750849366,
+        2.557484433054924,
+        2.555640647187829,
+        2.554875100031495,
+        2.5572499725967646,
+        2.5586250703781843,
+        2.55537498742342,
+        2.5571719743311405
+      ],
+      "fused_us": [
+        2.3771249689161777,
+        2.4362343829125166,
+        2.357515739277005,
+        2.3638438433408737,
+        2.365406136959791,
+        2.375124953687191,
+        2.3834374733269215,
+        2.383187413215637,
+        2.3930000606924295,
+        2.3867811542004347,
+        2.378531266003847
+      ],
+      "speedup": 1.075236836113462
+    },
+    {
+      "mode": "prepare",
+      "format": "w4a8",
+      "m": 3,
+      "bitwise": true,
+      "split_us": [
+        3.9198906160891056,
+        3.8768593221902847,
+        3.861421952024102,
+        3.872796893119812,
+        3.8826563395559788,
+        3.873406210914254,
+        3.8767498917877674,
+        3.87732801027596,
+        3.87267186306417,
+        3.8804218638688326,
+        3.8673593662679195
+      ],
+      "fused_us": [
+        2.5452657137066126,
+        2.549281343817711,
+        2.556875115260482,
+        2.5438282173126936,
+        2.565156202763319,
+        2.549640601500869,
+        2.5495782028883696,
+        2.560765715315938,
+        2.5430936366319656,
+        2.5441718753427267,
+        2.531156176701188
+      ],
+      "speedup": 1.5207226543234682
+    },
+    {
+      "mode": "prepare",
+      "format": "w4a8",
+      "m": 4,
+      "bitwise": true,
+      "split_us": [
+        3.7367031909525394,
+        3.688874887302518,
+        3.7208436988294125,
+        3.725921967998147,
+        3.72026558034122,
+        3.7086717784404755,
+        3.7223282270133495,
+        3.72995319776237,
+        3.704859409481287,
+        3.7143437657505274,
+        3.728734329342842
+      ],
+      "fused_us": [
+        2.538203028962016,
+        2.5337343104183674,
+        2.5549374986439943,
+        2.5363750755786896,
+        2.5450780522078276,
+        2.5320155546069145,
+        2.5671874172985554,
+        2.550921868532896,
+        2.5351562071591616,
+        2.5596406776458025,
+        2.5430312380194664
+      ],
+      "speedup": 1.4631529661142646
+    },
+    {
+      "mode": "prepare",
+      "format": "w4a8",
+      "m": 5,
+      "bitwise": true,
+      "split_us": [
+        3.724562469869852,
+        3.702125046402216,
+        3.6986093036830425,
+        3.711218712851405,
+        3.7071718834340572,
+        3.6980623845010996,
+        3.701781155541539,
+        3.7046719808131456,
+        3.7178907077759504,
+        3.6958749406039715,
+        3.6955312825739384
+      ],
+      "fused_us": [
+        2.6823438238352537,
+        2.7269062120467424,
+        2.684390638023615,
+        2.7029842603951693,
+        2.7117813006043434,
+        2.7086406480520964,
+        2.701468765735626,
+        2.6881874073296785,
+        2.701359335333109,
+        2.699640579521656,
+        2.697656163945794
+      ],
+      "speedup": 1.3704674524337952
+    },
+    {
+      "mode": "prepare",
+      "format": "w4a8",
+      "m": 16,
+      "bitwise": true,
+      "split_us": [
+        3.5697969142347574,
+        3.540828125551343,
+        3.5641875583678484,
+        3.5523748956620693,
+        3.551499918103218,
+        3.5627344623208046,
+        3.559421980753541,
+        3.549859393388033,
+        3.552390728145838,
+        3.5730311647057533,
+        3.5585155710577965
+      ],
+      "fused_us": [
+        2.4297500494867563,
+        2.4722812231630087,
+        2.3847187403589487,
+        2.3945937864482403,
+        2.455015666782856,
+        2.4367342703044415,
+        2.4457499384880066,
+        2.368828048929572,
+        2.3654375690966845,
+        2.4400155525654554,
+        2.43003130890429
+      ],
+      "speedup": 1.464390832339664
+    },
+    {
+      "mode": "prepare",
+      "format": "w4a8",
+      "m": 17,
+      "bitwise": true,
+      "split_us": [
+        3.715718863531947,
+        3.6945780739188194,
+        3.689265577122569,
+        3.696921980008483,
+        3.6934686359018087,
+        3.6952500231564045,
+        3.6843905691057444,
+        3.7007187493145466,
+        3.6762342788279057,
+        3.690203186124563,
+        3.709671786054969
+      ],
+      "fused_us": [
+        2.387562533840537,
+        2.379296813160181,
+        2.431750064715743,
+        2.3898750077933073,
+        2.403515623882413,
+        2.3983437567949295,
+        2.4361719843000174,
+        2.4412968195974827,
+        2.3937656078487635,
+        2.3847187403589487,
+        2.3631718941032887
+      ],
+      "speedup": 1.5434168081473416
+    },
+    {
+      "mode": "prepare",
+      "format": "w4a8",
+      "m": 31,
+      "bitwise": true,
+      "split_us": [
+        3.7849843502044678,
+        3.743781242519617,
+        3.7579843774437904,
+        3.769296919927001,
+        3.748718649148941,
+        3.7690000608563423,
+        3.746031317859888,
+        3.789156209677458,
+        3.77656240016222,
+        3.7562500219792128,
+        3.767468733713031
+      ],
+      "fused_us": [
+        2.412390662357211,
+        2.461640629917383,
+        2.398265525698662,
+        2.4369063321501017,
+        2.4552030954509974,
+        2.4054532404989004,
+        2.4036094546318054,
+        2.4068437051028013,
+        2.445046789944172,
+        2.4257968179881573,
+        2.41917185485363
+      ],
+      "speedup": 1.5573381966040516
+    },
+    {
+      "mode": "prepare",
+      "format": "w4a8",
+      "m": 64,
+      "bitwise": true,
+      "split_us": [
+        3.8627188187092543,
+        3.8356094155460596,
+        3.838796867057681,
+        3.8378906901925802,
+        3.8385624065995216,
+        3.8326873909682035,
+        3.839078126475215,
+        3.8425936363637447,
+        3.8287967909127474,
+        3.8387812674045563,
+        3.837359370663762
+      ],
+      "fused_us": [
+        2.448031213134527,
+        2.437734277918935,
+        2.4461718276143074,
+        2.4439843837171793,
+        2.443999983370304,
+        2.4461562279611826,
+        2.4486719630658627,
+        2.437859307974577,
+        2.4341093376278877,
+        2.4423280265182257,
+        2.450562547892332
+      ],
+      "speedup": 1.5706065600320094
+    },
+    {
+      "mode": "prepare",
+      "format": "w4a8",
+      "m": 96,
+      "bitwise": true,
+      "split_us": [
+        4.214421845972538,
+        4.182359203696251,
+        4.195265471935272,
+        4.192562308162451,
+        4.199015442281961,
+        4.181031137704849,
+        4.1713593527674675,
+        4.167734179645777,
+        4.18182834982872,
+        4.170625004917383,
+        4.186062607914209
+      ],
+      "fused_us": [
+        2.552093705162406,
+        2.548734424635768,
+        2.550640609115362,
+        2.5455469731241465,
+        2.5584532413631678,
+        2.547640586271882,
+        2.54885945469141,
+        2.5421406608074903,
+        2.5556718464940786,
+        2.5390468072146177,
+        2.5493281427770853
+      ],
+      "speedup": 1.640874782639833
+    },
+    {
+      "mode": "prepare",
+      "format": "w4a8",
+      "m": 128,
+      "bitwise": true,
+      "split_us": [
+        3.9911875501275063,
+        3.967062570154667,
+        3.965000156313181,
+        3.964718896895647,
+        3.965968731790781,
+        3.9601875469088554,
+        3.9666718803346157,
+        3.9617656730115414,
+        3.9622499607503414,
+        3.9683282375335693,
+        3.9678122848272324
+      ],
+      "fused_us": [
+        2.654359443113208,
+        2.645531203597784,
+        2.6488907169550657,
+        2.6420000940561295,
+        2.6610938366502523,
+        2.6576719246804714,
+        2.6535624638199806,
+        2.6623907033354044,
+        2.642718842253089,
+        2.6805936358869076,
+        2.6605313178151846
+      ],
+      "speedup": 1.4941340149242301
+    },
+    {
+      "mode": "prepare",
+      "format": "w4a8",
+      "m": 129,
+      "bitwise": true,
+      "split_us": [
+        4.122875165194273,
+        4.071500152349472,
+        4.100156482309103,
+        4.0930467657744884,
+        4.10312507301569,
+        4.092859569936991,
+        4.096500109881163,
+        4.080578219145536,
+        4.088687710464001,
+        4.104968626052141,
+        4.08926559612155
+      ],
+      "fused_us": [
+        2.652921946719289,
+        2.6606719475239515,
+        2.6585001032799482,
+        2.654421841725707,
+        2.6681406889110804,
+        2.663656137883663,
+        2.6599999982863665,
+        2.6604218874126673,
+        2.674312563613057,
+        2.6753281708806753,
+        2.667546970769763
+      ],
+      "speedup": 1.5383507799913174
+    },
+    {
+      "mode": "prepare",
+      "format": "w4a8",
+      "m": 256,
+      "bitwise": true,
+      "split_us": [
+        4.1401875205338,
+        4.121812526136637,
+        4.114203155040741,
+        4.120546858757734,
+        4.129437729716301,
+        4.12164069712162,
+        4.124687518924475,
+        4.113406408578157,
+        4.118937533348799,
+        4.121906124055386,
+        4.118312615901232
+      ],
+      "fused_us": [
+        3.0949218198657036,
+        3.0799219384789467,
+        3.0852968338876963,
+        3.0757186468690634,
+        3.081078175455332,
+        3.0761875677853823,
+        3.0785000417381525,
+        3.0753437895327806,
+        3.0788907315582037,
+        3.075734479352832,
+        3.069531172513962
+      ],
+      "speedup": 1.3388470492904394
+    },
+    {
+      "mode": "prepare",
+      "format": "w4a8",
+      "m": 512,
+      "bitwise": true,
+      "split_us": [
+        4.547968972474337,
+        4.51270304620266,
+        4.526687320321798,
+        4.525328055024147,
+        4.520890768617392,
+        4.532421939074993,
+        4.53439075499773,
+        4.5208437368273735,
+        4.512109328061342,
+        4.521703347563744,
+        4.520171787589788
+      ],
+      "fused_us": [
+        4.276468884199858,
+        4.259484354406595,
+        4.271140787750483,
+        4.258406348526478,
+        4.283968824893236,
+        4.290593788027763,
+        4.264140501618385,
+        4.298422019928694,
+        4.273390397429466,
+        4.269296769052744,
+        4.277484491467476
+      ],
+      "speedup": 1.0581067787028404
+    },
+    {
+      "mode": "prepare",
+      "format": "w4a8",
+      "m": 640,
+      "bitwise": true,
+      "split_us": [
+        4.728234373033047,
+        4.702031146734953,
+        4.713359288871288,
+        4.7079999931156635,
+        4.70634363591671,
+        4.690859466791153,
+        4.699968732893467,
+        4.7109997831285,
+        4.695796873420477,
+        4.698249977082014,
+        4.703140817582607
+      ],
+      "fused_us": [
+        4.657281097024679,
+        4.620546940714121,
+        4.6138279139995575,
+        4.640968982130289,
+        4.628375172615051,
+        4.631577990949154,
+        4.640297032892704,
+        4.644843749701977,
+        4.622765816748142,
+        4.6309842728078365,
+        4.63450001552701
+      ],
+      "speedup": 1.0154510680319533
+    },
+    {
+      "mode": "prepare",
+      "format": "w4a8",
+      "m": 1023,
+      "bitwise": true,
+      "split_us": [
+        5.343140568584204,
+        5.304296966642141,
+        5.325265694409609,
+        5.327890627086163,
+        5.330937448889017,
+        5.339015740901232,
+        5.319781135767698,
+        5.316609516739845,
+        5.331218708306551,
+        5.315640475600958,
+        5.331921856850386
+      ],
+      "fused_us": [
+        5.699859466403723,
+        5.6960624642670155,
+        5.714062601327896,
+        5.693640559911728,
+        5.702687427401543,
+        5.705390591174364,
+        5.704812705516815,
+        5.707515403628349,
+        5.714781116694212,
+        5.696406122297049,
+        5.704828072339296
+      ],
+      "speedup": 0.9339291054961101
+    },
+    {
+      "mode": "prepare",
+      "format": "w4a8",
+      "m": 1024,
+      "bitwise": true,
+      "split_us": [
+        5.397937726229429,
+        5.3569842129945755,
+        5.343062337487936,
+        5.3577967919409275,
+        5.344921723008156,
+        5.3800782188773155,
+        5.363453179597855,
+        5.372671876102686,
+        5.375359207391739,
+        5.363953299820423,
+        5.347624886780977
+      ],
+      "fused_us": [
+        5.729890428483486,
+        5.7226563803851604,
+        5.721421912312508,
+        5.730390548706055,
+        5.712390411645174,
+        5.721453111618757,
+        5.718125030398369,
+        5.717922002077103,
+        5.735062528401613,
+        5.726281087845564,
+        5.7148439809679985
+      ],
+      "speedup": 0.9374284949930116
+    }
+  ]
+}

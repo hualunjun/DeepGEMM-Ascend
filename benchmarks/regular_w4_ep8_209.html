@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MegaMoE · EP8 不同 token 数的整层性能</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#182d3d;background:#f4f6f8;font:15px/1.6 "Segoe UI","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1220px;margin:auto;padding:30px 28px 38px}h1,h2,p{margin:0}h1{font-size:clamp(22px,3vw,33px);letter-spacing:-.035em;line-height:1.32;margin:7px 0}h2{font-size:18px}small,.sub,footer{color:#53697b;font-size:13px}
+.head,.line,.controls,.stats{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}.head{margin-bottom:20px}.eyebrow{color:#446377;font-weight:650;letter-spacing:.09em;font-size:12px}
+button,select{cursor:pointer;font:inherit;font-size:13px;color:inherit;border:1px solid #cbd6df;background:white;padding:7px 12px;border-radius:6px}
+button:hover,select:hover{border-color:#487190}button[aria-pressed=true],#save{background:#172f45;color:white;border-color:#172f45}
+.stats,section{background:#fff;border:1px solid #dce4e9;border-radius:12px;margin-bottom:16px;overflow:hidden}
+.stats{gap:0}.stats>div{flex:1;padding:16px 24px}.stats>div+div{border-left:1px solid #e5ebef}.val{font-size:28px;font-weight:700;letter-spacing:-.03em;line-height:1.4}
+.a8{color:#1b62b1}.a4{color:#aa460d}.pad{padding:18px 22px}.controls{gap:5px}.plot{padding:0 10px}
+.scroll{overflow:auto}svg{display:block;width:100%;min-width:815px;font-size:12px;touch-action:pan-y}svg text{font-family:inherit;fill:#53697b}.point{cursor:pointer}.point:hover rect,.point:focus rect{fill:#8196a31c}.point:focus{outline:none}
+#focus{background:#eff4f7;display:flex;align-items:center;justify-content:space-evenly;flex-wrap:wrap;gap:8px;padding:12px;text-align:center;font-size:14px}.legend{display:flex;gap:18px;font-weight:650;font-size:13px}.note{padding:12px 22px;color:#435969;font-size:13px}
+table{border-collapse:collapse;width:100%;font-size:14px;white-space:nowrap;text-align:right}th,td{padding:8px 15px;border-top:1px solid #e6edf1}th{background:#f5f8fa;vertical-align:middle;font-weight:600;font-size:13px}thead tr:first-child th{text-align:center}th:first-child,td:first-child{text-align:center}tbody tr:hover,tbody tr.sel{background:#f1f7fc}tbody tr{cursor:pointer}td:first-child{font-weight:600}td:nth-child(2),td:nth-child(5){border-left:1px solid #e6edf1}td:nth-child(4),td:nth-child(7){font-weight:650}
+footer{padding:0 4px}footer p{margin:5px 0}code{font-family:Consolas,monospace}b{font-weight:650}
+@media(max-width:700px){main{padding:17px 10px}.stats>div{padding:12px}.stats>div:last-child{flex-basis:100%;border-top:1px solid #e6edf1}.val{font-size:22px}.pad{padding:13px}th,td{padding:7px 10px}}
+@media print{body{background:#fff}main{padding:0}#save,.controls{display:none}section,.stats{break-inside:avoid}.scroll{overflow:visible}svg{min-width:0}td,th{font-size:10px;padding:3px}footer,.note{font-size:10px}}
+</style>
+<main>
+<div class="head"><div><div class="eyebrow">ASCEND 950DT　/　EP8　·　a5_16_209　·　2026-12-15</div>
+<h1>MegaMoE 整层性能随 token 数的变化</h1><p class="sub">BF16 输入　·　512 个路由专家　·　Top-12　·　H = I = 1536　·　1 个 W8A8 共享专家　·　SiTUGLU</p></div>
+<button id="save">下载完整 CSV ↓</button></div>
+<div class="stats"><div><small class="a8" id="l8"></small><p class="val a8" id="s8"></p></div><div><small class="a4" id="l4"></small><p class="val a4" id="s4"></p></div><div><small id="lw"></small><p class="val" id="wins"></p></div></div>
+<section>
+<div class="line pad"><div><h2 id="title"></h2><p class="sub" id="axis"></p></div>
+<div class="controls"><div class="legend"><span class="a8">● W4A8</span><span class="a4">◆ W4A4</span></div>　
+<select id="metric" aria-label="图表指标"><option value="ratio">加速比</option><option value="new">优化后延迟</option><option value="pre">优化前延迟</option></select>
+<button id="p50" aria-pressed="true">P50</button><button id="p95" aria-pressed="false">P95</button></div></div>
+<div class="scroll plot"><svg viewBox="0 0 1110 295" id="chart" role="group" aria-label="按每卡 token 数对比，选择数据点可查看数值"></svg></div>
+<div id="focus" aria-live="polite"></div>
+<p class="note">竖向虚线标记模板切换。W4A8 从 640 token 起使用吞吐模板，W4A4 从 1025 token 起使用吞吐模板。其余规模使用低延迟模板。</p>
+</section>
+<section>
+<div class="line pad"><h2 id="tabtitle"></h2><small>每卡 token 数 × 8 为整机输入行数。点击一行可查看对应的模板。</small></div>
+<div class="scroll"><table><thead><tr><th rowspan="2">每卡 token</th><th colspan="3" class="a8">W4A8</th><th colspan="3" class="a4">W4A4</th><th rowspan="2">优化后 W4A4 相比<br>W4A8 耗时降幅</th></tr>
+<tr><th>优化前</th><th>优化后</th><th>加速比</th><th>优化前</th><th>优化后</th><th>加速比</th></tr></thead><tbody id="body"></tbody></table></div>
+<p class="note">加速比 = 同格式优化前耗时 ÷ 优化后耗时。最右列以优化后 W4A8 为基准，负值表示 W4A4 耗时更高。表中的比值使用未舍入的原始数据计算。</p>
+</section>
+<footer><p><b>测量方法</b>　从 <code>f97ea3e</code> 到 <code>37b61ae</code>，含输入量化、路由复制、跨卡通信、专家计算和归并。各卡等长，随机路由种子 127。每张图 16 次调用，预热 4 次，两轮反序各 15 个样本。每个样本取八卡最大用时再除以 16。P50 为中位数，P95 取升序第 29 个。汇总加速比为 15 个规模的等权几何均值。</p>
+<p><b>适用范围</b>　稳态图内单层延迟。CSV 中的折算吞吐按八卡合计输入行数除以优化后 P50 计算。精度比对采用各量化格式自己的参考输出。数据来自同目录的 <code>regular_w4_ep8_209.json</code>。</p></footer>
+</main>
+<script>
+'use strict';
+const data=[{"m":1,"w4a8":{"pre":[71.58909225463867,73.57550048828125],"new":[56.00478172302246,58.093685150146484],"tpl":"低延迟","ratio":[1.2782674988126916,1.2664973877646275]},"w4a4":{"pre":[73.32897186279297,75.58606719970703],"new":[53.66546821594238,56.88362503051758],"tpl":"低延迟","ratio":[1.3664088714874782,1.3287842882579257]}},{"m":3,"w4a8":{"pre":[102.38937759399414,106.19075012207031],"new":[76.5848159790039,77.83575439453125],"tpl":"低延迟","ratio":[1.3369409625801632,1.3642926820470476]},"w4a4":{"pre":[107.11371994018555,108.67681121826172],"new":[68.35181427001953,69.23975372314453],"tpl":"低延迟","ratio":[1.5670940279220615,1.569572469203262]}},{"m":4,"w4a8":{"pre":[108.08468627929688,109.1760025024414],"new":[78.97887420654297,79.74275207519531],"tpl":"低延迟","ratio":[1.3685265504878854,1.3691025160442332]},"w4a4":{"pre":[112.61968612670898,113.2247543334961],"new":[75.26046752929688,75.95100402832031],"tpl":"低延迟","ratio":[1.4963989704537668,1.490760468305031]}},{"m":16,"w4a8":{"pre":[154.77194213867188,156.44174194335938],"new":[114.45409393310547,115.72074890136719],"tpl":"低延迟","ratio":[1.3522621762147784,1.3518901616917474]},"w4a4":{"pre":[157.88774871826172,158.81668090820312],"new":[100.14009475708008,100.94400024414062],"tpl":"低延迟","ratio":[1.5766686570575548,1.573314714337584]}},{"m":17,"w4a8":{"pre":[156.38528442382812,157.33274841308594],"new":[112.79728317260742,114.54900360107422],"tpl":"低延迟","ratio":[1.3864277580561972,1.373497310906426]},"w4a4":{"pre":[159.2361602783203,165.31106567382812],"new":[99.4827766418457,100.0528793334961],"tpl":"低延迟","ratio":[1.6006404892738024,1.652236964843496]}},{"m":64,"w4a8":{"pre":[158.5653076171875,160.52769470214844],"new":[119.08956146240234,120.65824890136719],"tpl":"低延迟","ratio":[1.3314794820807867,1.33043282298397]},"w4a4":{"pre":[163.19586944580078,164.2566375732422],"new":[113.20981216430664,114.01344299316406],"tpl":"低延迟","ratio":[1.4415346720030509,1.440677811853209]}},{"m":96,"w4a8":{"pre":[166.16234588623047,167.04776000976562],"new":[124.1142807006836,125.11681365966797],"tpl":"低延迟","ratio":[1.3387850692778118,1.335134384609207]},"w4a4":{"pre":[171.81224060058594,172.73374938964844],"new":[123.29824829101562,123.6918716430664],"tpl":"低延迟","ratio":[1.393468625726659,1.3964842401940571]}},{"m":128,"w4a8":{"pre":[176.6537857055664,177.86468505859375],"new":[132.76334381103516,133.20774841308594],"tpl":"低延迟","ratio":[1.3305915671798794,1.335242785630035]},"w4a4":{"pre":[183.22518157958984,184.97193908691406],"new":[133.81993865966797,135.4772491455078],"tpl":"低延迟","ratio":[1.3691919411618452,1.3653358054845581]}},{"m":256,"w4a8":{"pre":[251.87256622314453,267.4197692871094],"new":[174.29678344726562,175.0368194580078],"tpl":"低延迟","ratio":[1.4450786827018518,1.5277915247498237]},"w4a4":{"pre":[265.4517517089844,266.7928771972656],"new":[166.03118896484375,167.60874938964844],"tpl":"低延迟","ratio":[1.598806545709869,1.5917598464805611]}},{"m":512,"w4a8":{"pre":[418.8447570800781,420.4587707519531],"new":[291.08543395996094,292.6410217285156],"tpl":"低延迟","ratio":[1.438906617146946,1.4367731778288233]},"w4a4":{"pre":[432.4160461425781,433.5738220214844],"new":[234.5619354248047,236.8514404296875],"tpl":"低延迟","ratio":[1.8435047671287699,1.830572874012968]}},{"m":639,"w4a8":{"pre":[522.1431884765625,523.838623046875],"new":[354.9723205566406,359.1671142578125],"tpl":"低延迟","ratio":[1.4709405726558544,1.458481587684724]},"w4a4":{"pre":[533.9507751464844,534.97265625],"new":[272.19203186035156,274.4537658691406],"tpl":"低延迟","ratio":[1.961669382814367,1.949226874536947]}},{"m":640,"w4a8":{"pre":[578.7142028808594,580.2784423828125],"new":[331.6065216064453,332.7339172363281],"tpl":"吞吐","ratio":[1.7451834182190316,1.743971420775427]},"w4a4":{"pre":[533.6370849609375,534.689697265625],"new":[272.54920959472656,273.80975341796875],"tpl":"低延迟","ratio":[1.9579476519284047,1.9527781263855302]}},{"m":1024,"w4a8":{"pre":[792.4042663574219,794.5578002929688],"new":[444.1732635498047,445.8087463378906],"tpl":"吞吐","ratio":[1.7839981182671307,1.7822840103965831]},"w4a4":{"pre":[775.1990356445312,777.0286254882812],"new":[385.5868377685547,386.3398132324219],"tpl":"低延迟","ratio":[2.0104395682454235,2.0112569268671803]}},{"m":1025,"w4a8":{"pre":[802.2885437011719,807.4207153320312],"new":[451.13087463378906,453.062744140625],"tpl":"吞吐","ratio":[1.7783942283986642,1.7821388445071926]},"w4a4":{"pre":[807.9297790527344,810.0886840820312],"new":[429.481201171875,430.4747619628906],"tpl":"吞吐","ratio":[1.8811761186478735,1.8818494268703854]}},{"m":4096,"w4a8":{"pre":[2707.841552734375,2712.15380859375],"new":[1431.73681640625,1433.0567626953125],"tpl":"吞吐","ratio":[1.8912984018468064,1.8925655139386766]},"w4a4":{"pre":[2772.8973388671875,2775.17724609375],"new":[1311.874267578125,1313.4891357421875],"tpl":"吞吐","ratio":[2.1136913859788438,2.1128284738538285]}}], csv="每卡 token,八卡合计 token,路由专家格式,执行模板,优化前 P50 (μs),优化后 P50 (μs),P50 加速比 (×),P50 耗时降幅 (%),优化前 P95 (μs),优化后 P95 (μs),P95 加速比 (×),\"优化后整层折算吞吐 (八卡 token/s, P50)\",每版本样本数\r\n1,8,W4A8,低延迟,71.589092,56.004782,1.278267,21.7691,73.575500,58.093685,1.266497,142845,30\r\n1,8,W4A4,低延迟,73.328972,53.665468,1.366409,26.8155,75.586067,56.883625,1.328784,149072,30\r\n3,24,W4A8,低延迟,102.389378,76.584816,1.336941,25.2024,106.190750,77.835754,1.364293,313378,30\r\n3,24,W4A4,低延迟,107.113720,68.351814,1.567094,36.1876,108.676811,69.239754,1.569572,351125,30\r\n4,32,W4A8,低延迟,108.084686,78.978874,1.368527,26.9287,109.176003,79.742752,1.369103,405172,30\r\n4,32,W4A4,低延迟,112.619686,75.260468,1.496399,33.1729,113.224754,75.951004,1.490760,425190,30\r\n16,128,W4A8,低延迟,154.771942,114.454094,1.352262,26.0498,156.441742,115.720749,1.351890,1118352,30\r\n16,128,W4A4,低延迟,157.887749,100.140095,1.576669,36.5751,158.816681,100.944000,1.573315,1278209,30\r\n17,136,W4A8,低延迟,156.385284,112.797283,1.386428,27.8722,157.332748,114.549004,1.373497,1205703,30\r\n17,136,W4A4,低延迟,159.236160,99.482777,1.600640,37.5250,165.311066,100.052879,1.652237,1367071,30\r\n64,512,W4A8,低延迟,158.565308,119.089561,1.331479,24.8956,160.527695,120.658249,1.330433,4299285,30\r\n64,512,W4A4,低延迟,163.195869,113.209812,1.441535,30.6295,164.256638,114.013443,1.440678,4522576,30\r\n96,768,W4A8,低延迟,166.162346,124.114281,1.338785,25.3054,167.047760,125.116814,1.335134,6187846,30\r\n96,768,W4A4,低延迟,171.812241,123.298248,1.393469,28.2366,172.733749,123.691872,1.396484,6228799,30\r\n128,1024,W4A8,低延迟,176.653786,132.763344,1.330592,24.8455,177.864685,133.207748,1.335243,7712972,30\r\n128,1024,W4A4,低延迟,183.225182,133.819939,1.369192,26.9642,184.971939,135.477249,1.365336,7652073,30\r\n256,2048,W4A8,低延迟,251.872566,174.296783,1.445079,30.7996,267.419769,175.036819,1.527792,11750073,30\r\n256,2048,W4A4,低延迟,265.451752,166.031189,1.598807,37.4533,266.792877,167.608749,1.591760,12335032,30\r\n512,4096,W4A8,低延迟,418.844757,291.085434,1.438907,30.5028,420.458771,292.641022,1.436773,14071470,30\r\n512,4096,W4A4,低延迟,432.416046,234.561935,1.843505,45.7555,433.573822,236.851440,1.830573,17462339,30\r\n639,5112,W4A8,低延迟,522.143188,354.972321,1.470941,32.0163,523.838623,359.167114,1.458482,14401123,30\r\n639,5112,W4A4,低延迟,533.950775,272.192032,1.961669,49.0230,534.972656,274.453766,1.949227,18780858,30\r\n640,5120,W4A8,吞吐,578.714203,331.606522,1.745183,42.6994,580.278442,332.733917,1.743971,15439986,30\r\n640,5120,W4A4,低延迟,533.637085,272.549210,1.957948,48.9261,534.689697,273.809753,1.952778,18785598,30\r\n1024,8192,W4A8,吞吐,792.404266,444.173264,1.783998,43.9461,794.557800,445.808746,1.782284,18443253,30\r\n1024,8192,W4A4,低延迟,775.199036,385.586838,2.010440,50.2596,777.028625,386.339813,2.011257,21245538,30\r\n1025,8200,W4A8,吞吐,802.288544,451.130875,1.778394,43.7695,807.420715,453.062744,1.782139,18176544,30\r\n1025,8200,W4A4,吞吐,807.929779,429.481201,1.881176,46.8418,810.088684,430.474762,1.881849,19092803,30\r\n4096,32768,W4A8,吞吐,2707.841553,1431.736816,1.891298,47.1263,2712.153809,1433.056763,1.892566,22886888,30\r\n4096,32768,W4A4,吞吐,2772.897339,1311.874268,2.113691,52.6894,2775.177246,1313.489136,2.112828,24978003,30\r\n", $=id=>document.getElementById(id), modes=['w4a8','w4a4'];
+let i=0, picked=12;
+const tm=v=>v.toFixed(2), ratio=v=>v.toFixed(3)+'×', x=k=>86+k*70;
+function selectRow(k){
+  picked=k;
+  const r=data[k];
+  $('focus').innerHTML='<b>'+r.m+' token / 卡</b>'+modes.map((mode,j)=>{
+    const a=r[mode];
+    return '<span class="a'+(j?4:8)+'"><b>'+mode.toUpperCase()+'</b>　'+a.tpl+'　'+tm(a.pre[i])+' → '+tm(a.new[i])+' µs　<b>'+ratio(a.ratio[i])+'</b></span>'
+  }).join('');
+  $('marker').setAttribute('x',x(k)-31);
+  Array.from($('body').rows).forEach((tr,j)=>tr.classList.toggle('sel',j===k));
+}
+function draw(){
+  const metric=$('metric').value,speed=metric==='ratio', p=i?'P95':'P50', colors=['#1b62b1','#b64c0e'];
+  $('p50').setAttribute('aria-pressed',String(!i)); $('p95').setAttribute('aria-pressed',String(!!i));
+  $('title').textContent=p+' '+$('metric').selectedOptions[0].textContent+(speed?'':'（µs）');
+  $('axis').textContent='横轴为每卡 token 数，各实测规模等距排列。'+(speed?'加速比越高越好。':'延迟轴为对数刻度，越低越好。');
+  $('tabtitle').textContent=p+' 整层耗时（µs）';
+  modes.forEach((key,j)=>{
+    const s=j?4:8;
+    $('l'+s).textContent=key.toUpperCase()+' · '+p+' 加速比几何均值';
+    $('s'+s).textContent=ratio(Math.exp(data.reduce((acc,r)=>acc+Math.log(r[key].ratio[i]),0)/data.length));
+  });
+  $('lw').textContent='优化后 W4A4 的 '+p+' 耗时更低';
+  $('wins').textContent=data.filter(r=>r.w4a4.new[i]<r.w4a8.new[i]).length+' / 15 档';
+  const ticks=speed?[1,1.2,1.4,1.6,1.8,2,2.2]:[50,100,200,400,800,1600,3200],y=v=>speed?253-171*(v-1):253-33.8*Math.log2(v/50);
+  let code='<rect id="marker" y="36" width="62" height="223" fill="#edf3f8" rx="5"/>';
+  for(const n of ticks)code+='<path d="M58 '+y(n)+'H1098" stroke="#dce4ea"/><text x="48" y="'+(y(n)+4)+'" text-anchor="end">'+(speed?n.toFixed(1)+'×':n)+'</text>';
+  for(const [k,label,anchor] of [[11,'W4A8 切换','end'],[13,'W4A4 切换','start']]){
+    const cx=x(k)-35;
+    code+='<path d="M'+cx+' 28V260" stroke="#7a91a5" stroke-dasharray="4 4"/><text y="20" x="'+cx+'" text-anchor="'+anchor+'">'+label+'</text>'
+  }
+  modes.forEach((mode,j)=>{
+    const points=data.map((r,k)=>[x(k),y(r[mode][metric][i])]);
+    code+='<polyline points="'+points.map(a=>a.join(',')).join(' ')+'" fill="none" stroke="'+colors[j]+'" stroke-width="2.5" stroke-linejoin="round"/>';
+    for(const [a,b] of points)code+='<g transform="translate('+a+','+b+')" fill="'+colors[j]+'" stroke="white" stroke-width="1.4">'+(j?'<path d="M0 -6L6 0L0 6L-6 0Z"/>':'<circle r="4.7"/>')+'</g>';
+  });
+  for(const [k,r] of data.entries())code+='<g class="point" tabindex="0" role="button" aria-label="每卡 '+r.m+' token"><text x="'+x(k)+'" y="281" text-anchor="middle">'+r.m+'</text><rect x="'+(x(k)-34)+'" y="30" width="68" height="256" fill="transparent"/></g>';
+  $('chart').innerHTML=code;
+  $('body').innerHTML=data.map(r=>{
+    const diff=(1-r.w4a4.new[i]/r.w4a8.new[i])*100;
+    return '<tr><td>'+r.m+'</td>'+modes.map((key,j)=>{
+      const a=r[key];
+      return '<td>'+tm(a.pre[i])+'</td><td>'+tm(a.new[i])+'</td><td class="a'+(j?4:8)+'">'+ratio(a.ratio[i])+'</td>'
+    }).join('')+'<td class="a'+(diff<0?8:4)+'">'+diff.toFixed(2)+'%</td></tr>'
+  }).join('');
+  document.querySelectorAll('.point').forEach((pt,k)=>{pt.onmouseenter=pt.onfocus=pt.onclick=()=>selectRow(k);pt.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();selectRow(k)}}});
+  Array.from($('body').rows).forEach((tr,k)=>tr.onclick=()=>selectRow(k));
+  selectRow(picked);
+}
+$('metric').onchange=draw;
+$('p50').onclick=()=>{i=0;draw()};
+$('p95').onclick=()=>{i=1;draw()};
+$('save').onclick=()=>{
+  const a=document.createElement('a'),u=URL.createObjectURL(new Blob(['\ufeff'+csv],{type:'text/csv;charset=utf-8'}));
+  a.href=u; a.download='regular_w4_ep8_209.csv';a.click();setTimeout(()=>URL.revokeObjectURL(u),3000);
+};
+draw();
+</script></html>

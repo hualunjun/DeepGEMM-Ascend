@@ -1,0 +1,9 @@
+phase,workbook,projection_row,transform_row,ratio,model_tokens,inferred_index_k_rows,projection_us,transform_us,task_sum_us,gap_us,chain_span_us,bench_page_size,fused_bench_us,model_span_over_fused
+Decode,kernel_details-DeepInfer-D.xlsx,56,57,2,96,96,3.510,4.780,8.290,0.022,8.312,64,9.521,0.8730
+Decode,kernel_details-DeepInfer-D.xlsx,130,131,2,96,96,3.715,4.256,7.971,0.022,7.993,64,9.521,0.8395
+Decode,kernel_details-DeepInfer-D.xlsx,211,212,2,96,96,3.006,4.269,7.275,0.022,7.297,64,9.521,0.7664
+Decode,kernel_details-DeepInfer-D.xlsx,281,282,1,96,96,3.843,4.801,8.644,0.022,8.666,128,9.899,0.8754
+Prefill,kernel_details-P-deepseek.xlsx,74,75,2,4096,2048,4.808,9.761,14.569,0.022,14.591,64,57.927,0.2519
+Prefill,kernel_details-P-deepseek.xlsx,292,293,2,4096,2048,4.924,9.474,14.398,0.022,14.420,64,57.927,0.2489
+Prefill,kernel_details-P-deepseek.xlsx,518,519,2,4096,2048,4.667,9.674,14.341,0.022,14.363,64,57.927,0.2480
+Prefill,kernel_details-P-deepseek.xlsx,741,742,1,4096,4096,6.382,14.604,20.986,0.022,21.008,128,110.472,0.1902

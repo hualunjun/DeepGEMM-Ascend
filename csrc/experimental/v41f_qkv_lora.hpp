@@ -1,6 +1,8 @@
 #pragma once
 
 #include <torch/torch.h>
+#include <torch_npu/csrc/core/npu/NPUFormat.h>
+#include <vector>
 #include <deep_gemm/experimental/v41f_qkv_lora.hpp>
 #include "../jit/jit.hpp"
 #include "../utils/math.hpp"
@@ -54,16 +56,38 @@ static void v41f_qkv_lora(
     DJ_HOST_ASSERT(cache.stride(0) >= cache.size(1) * kKVCacheSlotBytes);
     const int64_t num_slots = cache.size(0) * cache.size(1);
 
+    // Each weight may independently use native FRACTAL_NZ. Its logical shape
+    // and MX scales stay unchanged. Reject views with a different physical pitch.
+    const auto is_nz = [](const torch::Tensor& weight) {
+        if (weight.is_meta() and runtime->get_dry_run())
+            return false;
+        DJ_HOST_ASSERT(weight.device().type() == c10::DeviceType::PrivateUse1);
+        const auto format = at_npu::native::get_npu_format(weight);
+        if (format != ACL_FORMAT_FRACTAL_NZ) {
+            DJ_HOST_ASSERT(format == ACL_FORMAT_ND or format == ACL_FORMAT_NCHW or format == ACL_FORMAT_NHWC,
+                           "QKV projection weights must be ND or FRACTAL_NZ");
+            return false;
+        }
+        const std::vector<int64_t> expected{weight.size(1) / 32, weight.size(0) / 16, 16, 32};
+        DJ_HOST_ASSERT(weight.storage_offset() == 0 and at_npu::native::get_npu_storage_sizes(weight) == expected,
+                       "FRACTAL_NZ requires a complete FP8 weight with storage [K/32, N/16, 16, 32]");
+        return true;
+    };
+    const bool wa_nz = is_nz(qkv_weight.first), wb_nz = is_nz(q_b_weight.first);
+
     // Instantiate, compile and launch the fused kernel
     const uint32_t block_m = std::min<int64_t>(aligned(m, FRAC_MN), 256);
+    // Keep the original three-argument instantiation for ND-only checkouts
+    // used by the revision benchmark.
+    const auto layouts = wa_nz or wb_nz ? std::format(", {}, {}", wa_nz, wb_nz) : std::string{};
     const auto code = std::format(R"(
 #include <deep_gemm/experimental/v41f_qkv_lora.hpp>
 
 using namespace deep_gemm::experimental;
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&v41f_qkv_lora_kernel<{}, {}, {}>);
+    auto p = reinterpret_cast<void*>(&v41f_qkv_lora_kernel<{}, {}, {}{}>);
 }}
-)", n, block_m, m <= block_m);
+)", n, block_m, m <= block_m, layouts);
     if (runtime->get_dry_run()) {
         jit->compile_without_load("v41f_qkv_lora", code);
         return;

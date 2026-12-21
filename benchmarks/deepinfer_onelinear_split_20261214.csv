@@ -1,0 +1,26 @@
+phase,op,variant,calls,site_us,fused_us,saved_us,site_over_fused,source,note
+decode96,IndexPrologQW,W32,5,33.312,9.579,23.733,3.478,kernel_details-DeepInfer-D.xlsx,"historical, shared Q-B"
+decode96,IndexPrologQW,W1056,3,47.318,9.579,37.739,4.940,kernel_details-DeepInfer-D.xlsx,"historical, shared Q-B"
+decode96,IndexPrologK,page64,3,7.971,6.109,1.862,1.305,kernel_details-DeepInfer-D.xlsx,historical
+decode96,IndexPrologK,page128,1,8.644,5.838,2.806,1.481,kernel_details-DeepInfer-D.xlsx,historical
+decode96,MegaMHC + MegaGate,384 experts,40,18.976,15.045,3.931,1.261,kernel_details-DeepInfer-D.xlsx,historical
+decode96,Paged MQA + TopK,direct 16x6,3,58.925,43.987,14.938,1.340,kernel_details-DeepInfer-D.xlsx,"historical, actual grouping unknown"
+decode96,Paged MQA + TopK,direct 96x1,3,58.925,102.003,-43.078,0.578,kernel_details-DeepInfer-D.xlsx,"historical, actual grouping unknown"
+decode96,Paged Sparse MQA + TopK,FIRST 16x6,1,73.847,61.775,12.072,1.195,kernel_details-DeepInfer-D.xlsx,"historical, actual grouping unknown"
+decode96,Paged Sparse MQA + TopK,FIRST 96x1,1,73.847,103.894,-30.047,0.711,kernel_details-DeepInfer-D.xlsx,"historical, actual grouping unknown"
+decode96,Paged Sparse MQA + TopK,REUSE 16x6,3,39.199,34.112,5.087,1.149,kernel_details-DeepInfer-D.xlsx,"historical, actual grouping unknown"
+decode96,Paged Sparse MQA + TopK,REUSE 96x1,3,39.199,40.703,-1.504,0.963,kernel_details-DeepInfer-D.xlsx,"historical, actual grouping unknown"
+prefill4096,IndexPrologQW,W32 inc Cast,6,121.081,67.062,54.019,1.806,onelinear_split_kernel_details.csv,FP32 weights in fusion
+prefill4096,IndexPrologK,page64,6,14.085,12.762,1.323,1.104,onelinear_split_kernel_details.csv,independent fusion
+prefill4096,IndexPrologK,page128,2,20.9005,17.976,2.9245,1.163,onelinear_split_kernel_details.csv,independent fusion
+prefill4096,MegaMHC + MegaGate,384 experts,40,211.9515,207.199,4.7525,1.023,onelinear_split_kernel_details.csv,independent fusion
+prefill4096,MQA + TopK,KV=2048,3,553.595,236.6825,316.9125,2.339,onelinear_split_kernel_details.csv,per layer with ordered output
+prefill_compact,Sparse MQA + TopK,"Q=1, source KV=4096",4,10.4165,7.3555,3.061,1.416,onelinear_split_kernel_details.csv,synthetic candidates
+prefill4096,MQA + TopK,KV=4096,3,919.786,341.8245,577.9615,2.691,onelinear_split_kernel_details.csv,per layer with ordered output
+prefill_compact,Sparse MQA + TopK,"Q=1, source KV=8192",4,18.170,12.1345,6.0355,1.497,onelinear_split_kernel_details.csv,synthetic candidates
+decode96,MegaCompressor,96x1 FP4,3,29.314,18.374,10.940,1.595,kernel_details-DeepInfer-D.xlsx,cache format unrecorded
+decode96,MegaCompressor,96x1 FP8,3,29.314,18.043,11.271,1.625,kernel_details-DeepInfer-D.xlsx,cache format unrecorded
+decode96,MegaCompressor,16x6 FP4,3,29.314,19.946,9.368,1.470,kernel_details-DeepInfer-D.xlsx,cache format unrecorded
+decode96,MegaCompressor,16x6 FP8,3,29.314,18.786,10.528,1.560,kernel_details-DeepInfer-D.xlsx,cache format unrecorded
+prefill4096,MegaCompressor,1x4096 FP4,6,154.266,120.7525,33.5135,1.278,onelinear_split_kernel_details.csv,cache format unrecorded
+prefill4096,MegaCompressor,1x4096 FP8,6,154.266,118.741,35.525,1.299,onelinear_split_kernel_details.csv,cache format unrecorded

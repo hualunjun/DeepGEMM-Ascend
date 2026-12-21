@@ -118,10 +118,12 @@ static torch::Tensor get_paged_sparse_mqa_logits_metadata(
 
 // NOTES: FIRST caches KV in metadata; REUSE reads this snapshot, not the current raw KV.
 // Regenerate metadata after changing KV contents, even if the sparse indices are unchanged.
-static torch::Tensor fp8_fp4_paged_sparse_mqa_logits(
+template <bool kSelect>
+static torch::Tensor paged_sparse_mqa_logits_forward(
     const std::pair<torch::Tensor, std::optional<torch::Tensor>>& q,
     const torch::Tensor& raw_kv, const torch::Tensor& weights,
-    const torch::Tensor& metadata, bool is_first, uint32_t num_max_sparse_blocks, uint32_t sparse_block_kv) {
+    const torch::Tensor& metadata, bool is_first, uint32_t num_max_sparse_blocks, uint32_t sparse_block_kv, uint32_t topk,
+    const PagedSparseProjection* projection = nullptr) {
     using namespace layout::paged_sparse_mqa_logits;
     const auto& q_data = q.first;
     DJ_HOST_ASSERT(q_data.dim() == 4 and q_data.size(1) == 1);
@@ -133,6 +135,8 @@ static torch::Tensor fp8_fp4_paged_sparse_mqa_logits(
     const uint32_t token_bytes = qk_data_bytes + kSparseSFBytes;
     DJ_HOST_ASSERT(num_heads > 0 and num_heads <= kNumMaxHeads and num_heads % 4 == 0);
     DJ_HOST_ASSERT(sparse_block_kv == 8 or sparse_block_kv == 16);
+    if constexpr (kSelect)
+        DJ_HOST_ASSERT(topk > 0 and topk <= 4096, "paged sparse MQA TopK expects 1 <= topk <= 4096");
 
     check_sparse_mqa_q_and_weights(q_data, q.second, weights, num_q_tokens, num_heads);
     const auto& sf_q = q.second.value();
@@ -160,28 +164,59 @@ static torch::Tensor fp8_fp4_paged_sparse_mqa_logits(
                    "metadata does not match the current paged sparse MQA configuration");
     const c10::OptionalDeviceGuard device_guard(runtime->get_dry_run() ? std::nullopt : std::make_optional(q_data.device()));
     const uint32_t num_logits = num_max_sparse_blocks * sparse_block_kv;
-    const uint32_t logits_stride = get_logits_stride(num_logits);
-    auto logits = torch::empty_strided({num_q_tokens, num_logits}, {logits_stride, 1}, q_data.options().dtype(torch::kBFloat16));
+    const uint32_t output_width = kSelect ? topk : num_logits;
+    const uint32_t output_stride = kSelect ? align(topk, 8u) : get_logits_stride(num_logits);
+    auto output = torch::empty_strided({num_q_tokens, output_width}, {output_stride, 1},
+                                       q_data.options().dtype(kSelect ? torch::kInt : torch::kBFloat16));
+    uint32_t work_stride = 0;
+    torch::Tensor workspace;
+    if constexpr (kSelect) {
+        if (num_logits > topk) {
+            work_stride = align(num_logits, 16u);
+            // Only rows split across cores exchange their disjoint score segments here.
+            workspace = torch::empty({num_q_tokens, work_stride}, q_data.options().dtype(torch::kBFloat16));
+        }
+    }
     // FIRST/REUSE is host-owned; the storage itself carries no device-visible phase.
     const auto launch = [&](bool first) {
-        launch_paged_sparse_mqa_logits(layout, first, num_heads, weights.stride(0), logits_stride,
+        launch_paged_sparse_mqa_logits(layout, first, num_heads, weights.stride(0), output_stride,
             raw_kv.stride(0), q_data.data_ptr(), sf_q.data_ptr(), raw_kv.data_ptr(), weights.data_ptr(),
-            logits.data_ptr(), runtime->get_dry_run() ? nullptr : metadata.data_ptr<uint8_t>());
+            output.data_ptr(), runtime->get_dry_run() ? nullptr : metadata.data_ptr<uint8_t>(),
+            topk, work_stride, workspace.defined() ? workspace.data_ptr() : nullptr, projection);
     };
     launch(is_first);
     if (runtime->get_dry_run())
         launch(!is_first);
-    return logits;
+    return output;
 }
 
+static torch::Tensor fp8_fp4_paged_sparse_mqa_logits(
+    const std::pair<torch::Tensor, std::optional<torch::Tensor>>& q,
+    const torch::Tensor& raw_kv, const torch::Tensor& weights,
+    const torch::Tensor& metadata, bool is_first, uint32_t num_max_sparse_blocks, uint32_t sparse_block_kv) {
+    return paged_sparse_mqa_logits_forward<false>(q, raw_kv, weights, metadata, is_first, num_max_sparse_blocks,
+                                                  sparse_block_kv, 0);
+}
+
+static torch::Tensor fp8_fp4_paged_sparse_mqa_logits_topk(
+    const std::pair<torch::Tensor, std::optional<torch::Tensor>>& q,
+    const torch::Tensor& raw_kv, const torch::Tensor& weights,
+    const torch::Tensor& metadata, bool is_first, uint32_t num_max_sparse_blocks, uint32_t sparse_block_kv,
+    uint32_t topk, bool sorted_index) {
+    DJ_HOST_ASSERT(sorted_index, "paged sparse MQA TopK currently requires sorted_index=True");
+    return paged_sparse_mqa_logits_forward<true>(q, raw_kv, weights, metadata, is_first, num_max_sparse_blocks,
+                                                 sparse_block_kv, topk);
+}
 
 // KV is token-major (DATA, SF), without packed tail padding.
 // Block i starts at i * sparse_block_kv + ks % sparse_block_kv for each query.
-static torch::Tensor fp8_fp4_sparse_mqa_logits(
+template <bool kSelect, typename Projection = std::nullptr_t>
+static torch::Tensor sparse_mqa_logits_forward(
     const std::pair<torch::Tensor, std::optional<torch::Tensor>>& q,
     const std::pair<torch::Tensor, torch::Tensor>& kv, const torch::Tensor& weights,
     const torch::Tensor& metadata,
-    uint32_t num_max_sparse_blocks, uint32_t sparse_block_kv) {
+    uint32_t num_max_sparse_blocks, uint32_t sparse_block_kv, uint32_t topk,
+    Projection project_and_select = nullptr) {
     using namespace layout::sparse_mqa_logits;
     const auto& q_data = q.first;
     DJ_HOST_ASSERT(q_data.dim() == 3);
@@ -192,6 +227,8 @@ static torch::Tensor fp8_fp4_sparse_mqa_logits(
     const auto num_heads = q_data.size(1);
     DJ_HOST_ASSERT(num_heads >= 4 and num_heads <= 32 and num_heads % 4 == 0);
     DJ_HOST_ASSERT(num_max_sparse_blocks > 0 and num_max_sparse_blocks <= 4096);
+    if constexpr (kSelect)
+        DJ_HOST_ASSERT(topk > 0 and topk <= 4096, "sparse MQA TopK expects 1 <= topk <= 4096");
     check_sparse_mqa_q_and_weights(q_data, q.second, weights, num_q_tokens, num_heads);
     const auto& sf_q = q.second.value();
 
@@ -212,17 +249,78 @@ static torch::Tensor fp8_fp4_sparse_mqa_logits(
                    metadata.dim() == 1 and metadata.is_contiguous() and
                    metadata.numel() == static_cast<int64_t>(layout.size_bytes / sizeof(uint32_t)));
 
-    const uint32_t num_logits = num_max_sparse_blocks * sparse_block_kv;
-    const uint32_t logits_stride = get_logits_stride(num_logits);
-    auto logits = torch::empty_strided(
-        {num_q_tokens, num_logits}, {logits_stride, 1}, q_data.options().dtype(torch::kBFloat16));
     const c10::OptionalDeviceGuard device_guard(runtime->get_dry_run() ? std::nullopt : std::make_optional(q_data.device()));
+    const uint32_t width = num_max_sparse_blocks * sparse_block_kv;
+    const uint32_t cols = kSelect ? topk : width;
+    const uint32_t stride = kSelect ? align(topk, 8u) : get_logits_stride(cols);
+    const uint32_t num_ai_cores = kSelect ? std::min(layout.num_ai_cores, ceil_div(layout.num_q_tokens, kBlockQ))
+                                          : layout.num_ai_cores;
+    auto output = torch::empty_strided({num_q_tokens, cols}, {stride, 1},
+                                       q_data.options().dtype(kSelect ? torch::kInt : torch::kBFloat16));
+    uint32_t row_capacity = 0;
+    torch::Tensor workspace;
+    if constexpr (kSelect) {
+        if (std::min(width, num_kv_tokens) <= topk) {
+            launch_sparse_mqa_all_indices(num_q_tokens, sparse_block_kv, topk, stride, metadata.data_ptr(), output.data_ptr());
+            return output;
+        }
+        // The standalone kernel writes compact rows with pitch K. Preserve the
+        // padded layout for unaligned K and the fused QW projection schedule.
+        if constexpr (std::is_same_v<Projection, std::nullptr_t>) {
+            if (stride == topk) {
+                const bool ub_rows = sparse_topk::use_ub_rows(
+                    num_q_tokens, width, num_heads, topk, is_fp4, layout.num_ai_cores, num_kv_tokens);
+                if (!ub_rows) {
+                    // Split-KV uses the metadata core count, not the number of four-row groups.
+                    const auto elements = sparse_topk::partial_elements(layout.num_ai_cores, topk);
+                    workspace = torch::empty({static_cast<int64_t>(elements)}, q_data.options().dtype(torch::kShort));
+                }
+                launch_streaming_sparse_mqa_topk(
+                    num_q_tokens, num_heads, weights.stride(0), q_data.data_ptr(), kv_data.data_ptr(),
+                    kv_sf.data_ptr(), sf_q.data_ptr(), weights.data_ptr(), metadata.data_ptr(), num_kv_tokens,
+                    sparse_block_kv, is_fp4, topk, output.data_ptr(), ub_rows ? nullptr : workspace.data_ptr(), ub_rows);
+                return output;
+            }
+        }
+        if (width <= 1024)
+            row_capacity = 1024;
+        else if (width <= 4096)
+            row_capacity = 4096;
+        else if (is_fp4 && num_heads == 32 && sparse_block_kv == 8 && topk == 512 && width <= 8192)
+            row_capacity = 8192;
+        else {
+            row_capacity = 65536;
+            // Each core finishes one independent Q block before reusing its scratch rows.
+            workspace = torch::empty({kBlockQ * num_ai_cores, align(width, 128u)}, q_data.options().dtype(torch::kBFloat16));
+        }
+        // A fused projection shares the same validation, all-fit shortcut and scratch plan.
+        if constexpr (!std::is_same_v<Projection, std::nullptr_t>) {
+            project_and_select(row_capacity, stride, output, workspace);
+            return output;
+        }
+    }
     launch_sparse_mqa_logits(
-        num_q_tokens, num_heads, weights.stride(0), logits_stride,
+        num_q_tokens, num_heads, weights.stride(0), stride,
         q_data.data_ptr(), kv_data.data_ptr(), kv_sf.data_ptr(), sf_q.data_ptr(),
-        weights.data_ptr(), logits.data_ptr(), metadata.data_ptr(), num_kv_tokens,
-        sparse_block_kv, is_fp4);
-    return logits;
+        weights.data_ptr(), output.data_ptr(), metadata.data_ptr(), num_kv_tokens,
+        sparse_block_kv, is_fp4, num_ai_cores, row_capacity, topk, workspace.defined() ? workspace.data_ptr() : nullptr);
+    return output;
+}
+
+static torch::Tensor fp8_fp4_sparse_mqa_logits(
+    const std::pair<torch::Tensor, std::optional<torch::Tensor>>& q,
+    const std::pair<torch::Tensor, torch::Tensor>& kv, const torch::Tensor& weights,
+    const torch::Tensor& metadata, uint32_t num_max_sparse_blocks, uint32_t sparse_block_kv) {
+    return sparse_mqa_logits_forward<false>(q, kv, weights, metadata, num_max_sparse_blocks, sparse_block_kv, 0);
+}
+
+static torch::Tensor fp8_fp4_sparse_mqa_logits_topk(
+    const std::pair<torch::Tensor, std::optional<torch::Tensor>>& q,
+    const std::pair<torch::Tensor, torch::Tensor>& kv, const torch::Tensor& weights,
+    const torch::Tensor& metadata, uint32_t num_max_sparse_blocks, uint32_t sparse_block_kv,
+    uint32_t topk, bool sorted_index) {
+    DJ_HOST_ASSERT(sorted_index, "sparse MQA TopK currently requires sorted_index=True");
+    return sparse_mqa_logits_forward<true>(q, kv, weights, metadata, num_max_sparse_blocks, sparse_block_kv, topk);
 }
 
 static uint32_t check_candidate_output(const std::optional<torch::Tensor>& blocks,
@@ -508,6 +606,27 @@ static torch::Tensor paged_mqa_logits_forward(
                                   logits.data_ptr(), candidate_blocks->data_ptr());
         return logits;
     }
+    if constexpr (kSelect) {
+        // Stream reduced scores only for the single-output FP4 decode layout.
+        // Preserve the all-selected shortcut and the general TopK fallback.
+        if (is_fp4 && num_heads == 32 && head_dim == 128 && page_size == 64 &&
+            !use_ascend_kv_layout && topk == 512 && max_context_len > topk &&
+            block_table.size(1) * page_size >= max_context_len) {
+            const bool split_long = num_q_tokens < 2 * num_cores && max_context_len > 16384;
+            const bool whole_rows = num_q_tokens >= num_cores && !split_long;
+            config.mad_m = whole_rows && num_q_tokens <= 2 * num_cores ? num_heads : 2 * num_heads;
+            // Split owners publish BF16 keys and the two halves of logical int32 positions.
+            torch::Tensor partials;
+            if (!whole_rows)
+                partials = torch::empty({num_q_tokens, num_cores, 3, topk}, q_data.options().dtype(torch::kShort));
+            deep_gemm::launch_streaming_paged_mqa_logits_topk(
+                desc, config, weights.stride(0), logits_stride, block_table.stride(0), fused_kv_cache.stride(0),
+                q_data.data_ptr(), sf_q_view.data_ptr(), fused_kv_cache.data_ptr(), weights.data_ptr(),
+                logits.data_ptr(), context_lens.data_ptr(), block_table.data_ptr(), indices.data_ptr(),
+                schedule_meta.data_ptr(), whole_rows, partials.defined() ? partials.data_ptr() : nullptr);
+            return logits;
+        }
+    }
     deep_gemm::launch_paged_mqa_logits(desc, config, use_ascend_kv_layout,
                                        static_cast<uint32_t>(weights.stride(0)), logits_stride,
                                        static_cast<uint32_t>(block_table.stride(0)),
@@ -565,9 +684,23 @@ and active core count used to prepare it.
     m.def("_fp8_fp4_paged_sparse_mqa_logits", fp8_fp4_paged_sparse_mqa_logits,
           py::arg("q"), py::arg("kv_cache"), py::arg("weights"), py::arg("metadata"), py::arg("is_first"),
           py::arg("num_max_sparse_blocks"), py::arg("sparse_block_kv"));
+    m.def("_fp8_fp4_paged_sparse_mqa_logits_topk", fp8_fp4_paged_sparse_mqa_logits_topk,
+          py::arg("q"), py::arg("kv_cache"), py::arg("weights"), py::arg("metadata"), py::arg("is_first"),
+          py::arg("num_max_sparse_blocks"), py::arg("sparse_block_kv"), py::arg("topk"), py::arg("sorted_index") = true);
     m.def("fp8_fp4_sparse_mqa_logits", fp8_fp4_sparse_mqa_logits,
           py::arg("q"), py::arg("kv"), py::arg("weights"), py::arg("metadata"), py::arg("num_max_sparse_blocks"),
           py::arg("sparse_block_kv"));
+    m.def("fp8_fp4_sparse_mqa_logits_topk", fp8_fp4_sparse_mqa_logits_topk, R"doc(
+Select the top-k BF16 logits for each token-major sparse MQA query.
+
+Returns int32 column indices in the compact sparse logits row, ordered by index.
+Valid tokens must have non-NaN logits. At the cutoff, smaller column indices
+take precedence among equal BF16 scores. If a row has fewer than
+topk valid tokens, the remaining positions contain 2147483647. Reuse metadata
+prepared by get_sparse_mqa_logits_metadata with the matching configuration.
+)doc",
+          py::arg("q"), py::arg("kv"), py::arg("weights"), py::arg("metadata"), py::arg("num_max_sparse_blocks"),
+          py::arg("sparse_block_kv"), py::arg("topk"), py::arg("sorted_index") = true);
     m.def("fp8_fp4_mqa_logits", fp8_fp4_mqa_logits,
           py::arg("q"), py::arg("kv"), py::arg("weights"),
           py::arg("cu_seq_len_k_start"), py::arg("cu_seq_len_k_end"),

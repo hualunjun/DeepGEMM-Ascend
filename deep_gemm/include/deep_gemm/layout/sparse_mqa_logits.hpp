@@ -67,6 +67,8 @@ namespace deep_gemm::layout::paged_sparse_mqa_logits {
 
 using namespace sparse_mqa;
 inline constexpr uint32_t kMaxOutputTokens = 16384;
+// The low 16 bits of row_info hold the valid compacted token count.
+inline constexpr uint32_t kSplitRowFlag = 1u << 16;
 inline constexpr uint32_t kNumBuckets = 1u << kBlockQ;
 inline constexpr uint32_t kCompactPageTokens = 64;
 // A QBlock may page-pad each bucket; reserve spare physical block slots for the union.

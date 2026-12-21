@@ -128,6 +128,16 @@ __global__ __mix__(1, 2) void v41f_wv_o_proj_kernel(WvOProjArgs) {
     constexpr uint32_t BLOCK_K = 256, MAD_K = 128, FRAC_K = get_frac_k<uint8_t>();
     constexpr uint32_t kNumWvKBlocks = kWvInputDim / BLOCK_K, kNumOKBlocks = kMidDim / BLOCK_K;
     constexpr bool kAIVStreamsWv = BLOCK_M <= 128;
+#ifdef DG_WV_O_PROJ_WV_NZ
+    constexpr bool kWvNZ = true;
+#else
+    constexpr bool kWvNZ = false;
+#endif
+#ifdef DG_WV_O_PROJ_O_NZ
+    constexpr bool kONZ = true;
+#else
+    constexpr bool kONZ = false;
+#endif
     constexpr uint32_t kNumL0Stages = 2, kNumWvSFStages = 2, kNumWvSFKBlocks = 4;
     constexpr uint32_t kNumWvNBlocks = kWvOutputDim / BLOCK_N_WV;
     constexpr uint32_t kBlockSFK = BLOCK_K / MX_SF_DIVISOR, kMadSFK = MAD_K / MX_SF_DIVISOR;
@@ -174,13 +184,22 @@ __global__ __mix__(1, 2) void v41f_wv_o_proj_kernel(WvOProjArgs) {
     static_assert(l0a.offset(kNumL0Stages) <= L0ASizeBytes and l0b_wv.offset(kNumL0Stages) <= L0BSizeBytes and l0b_o.offset(kNumL0Stages) <= L0BSizeBytes);
     static_assert(l0c_wv.offset(BLOCK_N_WV / MAD_N_WV) <= L0CSizeBytes and l0c_o.offset(1) <= L0CSizeBytes);
 
-    // Partition UB into Wv/epilogue [0, kORegionBase) and disjoint O-weight buffers above kORegionBase
+    // The first two O loads stay above Wv; additional slots reuse drained Wv NZ storage.
     // Host selects BLOCK_M = aligned(M, FRAC_MN) for single-tile M, guaranteeing actual_m > kEpiM under kSplitMidM
     constexpr bool kSplitMidM = kSingleMBlock and not kAIVStreamsWv;
     constexpr uint32_t kHalfNWv = BLOCK_N_WV / 2, kHalfNO = BLOCK_N_O / 2;
     constexpr uint32_t kEpiM = kSplitMidM ? aligned(BLOCK_M / 2, FRAC_MN) : BLOCK_M;
     constexpr uint32_t kNumEpiStages = kSplitMidM ? 2 : 1, kNumWvStagesUB = kAIVStreamsWv ? 2 : 1;
-    constexpr uint32_t kNumORawStages = 2, kNumONZStages = 3, kNumOPrestageNZ = BLOCK_M >= 96 ? 2 : 1;
+#ifdef DG_WV_O_PROJ_PREFETCH_O_RAW
+    constexpr uint32_t kExtraNDStages = kSingleMBlock and BLOCK_M <= 32 ? 2 : 1;
+    constexpr uint32_t kWvNDStages = kSingleMBlock and BLOCK_M <= 48 ? 3 : kNumWvStagesUB;
+#else
+    constexpr uint32_t kExtraNDStages = 0, kWvNDStages = kNumWvStagesUB;
+#endif
+    // NZ stages feed MTE3 directly. ND stages feed the vector repacker first.
+    constexpr uint32_t kNumWvRawStages = kWvNZ ? kNumWvStagesUB : kWvNDStages;
+    constexpr uint32_t kExtraORawStages = kONZ and kAIVStreamsWv ? 1 : kExtraNDStages;
+    constexpr uint32_t kNumORawStages = 2 + kExtraORawStages, kNumONZStages = 3, kNumOPrestageNZ = BLOCK_M >= 96 ? 2 : 1;
     constexpr ub_ptr<bfloat16_t> ub_epi_bf16(kEpiM, MAD_N_WV, 0);
     constexpr ub_ptr<uint8_t> ub_epi_nz(MAD_N_WV / FRAC_K, (kEpiM + 1) * FRAC_K, ub_epi_bf16.offset(kNumEpiStages));
     constexpr ub_ptr<uint16_t> ub_epi_sf(kEpiM / FRAC_MN, 2 * FRAC_MN, ub_epi_nz.offset(kNumEpiStages));
@@ -188,10 +207,19 @@ __global__ __mix__(1, 2) void v41f_wv_o_proj_kernel(WvOProjArgs) {
     constexpr ub_ptr<uint8_t> ub_wv_nz(BLOCK_K / FRAC_K, (kHalfNWv + 1) * FRAC_K, ub_wv_raw.offset(kNumWvStagesUB));
     constexpr uint32_t kEpiUBEnd = ub_epi_sf.offset(kNumEpiStages), kWvUBEnd = ub_wv_nz.offset(kNumWvStagesUB);
     constexpr uint32_t kORegionBase = aligned(kEpiUBEnd > kWvUBEnd ? kEpiUBEnd : kWvUBEnd, uint32_t(sizeof(vector_uint8_t)));
-    constexpr ub_ptr<uint8_t> ub_o_raw(kHalfNO, BLOCK_K, kORegionBase);
+    // O steps 2 and 3 may overlap the two Wv NZ slots only after both MTE3 completions.
+    constexpr uint32_t kORawBase = kORegionBase - kExtraORawStages * kHalfNO * BLOCK_K;
+    constexpr ub_ptr<uint8_t> ub_o_raw(kHalfNO, BLOCK_K, kORawBase);
     constexpr ub_ptr<uint8_t> ub_o_nz(BLOCK_K / FRAC_K, (kHalfNO + 1) * FRAC_K, ub_o_raw.offset(kNumORawStages));
     static_assert(ub_o_nz.offset(kNumONZStages) <= UBSizeBytes, "UB overflow");
-    static_assert(not kAIVStreamsWv or kNumWvStagesUB == kNumORawStages);
+    static_assert(kNumWvRawStages == kNumWvStagesUB or
+                  (kNumWvRawStages == 3 and kNumWvStagesUB == 2 and kAIVStreamsWv and
+                   ub_o_nz.offset(0) >= ub_o_raw.offset(kNumORawStages) and ub_o_nz.offset(0) >= kWvUBEnd and
+                   ub_o_nz.offset(0) >= kEpiUBEnd and ub_o_nz.offset(0) + kHalfNWv * BLOCK_K <= ub_o_nz.offset(kNumONZStages)));
+    static_assert(not kAIVStreamsWv or kNumWvStagesUB == kNumORawStages - kExtraORawStages);
+    static_assert(not kExtraORawStages or (kAIVStreamsWv and kSingleMBlock and kNumWvStagesUB == 2));
+    static_assert(kORawBase >= kEpiUBEnd and ub_o_raw.offset(kExtraORawStages) == kORegionBase);
+    static_assert(kExtraORawStages <= 2 and (not kExtraORawStages or kORawBase >= ub_wv_nz.offset(0)));
     static_assert(kODrainSlot < 16);
 
     if ASCEND_IS_AIC {
@@ -244,8 +272,14 @@ __global__ __mix__(1, 2) void v41f_wv_o_proj_kernel(WvOProjArgs) {
 
                 wait<PIPE_MTE1, PIPE_MTE2>(kWvL1Empty, l1_stage_idx);
                 copy_gm_to_l1(l1a_wv[l1_stage_idx], a_wv.index(0, k_idx), actual_m, BLOCK_K, kL2CtrlA);
-                if (not aiv_b)
-                    copy_gm_to_l1(l1b_wv[l1_stage_idx], b_wv.index(0, k_idx), BLOCK_N_WV, BLOCK_K, kL2CtrlB);
+                if (not aiv_b) {
+                    if constexpr (kWvNZ) {
+                        const auto src = gm_b_wv.batch(group_idx).index(0, k_idx * kWvOutputDim + wv_n_idx * FRAC_K);
+                        copy_gm_to_l1<true>(l1b_wv[l1_stage_idx], src, BLOCK_N_WV, BLOCK_K, kL2CtrlB, 1, kWvOutputDim);
+                    } else {
+                        copy_gm_to_l1(l1b_wv[l1_stage_idx], b_wv.index(0, k_idx), BLOCK_N_WV, BLOCK_K, kL2CtrlB);
+                    }
+                }
                 notify<PIPE_MTE2, PIPE_MTE1>(kWvL1Full, l1_stage_idx);
 
                 if (k_within_chunk == 0) {
@@ -420,9 +454,12 @@ __global__ __mix__(1, 2) void v41f_wv_o_proj_kernel(WvOProjArgs) {
         wait_intra_block(PIPE_MTE1, 0, kODrainSlot);
         wait_intra_block(PIPE_MTE1, 1, kODrainSlot);
     } else {
-        static_assert(kNumORawStages + kNumWvStagesUB <= kNumPipeEvents and kNumONZStages + kNumWvStagesUB + kNumEpiStages <= kNumPipeEvents);
-        constexpr PipeEvent<PIPE_MTE2, PIPE_V> kORawFull{0}, kWvRawFull{kNumORawStages};
-        constexpr PipeEvent<PIPE_V, PIPE_MTE2> kORawEmpty{0}, kWvRawEmpty{kNumORawStages};
+        static_assert(kNumORawStages + kNumWvRawStages <= kNumPipeEvents and kNumONZStages + kNumWvStagesUB + kNumEpiStages <= kNumPipeEvents);
+        constexpr pipe_t kWvConsumer = kWvNZ ? PIPE_MTE3 : PIPE_V, kOConsumer = kONZ ? PIPE_MTE3 : PIPE_V;
+        constexpr PipeEvent<PIPE_MTE2, kOConsumer> kORawFull{0};
+        constexpr PipeEvent<PIPE_MTE2, kWvConsumer> kWvRawFull{kNumORawStages};
+        constexpr PipeEvent<kOConsumer, PIPE_MTE2> kORawEmpty{0};
+        constexpr PipeEvent<kWvConsumer, PIPE_MTE2> kWvRawEmpty{kNumORawStages};
         constexpr PipeEvent<PIPE_V, PIPE_MTE3> kONZFull{0}, kWvNZFull{kNumONZStages}, kMidFull{kNumONZStages + kNumWvStagesUB};
         constexpr PipeEvent<PIPE_MTE3, PIPE_V> kONZEmpty{0}, kWvNZEmpty{kNumONZStages}, kMidEmpty{kNumONZStages + kNumWvStagesUB};
 
@@ -431,72 +468,128 @@ __global__ __mix__(1, 2) void v41f_wv_o_proj_kernel(WvOProjArgs) {
         const auto b_wv = gm_b_wv.batch(group_idx).index(wv_n_idx + subblock_idx * kHalfNWv, 0);
         const auto b_o = gm_b_o.index(o_n_idx + subblock_idx * kHalfNO, 0);
 
+        const auto wv_raw_ptr = [&](uint32_t stage_idx) __aicore__ {
+            if constexpr (kNumWvRawStages > kNumWvStagesUB) {
+                if (stage_idx == kNumWvStagesUB)
+                    return ub_o_nz.ptr();
+            }
+            return ub_wv_raw[stage_idx].ptr();
+        };
+        // Interleave 256-byte strips across all eight K32 panels in one batched DMA.
+        const auto load_nz = [&]<uint32_t kRows, uint32_t kPitch>(ub_ptr<uint8_t> dst, __gm__ uint8_t* src,
+                                                                  asc_load_l2_cache_mode cache) __aicore__ {
+            constexpr uint32_t kStrip = 256, kRowBytes = kRows * FRAC_K;
+            static_assert(kRowBytes % kStrip == 0);
+            copy_gm_to_ub<kRowBytes / kStrip>(dst, src, BLOCK_K / FRAC_K, kStrip, kPitch * FRAC_K,
+                                              kRowBytes, cache, 0, false, kStrip, kStrip);
+        };
         const auto load_wv_raw = [&](uint32_t k_block_idx) __aicore__ {
-            const uint32_t stage_idx = k_block_idx % kNumWvStagesUB;
-            copy_gm_to_ub(ub_wv_raw[stage_idx].ptr(), b_wv.index(0, k_block_idx * BLOCK_K).template ptr<uint8_t>(),
-                          kHalfNWv, BLOCK_K, b_wv.stride_outer, kL2CtrlB);
-            notify<PIPE_MTE2, PIPE_V>(kWvRawFull, stage_idx);
+            const uint32_t stage_idx = k_block_idx % kNumWvRawStages;
+            if constexpr (kWvNZ) {
+                // FRACTAL_NZ uses [group, K/32, N/16, 16, 32] in bytes.
+                const auto src = gm_b_wv.batch(group_idx).template ptr<uint8_t>() +
+                                 k_block_idx * BLOCK_K * kWvOutputDim + (wv_n_idx + subblock_idx * kHalfNWv) * FRAC_K;
+                load_nz.template operator()<kHalfNWv, kWvOutputDim>(ub_wv_raw[stage_idx], src, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
+            } else {
+                copy_gm_to_ub(wv_raw_ptr(stage_idx), b_wv.index(0, k_block_idx * BLOCK_K).template ptr<uint8_t>(),
+                              kHalfNWv, BLOCK_K, b_wv.stride_outer, kL2CtrlB);
+            }
+            notify<PIPE_MTE2, kWvConsumer>(kWvRawFull, stage_idx);
         };
         const auto load_o_raw = [&](uint32_t step_idx) __aicore__ {
             const uint32_t k_block_idx = (core_idx + step_idx) % kNumOKBlocks;
-            const uint32_t stage_idx = step_idx % kNumORawStages;
-            copy_gm_to_ub(ub_o_raw[stage_idx].ptr(), b_o.index(0, k_block_idx * BLOCK_K).template ptr<uint8_t>(),
-                          kHalfNO, BLOCK_K, b_o.stride_outer, kL2CtrlB);
-            notify<PIPE_MTE2, PIPE_V>(kORawFull, stage_idx);
+            const uint32_t stage_idx = (step_idx + kExtraORawStages) % kNumORawStages;
+            if constexpr (kONZ) {
+                const auto src = gm_b_o.template ptr<uint8_t>() + k_block_idx * BLOCK_K * kHidden +
+                                 (o_n_idx + subblock_idx * kHalfNO) * FRAC_K;
+                load_nz.template operator()<kHalfNO, kHidden>(ub_o_raw[stage_idx], src, kL2CtrlB);
+            } else {
+                copy_gm_to_ub(ub_o_raw[stage_idx].ptr(), b_o.index(0, k_block_idx * BLOCK_K).template ptr<uint8_t>(),
+                              kHalfNO, BLOCK_K, b_o.stride_outer, kL2CtrlB);
+            }
+            notify<PIPE_MTE2, kOConsumer>(kORawFull, stage_idx);
         };
         const auto stage_o_step = [&](uint32_t total_step_idx) __aicore__ {
-            const uint32_t raw_stage_idx = total_step_idx % kNumORawStages;
+            const uint32_t raw_stage_idx = (total_step_idx + kExtraORawStages) % kNumORawStages;
             const uint32_t nz_stage_idx = total_step_idx % kNumONZStages;
             const uint32_t l1_stage_idx = total_step_idx % kNumL1StagesO;
 
-            wait<PIPE_MTE2, PIPE_V>(kORawFull, raw_stage_idx);
-            wait<PIPE_MTE3, PIPE_V>(kONZEmpty, nz_stage_idx);
-            vf_nd_to_nz<kHalfNO, BLOCK_K>(ub_o_raw[raw_stage_idx].ptr(), ub_o_nz[nz_stage_idx].ptr());
-            notify<PIPE_V, PIPE_MTE2>(kORawEmpty, raw_stage_idx);
-            notify<PIPE_V, PIPE_MTE3>(kONZFull, nz_stage_idx);
+            const auto send_o = [&](__ubuf__ uint8_t* src) __aicore__ {
+                wait_intra_block(PIPE_MTE3, subblock_idx, kOL1BSlotBase + l1_stage_idx);
+                asc_copy_ub2l1(l1b_o[l1_stage_idx].template ptr<uint8_t>() + subblock_idx * kHalfNO * FRAC_K,
+                               src, BLOCK_K / FRAC_K, kHalfNO, kONZ ? 0 : 1, kHalfNO);
+                set_intra_block(PIPE_MTE3, subblock_idx, kOL1BSlotBase + l1_stage_idx);
+            };
+            wait<PIPE_MTE2, kOConsumer>(kORawFull, raw_stage_idx);
+            if constexpr (kONZ) {
+                send_o(ub_o_raw[raw_stage_idx].ptr());
+            } else {
+                wait<PIPE_MTE3, PIPE_V>(kONZEmpty, nz_stage_idx);
+                vf_nd_to_nz<kHalfNO, BLOCK_K>(ub_o_raw[raw_stage_idx].ptr(), ub_o_nz[nz_stage_idx].ptr());
+            }
+            notify<kOConsumer, PIPE_MTE2>(kORawEmpty, raw_stage_idx);
+            if constexpr (not kONZ)
+                notify<PIPE_V, PIPE_MTE3>(kONZFull, nz_stage_idx);
             if (total_step_idx + kNumORawStages < num_total_o_steps) {
-                wait<PIPE_V, PIPE_MTE2>(kORawEmpty, raw_stage_idx);
+                wait<kOConsumer, PIPE_MTE2>(kORawEmpty, raw_stage_idx);
                 load_o_raw(total_step_idx + kNumORawStages);
             }
-
-            wait<PIPE_V, PIPE_MTE3>(kONZFull, nz_stage_idx);
-            wait_intra_block(PIPE_MTE3, subblock_idx, kOL1BSlotBase + l1_stage_idx);
-            asc_copy_ub2l1(l1b_o[l1_stage_idx].template ptr<uint8_t>() + subblock_idx * kHalfNO * FRAC_K,
-                           ub_o_nz[nz_stage_idx].ptr(), BLOCK_K / FRAC_K, kHalfNO, 1, kHalfNO);
-            set_intra_block(PIPE_MTE3, subblock_idx, kOL1BSlotBase + l1_stage_idx);
-            notify<PIPE_MTE3, PIPE_V>(kONZEmpty, nz_stage_idx);
+            if constexpr (not kONZ) {
+                wait<PIPE_V, PIPE_MTE3>(kONZFull, nz_stage_idx);
+                send_o(ub_o_nz[nz_stage_idx].ptr());
+                notify<PIPE_MTE3, PIPE_V>(kONZEmpty, nz_stage_idx);
+            }
         };
-        notify<PIPE_MTE3, PIPE_V, kNumONZStages>(kONZEmpty);
+        if constexpr (not kONZ)
+            notify<PIPE_MTE3, PIPE_V, kNumONZStages>(kONZEmpty);
 
         // Stream all Wv weights on AIVs for M <= 128, and stage only block 0 for M > 128
-        notify<PIPE_MTE3, PIPE_V, kNumWvStagesUB>(kWvNZEmpty);
-        for (uint32_t k_block_idx = 0; k_block_idx < kNumWvStagesUB; ++ k_block_idx)
+        if constexpr (not kWvNZ)
+            notify<PIPE_MTE3, PIPE_V, kNumWvStagesUB>(kWvNZEmpty);
+        for (uint32_t k_block_idx = 0; k_block_idx < kNumWvRawStages; ++ k_block_idx)
             load_wv_raw(k_block_idx);
         for (uint32_t k_block_idx = 0; k_block_idx < (kAIVStreamsWv ? kNumWvKBlocks : 1u); ++ k_block_idx) {
+            const uint32_t raw_stage_idx = k_block_idx % kNumWvRawStages;
             const uint32_t ub_stage_idx = k_block_idx % kNumWvStagesUB, l1_stage_idx = k_block_idx % kNumL1StagesWv;
-            wait<PIPE_MTE2, PIPE_V>(kWvRawFull, ub_stage_idx);
-            wait<PIPE_MTE3, PIPE_V>(kWvNZEmpty, ub_stage_idx);
-            vf_nd_to_nz<kHalfNWv, BLOCK_K>(ub_wv_raw[ub_stage_idx].ptr(), ub_wv_nz[ub_stage_idx].ptr());
-            notify<PIPE_V, PIPE_MTE2>(kWvRawEmpty, ub_stage_idx);
-            notify<PIPE_V, PIPE_MTE3>(kWvNZFull, ub_stage_idx);
+            const auto send_wv = [&](__ubuf__ uint8_t* src) __aicore__ {
+                wait_intra_block(PIPE_MTE3, subblock_idx, kWvL1BSlotBase + l1_stage_idx);
+                asc_copy_ub2l1(l1b_wv[l1_stage_idx].template ptr<uint8_t>() + subblock_idx * kHalfNWv * FRAC_K,
+                               src, BLOCK_K / FRAC_K, kHalfNWv, kWvNZ ? 0 : 1, kHalfNWv);
+                set_intra_block(PIPE_MTE3, subblock_idx, kWvL1BSlotBase + l1_stage_idx);
+            };
+            wait<PIPE_MTE2, kWvConsumer>(kWvRawFull, raw_stage_idx);
+            if constexpr (kWvNZ) {
+                send_wv(wv_raw_ptr(raw_stage_idx));
+            } else {
+                wait<PIPE_MTE3, PIPE_V>(kWvNZEmpty, ub_stage_idx);
+                vf_nd_to_nz<kHalfNWv, BLOCK_K>(wv_raw_ptr(raw_stage_idx), ub_wv_nz[ub_stage_idx].ptr());
+            }
+            notify<kWvConsumer, PIPE_MTE2>(kWvRawEmpty, raw_stage_idx);
+            if constexpr (not kWvNZ)
+                notify<PIPE_V, PIPE_MTE3>(kWvNZFull, ub_stage_idx);
             if constexpr (kAIVStreamsWv) {
-                if (k_block_idx + kNumWvStagesUB < kNumWvKBlocks) {
-                    wait<PIPE_V, PIPE_MTE2>(kWvRawEmpty, ub_stage_idx);
-                    load_wv_raw(k_block_idx + kNumWvStagesUB);
-                } else {
+                if (k_block_idx + kNumWvRawStages < kNumWvKBlocks) {
+                    wait<kWvConsumer, PIPE_MTE2>(kWvRawEmpty, raw_stage_idx);
+                    load_wv_raw(k_block_idx + kNumWvRawStages);
+                } else if (kNumWvRawStages == kNumWvStagesUB or k_block_idx + kNumWvStagesUB >= kNumWvKBlocks) {
                     load_o_raw(k_block_idx + kNumWvStagesUB - kNumWvKBlocks);
                 }
             }
 
-            wait<PIPE_V, PIPE_MTE3>(kWvNZFull, ub_stage_idx);
-            wait_intra_block(PIPE_MTE3, subblock_idx, kWvL1BSlotBase + l1_stage_idx);
-            asc_copy_ub2l1(l1b_wv[l1_stage_idx].template ptr<uint8_t>() + subblock_idx * kHalfNWv * FRAC_K,
-                           ub_wv_nz[ub_stage_idx].ptr(), BLOCK_K / FRAC_K, kHalfNWv, 1, kHalfNWv);
-            set_intra_block(PIPE_MTE3, subblock_idx, kWvL1BSlotBase + l1_stage_idx);
-            notify<PIPE_MTE3, PIPE_V>(kWvNZEmpty, ub_stage_idx);
+            if constexpr (not kWvNZ) {
+                wait<PIPE_V, PIPE_MTE3>(kWvNZFull, ub_stage_idx);
+                send_wv(ub_wv_nz[ub_stage_idx].ptr());
+                notify<PIPE_MTE3, PIPE_V>(kWvNZEmpty, ub_stage_idx);
+            }
         }
-        wait<PIPE_V, PIPE_MTE2, kNumWvStagesUB>(kWvRawEmpty);
-        wait<PIPE_MTE3, PIPE_V, kNumWvStagesUB>(kWvNZEmpty);
+        wait<kWvConsumer, PIPE_MTE2, kNumWvRawStages>(kWvRawEmpty);
+        if constexpr (kWvNZ) {
+            // Direct MTE3 reads must finish before FIX or O reuses Wv storage.
+            notify<PIPE_MTE3, PIPE_V>(kWvNZEmpty);
+            wait<PIPE_MTE3, PIPE_V>(kWvNZEmpty);
+        } else {
+            wait<PIPE_MTE3, PIPE_V, kNumWvStagesUB>(kWvNZEmpty);
+        }
         set_intra_blocks<PIPE_V, kNumEpiStages, kWvEpilogueSlot>(subblock_idx);
 
         // Quantize Wv outputs into mid and prestage initial O weights on the last M-tile
@@ -512,6 +605,14 @@ __global__ __mix__(1, 2) void v41f_wv_o_proj_kernel(WvOProjArgs) {
                     wait_intra_block(PIPE_MTE2, subblock_idx, kOPrefetchStartSlot);
                     for (uint32_t step_idx = 0; step_idx < kNumORawStages; ++ step_idx)
                         load_o_raw(step_idx);
+                } else if constexpr (kExtraORawStages) {
+                    constexpr PipeEvent<PIPE_V, PIPE_MTE2> kWvOAliasReleased{kNumORawStages + kNumWvRawStages};
+                    static_assert(kWvOAliasReleased.base < kNumPipeEvents);
+                    notify<PIPE_V, PIPE_MTE2>(kWvOAliasReleased);
+                    wait<PIPE_V, PIPE_MTE2>(kWvOAliasReleased);
+                    load_o_raw(2);
+                    if constexpr (kExtraORawStages == 2)
+                        load_o_raw(3);
                 }
                 for (uint32_t step_idx = 0; step_idx < kNumOPrestageNZ; ++ step_idx)
                     stage_o_step(step_idx);
@@ -566,8 +667,9 @@ __global__ __mix__(1, 2) void v41f_wv_o_proj_kernel(WvOProjArgs) {
 
         if constexpr (kAIVStreamsWv)
             wait_intra_blocks<PIPE_MTE3, kNumAIVWvL1Slots, kWvL1BSlotBase>(subblock_idx);
-        wait<PIPE_V, PIPE_MTE2, kNumORawStages>(kORawEmpty);
-        wait<PIPE_MTE3, PIPE_V, kNumONZStages>(kONZEmpty);
+        wait<kOConsumer, PIPE_MTE2, kNumORawStages>(kORawEmpty);
+        if constexpr (not kONZ)
+            wait<PIPE_MTE3, PIPE_V, kNumONZStages>(kONZEmpty);
         wait_intra_blocks<PIPE_MTE3, kNumL1StagesO, kOL1BSlotBase>(subblock_idx);
         set_intra_block(PIPE_MTE3, subblock_idx, kODrainSlot);
     }

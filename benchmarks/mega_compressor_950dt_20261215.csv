@@ -1,0 +1,9 @@
+batch,case,phase,requests,tokens_per_request,cache,device,rounds,ref_commit,compressor_commit,deepinfer_shared_us,split_tasks,split_us,ref_fused_us,fused_us,ref_over_fused,split_over_fused,site_over_fused,duration_reduction_pct,deepinfer_site_us,site_tasks,site_file
+g2,cmp96_1_288,decode,96,1,FP4,4,20,519a645,ff74edc,,35,104.5865,26.5905,18.374,1.447,5.692,2.080,30.90,38.217,6,kernel_details_linear_split-D1.xlsx
+g2,cmp96_1_528,decode,96,1,FP8,4,20,519a645,ff74edc,,25,82.240,23.4535,18.043,1.300,4.558,2.118,23.07,38.217,6,kernel_details_linear_split-D1.xlsx
+g1,cmp96_1_288,decode,96,1,FP4,4,20,519a645,ff74edc,,35,104.0135,26.8045,18.1665,1.475,5.726,2.104,32.23,38.217,6,kernel_details_linear_split-D1.xlsx
+g1,cmp96_1_528,decode,96,1,FP8,4,20,519a645,ff74edc,,25,81.3575,23.3325,18.0465,1.293,4.508,2.118,22.66,38.217,6,kernel_details_linear_split-D1.xlsx
+g1,cmp16_6_288,decode,16,6,FP4,4,20,519a645,ff74edc,,35,104.9055,19.915,19.946,0.998,5.259,1.916,-0.16,38.217,6,kernel_details_linear_split-D1.xlsx
+g1,cmp16_6_528,decode,16,6,FP8,4,20,519a645,ff74edc,,25,81.0265,18.898,18.786,1.006,4.313,2.034,0.59,38.217,6,kernel_details_linear_split-D1.xlsx
+g1,cmp1_4096_288,prefill,1,4096,FP4,4,20,519a645,ff74edc,,31,266.3615,120.447,120.7525,0.997,2.206,1.278,-0.25,154.266,6,onelinear_split_kernel_details.csv
+g1,cmp1_4096_528,prefill,1,4096,FP8,4,20,519a645,ff74edc,,21,208.855,118.602,118.741,0.999,1.759,1.299,-0.12,154.266,6,onelinear_split_kernel_details.csv

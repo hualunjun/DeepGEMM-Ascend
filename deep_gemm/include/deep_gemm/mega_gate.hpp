@@ -21,18 +21,22 @@ constexpr PipeEvent<PIPE_MTE3, PIPE_MTE2> kScoresEmpty{7};
 
 // AIC publishes complete GEMM waves; both AIVs reduce and route their token ranges.
 template <uint32_t SHAPE_N, uint32_t SHAPE_K,
-          uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
+          uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t kBlockK,
           uint32_t MAD_M, uint32_t MAD_N, uint32_t MAD_K,
-          uint32_t kNumL1Stages, uint32_t kNumL0Stages, uint32_t kNumAICores,
+          uint32_t kL1Stages, uint32_t kNumL0Stages, uint32_t kNumAICores,
           asc_load_l2_cache_mode kL2CtrlA, asc_load_l2_cache_mode kL2CtrlB,
           uint32_t kNumTopk, uint32_t kNumSharedExperts, uint32_t kNumCachedDuplicates,
           bool kHasBias, bool kHasImageBias, bool kHasMask, bool kHasFixedRouting,
           bool kHasPhysicalMap, bool kHasUnmappedOutput, bool kHasRandomRouting,
-          uint32_t kNumRows, uint32_t kNumKSplits, bool kPipeline>
-__global__ __mix__(1, 2) void mega_gate_impl(layout::KernelArgs<bfloat16_t>) {
-    asc_init();
-
-    const auto& kernel_args = get_replicated_args<layout::KernelArgs<bfloat16_t>>();
+          uint32_t kNumRows, uint32_t kNumKSplits, bool kPipeline,
+          uint32_t kWaveFlag = 0>
+__aicore__ __forceinline__ void run_mega_gate(const layout::KernelArgs<bfloat16_t>& kernel_args) {
+    // A single-wave Gate can preload the entire split of W into one L1B
+    // tile. Only the activation transfer remains after the producer handoff.
+    constexpr bool kFullSplit = kWaveFlag != 0 and not kPipeline and SHAPE_K % MAD_K == 0 and
+        uint64_t(BLOCK_M + BLOCK_N) * SHAPE_K * sizeof(bfloat16_t) <= L1SizeBytes;
+    constexpr uint32_t BLOCK_K = kFullSplit ? SHAPE_K : kBlockK;
+    constexpr uint32_t kNumL1Stages = kFullSplit ? 1 : kL1Stages;
     const auto& gm_a = kernel_args.gm_a;
     const auto& gm_b = kernel_args.gm_b;
     const auto& gm_d = kernel_args.gm_d;
@@ -59,13 +63,37 @@ __global__ __mix__(1, 2) void mega_gate_impl(layout::KernelArgs<bfloat16_t>) {
             kHasPhysicalMap, kHasUnmappedOutput, kHasRandomRouting, asc_get_vf_len(), kNumTopk};
         static_assert(ub_layout.num_bytes <= UBSizeBytes);
         // Single-wave staging overlaps FIX to UB with the paired AIV stores to GM.
-        constexpr bool kUseFixStaging = layout::use_fix_staging(BLOCK_M, BLOCK_N, MAD_M, MAD_N, ub_layout.num_bytes, kPipeline);
+        constexpr bool kUseFixStaging = kWaveFlag == 0 and layout::use_fix_staging(BLOCK_M, BLOCK_N, MAD_M, MAD_N, ub_layout.num_bytes, kPipeline);
         constexpr uint64_t kFixStageOffset = layout::fix_staging_offset(ub_layout.num_bytes);
         constexpr uint64_t kFixStageBufferBytes = layout::fix_staging_buffer_bytes(MAD_N);
         static_assert(not kUseFixStaging or kFixStageOffset + 2 * kFixStageBufferBytes <= UBSizeBytes);
         static_assert(l1b.offset(kNumL1Stages) <= L1SizeBytes);
         static_assert(l0a.offset(kNumL0Stages) <= L0ASizeBytes and l0b.offset(kNumL0Stages) <= L0BSizeBytes);
         static_assert(l0c.offset(kNumL0CStages) <= L0CSizeBytes);
+
+        constexpr uint32_t kNumKTiles = ceil_div(SHAPE_K, BLOCK_K);
+        constexpr uint32_t kPrefetchB = kNumL1Stages < kNumKTiles ? kNumL1Stages : kNumKTiles;
+        if constexpr (kWaveFlag != 0) {
+            // First-wave weights are independent of normalized Y. Fill the resident
+            // L1B slots while the mHC vectors finish their RMSNorm stores.
+            if (block_idx < scheduler.num_tasks) {
+                uint32_t m_block_idx, n_block_idx, split;
+                scheduler.get_task(block_idx, m_block_idx, n_block_idx, split);
+                const uint32_t n = n_block_idx * BLOCK_N;
+                const auto b = gm_b.batch(split).index(n, 0);
+                for (uint32_t stage = 0; stage < kPrefetchB; ++stage) {
+                    const uint32_t k = stage * BLOCK_K;
+                    copy_gm_to_l1(l1b[stage], b.index(0, k), min(SHAPE_N - n, BLOCK_N),
+                                  min(SHAPE_K - k, BLOCK_K), kL2CtrlB);
+                }
+            }
+            // Each token is normalized across several AIVs. Join all 32 cube
+            // producers before MTE2 starts reading Y from the shared L2.
+            wait_intra_block(PIPE_MTE2, 0, kWaveFlag - 1);
+            wait_intra_block(PIPE_MTE2, 1, kWaveFlag - 1);
+            asc_sync_inter_arrive(PIPE_MTE2, 3);
+            asc_sync_inter_wait(PIPE_MTE2, 3);
+        }
 
         notify<PIPE_MTE1, PIPE_MTE2, kNumL1Stages>(kL1Empty);
         notify<PIPE_M, PIPE_MTE1, kNumL0Stages>(kL0Empty);
@@ -90,7 +118,8 @@ __global__ __mix__(1, 2) void mega_gate_impl(layout::KernelArgs<bfloat16_t>) {
                     const uint32_t actual_k = min(SHAPE_K - k_idx, BLOCK_K);
                     wait<PIPE_MTE1, PIPE_MTE2>(kL1Empty, l1_stage_idx);
                     copy_gm_to_l1(l1a[l1_stage_idx], a.index(0, k_idx), actual_m, actual_k, kL2CtrlA);
-                    copy_gm_to_l1(l1b[l1_stage_idx], b.index(0, k_idx), actual_n, actual_k, kL2CtrlB);
+                    if (kWaveFlag == 0 or wave_idx != 0 or k_idx >= kPrefetchB * BLOCK_K)
+                        copy_gm_to_l1(l1b[l1_stage_idx], b.index(0, k_idx), actual_n, actual_k, kL2CtrlB);
                     notify<PIPE_MTE2, PIPE_MTE1>(kL1Full, l1_stage_idx);
                     wait<PIPE_MTE2, PIPE_MTE1>(kL1Full, l1_stage_idx);
 
@@ -157,9 +186,13 @@ __global__ __mix__(1, 2) void mega_gate_impl(layout::KernelArgs<bfloat16_t>) {
                 wait_intra_block(PIPE_FIX, 1, layout::kStoreDoneFlag);
             }
             // Idle cores join the final wave; FIX completion precedes AIV reads.
-            const uint32_t stage_idx = wave_idx % 2;
-            wait_intra_block(PIPE_FIX, 0, stage_idx);
-            wait_intra_block(PIPE_FIX, 1, stage_idx);
+            const uint32_t stage_idx = kWaveFlag + wave_idx % 2;
+            // The fused kernel has fresh scratch and direct FIX stores. The
+            // first use of each parity can publish while the AIVs finish Mix.
+            if (kWaveFlag == 0 or wave_idx >= 2) {
+                wait_intra_block(PIPE_FIX, 0, stage_idx);
+                wait_intra_block(PIPE_FIX, 1, stage_idx);
+            }
             asc_sync_inter_arrive(PIPE_FIX, stage_idx);
             asc_sync_inter_wait(PIPE_FIX, stage_idx);
             set_intra_block(PIPE_FIX, 0, stage_idx);
@@ -181,12 +214,13 @@ __global__ __mix__(1, 2) void mega_gate_impl(layout::KernelArgs<bfloat16_t>) {
         const auto ub_counts = reinterpret_cast<__ubuf__ int32_t*>(ub_layout.counts);
         const auto ub_bias = reinterpret_cast<__ubuf__ float*>(ub_layout.bias);
         const auto ub_args = reinterpret_cast<__ubuf__ layout::GateArgs*>(ub_layout.args);
-        constexpr bool kUseFixStaging = layout::use_fix_staging(BLOCK_M, BLOCK_N, MAD_M, MAD_N, ub_layout.num_bytes, kPipeline);
+        constexpr bool kUseFixStaging = kWaveFlag == 0 and layout::use_fix_staging(BLOCK_M, BLOCK_N, MAD_M, MAD_N, ub_layout.num_bytes, kPipeline);
         constexpr uint64_t kFixStageOffset = layout::fix_staging_offset(ub_layout.num_bytes);
         constexpr uint64_t kFixStageBufferBytes = layout::fix_staging_buffer_bytes(MAD_N);
 
         const uint32_t aiv_id = asc_get_sub_block_id();
-        set_intra_blocks<PIPE_V, 2>(aiv_id);
+        if constexpr (kWaveFlag == 0)
+            set_intra_blocks<PIPE_V, 2>(aiv_id);
         const uint32_t aiv_idx = block_idx * 2 + aiv_id;
         // Single-wave, single-row routing leaves the remaining AIVs idle.
         if (kPipeline or kNumRows >= 2 or aiv_idx < shape_m) {
@@ -273,7 +307,7 @@ __global__ __mix__(1, 2) void mega_gate_impl(layout::KernelArgs<bfloat16_t>) {
                     copy_gm_to_ub(ub_flags + 3 * ub_layout.flag_stride,
                                   reinterpret_cast<__gm__ uint8_t*>(args.image_token_mask + token_idx), 1, num_rows, num_rows);
                 if (token_idx == begin_token_idx + aiv_idx * num_local_tokens)
-                    wait_intra_block(PIPE_MTE2, aiv_id, wave_idx % 2);
+                    wait_intra_block(PIPE_MTE2, aiv_id, kWaveFlag + wave_idx % 2);
                 copy_gm_to_ub(scores, gm_d.index(token_idx, 0).ptr(), num_rows * kNumKSplits, SHAPE_N * sizeof(float),
                               ub_layout.stride * sizeof(float), ub_layout.stride * sizeof(float));
                 if constexpr (ub_layout.num_row_list_bytes == 0 and (kHasMask or kHasRandomRouting or kHasFixedRouting or kHasImageBias)) {
@@ -424,10 +458,31 @@ __global__ __mix__(1, 2) void mega_gate_impl(layout::KernelArgs<bfloat16_t>) {
                 wait<PIPE_MTE3, PIPE_MTE2>(kScoresEmpty);
             }
             if (begin_token_idx + aiv_idx * num_local_tokens >= local_end_token_idx)
-                wait_intra_block(PIPE_MTE2, aiv_id, wave_idx % 2);
-            set_intra_block(PIPE_V, aiv_id, wave_idx % 2);
+                wait_intra_block(PIPE_MTE2, aiv_id, kWaveFlag + wave_idx % 2);
+            if (kWaveFlag == 0 or wave_idx + 2 < num_waves)
+                set_intra_block(PIPE_V, aiv_id, kWaveFlag + wave_idx % 2);
         }
     }
+}
+
+template <uint32_t SHAPE_N, uint32_t SHAPE_K,
+          uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
+          uint32_t MAD_M, uint32_t MAD_N, uint32_t MAD_K,
+          uint32_t kNumL1Stages, uint32_t kNumL0Stages, uint32_t kNumAICores,
+          asc_load_l2_cache_mode kL2CtrlA, asc_load_l2_cache_mode kL2CtrlB,
+          uint32_t kNumTopk, uint32_t kNumSharedExperts, uint32_t kNumCachedDuplicates,
+          bool kHasBias, bool kHasImageBias, bool kHasMask, bool kHasFixedRouting,
+          bool kHasPhysicalMap, bool kHasUnmappedOutput, bool kHasRandomRouting,
+          uint32_t kNumRows, uint32_t kNumKSplits, bool kPipeline>
+__global__ __mix__(1, 2) void mega_gate_impl(layout::KernelArgs<bfloat16_t>) {
+    asc_init();
+    run_mega_gate<
+        SHAPE_N, SHAPE_K, BLOCK_M, BLOCK_N, BLOCK_K,
+        MAD_M, MAD_N, MAD_K, kNumL1Stages, kNumL0Stages,
+        kNumAICores, kL2CtrlA, kL2CtrlB, kNumTopk, kNumSharedExperts,
+        kNumCachedDuplicates, kHasBias, kHasImageBias, kHasMask, kHasFixedRouting,
+        kHasPhysicalMap, kHasUnmappedOutput, kHasRandomRouting, kNumRows, kNumKSplits,
+        kPipeline>(get_replicated_args<layout::KernelArgs<bfloat16_t>>());
 }
 
 } // namespace deep_gemm::mega_gate

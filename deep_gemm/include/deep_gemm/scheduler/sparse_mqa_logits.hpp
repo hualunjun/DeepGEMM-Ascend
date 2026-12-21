@@ -10,15 +10,17 @@ struct SparseMQALogitsTask {
     uint32_t kv_split_begin, kv_split_end;
 };
 
-template <uint32_t kSparseBlockKV>
+template <uint32_t kSparseBlockKV, bool kWholeQBlock = false>
 struct SparseMQALogitsScheduler {
     __aicore__ SparseMQALogitsScheduler(
         uint32_t core_idx, __gm__ layout::sparse_mqa_logits::QBlockHeader* q_block_headers,
-        __gm__ layout::sparse_mqa_logits::ScheduleBoundary* schedule
+        __gm__ layout::sparse_mqa_logits::ScheduleBoundary* schedule, uint32_t num_q_tokens = 0
     ):
         q_block_headers(q_block_headers),
-        next_query_idx(schedule[core_idx].query_begin), next_kv_split_idx(schedule[core_idx].kv_split_begin),
-        end_query_idx(schedule[core_idx + 1].query_begin), end_kv_split_idx(schedule[core_idx + 1].kv_split_begin) {}
+        next_query_idx(kWholeQBlock ? core_idx * layout::sparse_mqa_logits::kBlockQ : schedule[core_idx].query_begin),
+        next_kv_split_idx(kWholeQBlock ? 0 : schedule[core_idx].kv_split_begin),
+        end_query_idx(kWholeQBlock ? num_q_tokens : schedule[core_idx + 1].query_begin),
+        end_kv_split_idx(kWholeQBlock ? 0 : schedule[core_idx + 1].kv_split_begin) {}
 
     __aicore__ bool peek(SparseMQALogitsTask& task) const {
         if (next_query_idx > end_query_idx ||
@@ -34,7 +36,10 @@ struct SparseMQALogitsScheduler {
     __aicore__ bool next(SparseMQALogitsTask& task) {
         if (!peek(task))
             return false;
-        next_query_idx += task.num_q_block_queries;
+        if constexpr (kWholeQBlock)
+            next_query_idx += get_block_num() * layout::sparse_mqa_logits::kBlockQ;
+        else
+            next_query_idx += task.num_q_block_queries;
         next_kv_split_idx = 0;
         return true;
     }

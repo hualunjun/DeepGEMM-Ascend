@@ -89,6 +89,9 @@ inline void init_jit(const std::string& version, const std::string& library_root
         jit_runtime->default_compiler_options.extra_bisheng_flags.emplace_back(
             "--cce-disable-vf-stack-reserved-ubuf");
         jit_runtime->default_compiler_options.extra_bisheng_flags.emplace_back("-std=c++20");
+        // Bisheng's device frontend cannot parse the C++20 constrained std::pair
+        // overloads in the GCC 12 headers shipped with this CANN toolchain.
+        jit_runtime->default_compiler_options.extra_bisheng_flags.emplace_back("-U__cpp_concepts");
         if (deep_jit::get_env<bool>("DG_JIT_WITH_LINEINFO"))
             jit_runtime->default_compiler_options.debug_info = true;
         return jit_runtime;
@@ -98,15 +101,15 @@ inline void init_jit(const std::string& version, const std::string& library_root
 aclrtStream get_current_npu_stream();
 
 // Replicate compact kernel arguments across kNumArgCopies x kArgCopyStrideBytes slices to avoid 96-core cold-L2 contention.
-template <typename KernelPtr, typename Args>
+template <uint32_t stride = kArgCopyStrideBytes, typename KernelPtr, typename Args>
 inline void launch_replicated(const KernelPtr& kernel,
                               const deep_jit::ascend::LaunchOptions& options, const Args& args) {
-    static_assert(std::is_trivially_copyable_v<Args> and sizeof(Args) <= kArgCopyStrideBytes and
-                  alignof(Args) <= kArgCopyStrideBytes);
-    struct alignas(kArgCopyStrideBytes) Slot { uint8_t bytes[kArgCopyStrideBytes]; };
+    static_assert(std::is_trivially_copyable_v<Args> and sizeof(Args) <= stride and
+                  alignof(Args) <= stride);
+    struct alignas(stride) Slot { uint8_t bytes[stride]; };
     Slot slot{};
     std::memcpy(slot.bytes, &args, sizeof(args));
-    std::array<Slot, kNumArgCopies> replicated;
+    std::array<Slot, kNumArgCopies * kArgCopyStrideBytes / stride> replicated;
     replicated.fill(slot);
     jit->launch(kernel, options, replicated);
 }

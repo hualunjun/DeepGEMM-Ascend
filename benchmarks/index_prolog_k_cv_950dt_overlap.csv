@@ -1,0 +1,5 @@
+run,mad_instructions,mad_us,vector_us,mad_vector_overlap_us,mad_hidden_by_vector_pct,mad_hidden_by_vector_or_input_dma_us,fix_instructions
+sim-baseline96,4,0.31758,2.01212,0,0.0,0,1
+sim-optimized96,8,0.63515,0.48,0.2103,33.11,0.34121,2
+sim-baseline4096,32,2.54061,17.46727,0,0.0,0,8
+sim-optimized4096,16,1.73091,6.34606,0.96667,55.85,1.70424,8

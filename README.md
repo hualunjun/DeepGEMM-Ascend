@@ -51,6 +51,10 @@ pip install . --no-build-isolation
 
 ## Interfaces
 
+### M2 MegaMoE
+
+[M2 MegaMoE 中文接入指南](docs/m2_mega_moe_接入指南.md) 覆盖 EP8 初始化、权重转换、整层调用、通过 `low_latency` 切换模板，以及按 CANN 投影版门限复测精度的方法和结果。
+
 ### Kernel Interface
 
 Please refer to [DeepGEMM's interfaces](https://github.com/deepseek-ai/DeepGEMM#interfaces) for the kernel APIs.
@@ -66,6 +70,27 @@ The `bf16_gemm_nn` and `fp8_fp4_gemm_nn` interfaces take `A[M, K]` and `B[K, N]`
 ```python
 deep_gemm.bf16_gemm_nn(a, b, c=bias, d=d)
 ```
+
+### Shifted mHC with expert routing
+
+`mega_mhc_gate` runs shifted mHC and routes its RMS-normalized BF16 activation in one Ascend kernel. Pass the same input tensors, scalar parameters and preallocated mHC outputs as for `mega_mhc`. The return value contains the int64 expert IDs and FP32 routing weights. Supply `out=(ids, weights)` to reuse existing routing buffers.
+
+```python
+ids, weights = deep_gemm.mega_mhc_gate(
+    **mhc_inputs, **mhc_outputs,
+    gate_weight=router_weight, num_topk=6,
+    bias=router_bias, routed_scaling_factor=1.5,
+)
+```
+
+On an Ascend 950DT, the default benchmark uses the hardware profiler to report MegaMHC, MegaGate and fused kernel durations. It checks the outputs against consecutive `mega_mhc` and `bf16_mega_gate` calls. The speedup is the sum of the two original kernel durations divided by the fused kernel duration.
+
+```bash
+PYTHONPATH=. python3 tests/test_mega_mhc_gate.py --tokens 80 --experts 128 --topk 3 --mode both --rounds 4 --repetitions 25
+PYTHONPATH=. python3 tests/test_mega_mhc_gate.py --tokens 96 --rounds 4 --repetitions 25
+```
+
+Use `--execution graph` to measure graph replay or `--execution eager` to include host dispatch.
 
 ### Utilities
 
@@ -150,6 +175,18 @@ Grouped GEMM for DeepSeek MoE experts (FP8×FP4, BF16 output). `#Groups` is the 
 | 8 | 4096 | 4096 | 4096 | 1356.5 | 861 | 180 |
 | 8 | 4096 | 4096 | 2048 | 681.0 | 858 | 179 |
 
+### Index_prolog
+
+[`deep_gemm.index_prolog`](docs/index_prolog/README.md) projects and quantizes the indexer queries, scales their head weights and updates the paged index-K cache in one mixed kernel. The query and compressed key counts can differ.
+
+[`deep_gemm.index_qw_sparse_mqa_topk`](docs/index_qw_sparse_mqa_topk/README.md) combines Q/W projection with non-paged MXFP4 sparse MQA and token selection on dav-3510. It consumes prepared sparse metadata and returns compact TopK positions.
+
+[`deep_gemm.index_prolog_paged_mqa_logits_topk`](docs/index_prolog_paged_mqa_logits_topk/README.md) selects sorted logical positions directly from the updated paged K cache. It supports 64- and 128-token logical pages and optional candidate block output in a single mixed kernel.
+
+[`deep_gemm.index_prolog_mqa_logits_topk`](docs/index_prolog_mqa_logits_topk/README.md) fuses Index_prolog and dense MQA TopK. It scores the updated single-page K cache or an independent nonpaged KV history and returns indices relative to each query's start.
+
+[`deep_gemm.index_qw_paged_sparse_mqa_topk`](docs/index_qw_paged_sparse_mqa_topk/README.md) projects Q/W and selects compact MXFP4 positions from paged KV in one launch. It shares FIRST/REUSE snapshots with the existing paged sparse MQA APIs.
+
 ### MQA Logits
 
 MQA scoring for the DeepSeek Lightning Indexer. The kernel is FIX-pipe bound rather than compute bound, saturating the FIX pipe at 99% utilization.
@@ -175,6 +212,84 @@ Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked 
 | 384 | 5120 | 2304 | 16384 | 9768.6 | 831.0 | 325.0 | 135.2 |
 | 384 | 7168 | 3072 | 4096 | 4600.7 | 823.4 | 531.3 | 100.6 |
 | 384 | 7168 | 3072 | 16384 | 17904.2 | 846.3 | 269.3 | 103.3 |
+
+#### Regular EP8 W4A4 and W4A8 from BF16 inputs
+
+Use one local W8A8 shared expert and two routed layers of the same type.
+This example has no projections. `raw` contains two sharded FP4 weight/scale
+pairs and `shared` contains two local FP8 weight/scale pairs. Initialize HCCL
+and set the local NPU first. Prepare these weights and the buffer once per layout.
+
+```python
+import torch
+import deep_gemm as dg
+
+mma = "fp4xfp4+fp4xfp4"  # W4A4. Set "fp8xfp4+fp8xfp4" for W4A8.
+routed = dg.transform_weights_for_mega_moe(*raw, mma_type=mma)
+local = dg.transform_weights_for_mega_moe(*shared, mma_type=mma)
+buf = dg.SymmBuffer(torch.distributed.group.WORLD, 512, 32768, 12, 1536, 1536,
+                    num_shared_experts=1, mma_type=mma, shared_w8a8=mma == "fp4xfp4+fp4xfp4")
+
+# Run these steps on the same stream for each batch, optionally in an NPU graph.
+m = x.shape[0]
+use_ll = (m <= 1024) if mma == "fp4xfp4+fp4xfp4" else (m < 640)
+y = torch.empty_like(x)
+buf.prepare_w4_inputs(x, topk_idx, topk_weights)
+dg.fp8_fp4_mega_moe(y, *routed, buf, *local, activation="situglu",
+                    situglu_betas=(10., 10.), low_latency=use_ll)
+```
+
+Pass BF16 `x[M, 1536]`, int64 expert IDs and FP32 probabilities of shape
+`[M, 12]` on the buffer device. The shared output is added with unit weight.
+Use the same template across ranks. With unequal local M, choose a common
+`low_latency` value before calling the layer. Leaving the flag unset
+selects throughput for this capacity. Call `buf.destroy()` after all ranks finish
+using it.
+
+The example uses an empirical policy for equal batches on 950DT with this
+shape. W4A4 favored low latency through 1024 tokens per rank. For W4A8,
+the two templates differed by less than 2% in median latency at 512, 544,
+576 and 608 tokens. Low latency had the lower P95 across those sizes.
+At 640 through 1024, throughput had the lower median on every sampled route.
+For tail-sensitive workloads, compare both templates with your actual routes.
+
+For contiguous plain tensors and M up to 1024, the helper fuses route copies
+and MX quantization on this EP8 shape. W4A4 prepares packed E2M1 with scale
+algorithm 0 and a separate E4M3 input with algorithm 1. W4A8 reuses E4M3
+for all experts. Larger batches, strided views, int32 IDs or BF16 probabilities
+use CANN quantization and separate copies. Existing prequantized calls still work.
+See [the EP8 test](tests/test_regular_w4_ep8.py) for a runnable example.
+
+#### M2 projected MegaMoE activations
+
+Create the projected buffer with `m2_projected=True`. It defaults to SiTUGLU.
+Select `activation="swiglu"` on the buffer or on an individual `m2_mega_moe` call
+to compute `silu(gate) * up` for the routed and shared experts. Both activations
+use the same packed weights and workspace. For SiTUGLU,
+pass `situglu_betas=(gate_beta, up_beta)` to set the two positive, finite FP32 bounds
+for both routed and shared experts. The default is `(10.0, 10.0)`.
+Each branch uses `beta * tanh(x / beta)`. The gate branch also multiplies
+by `sigmoid(gate)` before the two branches are multiplied together.
+
+```python
+y = deep_gemm.m2_mega_moe(
+    x, topk_ids, gates, down_projection, up_projection,
+    l1_weights, l2_weights, shared_l1_weights, shared_l2_weights, sym_buffer,
+    situglu_betas=(7.0, 5.0), fused_input_prepare=True,
+)
+```
+
+Use the same activation and beta pair on all EP ranks. Recapture the NPU graph after changing either setting.
+Projected M2 decode computes SiTUGLU directly for all supported beta pairs.
+The split high-throughput epilogue uses a lookup table when both values are 10.
+Custom pairs use direct computation with a correction for FP32 division rounding.
+
+To check a custom pair against the per-expert reference on EP8, run
+
+```bash
+torchrun --standalone --nproc-per-node=8 tests/test_m2_projected_moe.py \
+    --task precision --bf16-up --fused-inputs --betas 7 5 --sizes 1 64 512 4096 4097
+```
 
 ### HC Prenorm GEMM
 

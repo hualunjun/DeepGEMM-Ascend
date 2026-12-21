@@ -1,0 +1,108 @@
+{
+  "commit": "ccdd30eeaf6c2710f563d24ca16022d0fff5d236",
+  "frozen": "37a275f",
+  "device": "Ascend950DT_9582",
+  "physical_card": 5,
+  "tests": {
+    "public_api_pytest_passed": 39,
+    "local_cpu_reference_passed": 18
+  },
+  "loaded_elf_sha256": {
+    "fp4_b96": "df7c96fd968967207c5b692bf99a34cc52f85ec158318a6bd7d903e4dc3c5959",
+    "fp4_generic": "40467c1c270ec0c75bcb8a07722a305c1345feacdd666bdfde4dd80d0f59b729",
+    "fp8_generic": "06e8c76a019d1ee0b162e529306e32f8d1e4e417a8f0511b1ae3ef77f1b602ff"
+  },
+  "case_seed": 4101,
+  "cases": [
+    {
+      "B": 96,
+      "S": 1,
+      "record_bytes": 288,
+      "norm_elements": 49152,
+      "fused_vs_decomposed_norm_different": 0,
+      "fused_vs_decomposed_norm_max_abs": 0.0,
+      "fused_pre_rope_norm_sha256": "ee9c8fa8c56a64d1d8cd3502b632352142ec9af9f043970a452fc7246132b16a",
+      "fused_ring_sha256": "3028e5f4c030825d33a556cdcdf48ed0ae607cd7b840f227047d8b8c475dd4ff",
+      "fused_physical_cache_sha256": "5a0b6b73103dd9ad995d0e7155e9dbc2d1ea6ace6d6ef72f367b9a45dabcf40a",
+      "matched_frozen_all_three": true,
+      "oracle": "independent_cpu_fp32_decomposed",
+      "ring_equals_independent_cpu": true,
+      "full_cache_equals_reference_encoding_of_returned_norm": true
+    },
+    {
+      "B": 96,
+      "S": 1,
+      "record_bytes": 528,
+      "norm_elements": 49152,
+      "fused_vs_decomposed_norm_different": 0,
+      "fused_vs_decomposed_norm_max_abs": 0.0,
+      "fused_pre_rope_norm_sha256": "ee9c8fa8c56a64d1d8cd3502b632352142ec9af9f043970a452fc7246132b16a",
+      "fused_ring_sha256": "3028e5f4c030825d33a556cdcdf48ed0ae607cd7b840f227047d8b8c475dd4ff",
+      "fused_physical_cache_sha256": "d15823dbb2b50d6001dcff96c65240d8bd06cf9f0f2b66091df0d658cd7df7eb",
+      "matched_frozen_all_three": true,
+      "oracle": "independent_cpu_fp32_decomposed",
+      "ring_equals_independent_cpu": true,
+      "full_cache_equals_reference_encoding_of_returned_norm": true
+    },
+    {
+      "B": 16,
+      "S": 6,
+      "record_bytes": 288,
+      "norm_elements": 49152,
+      "fused_vs_decomposed_norm_different": 0,
+      "fused_vs_decomposed_norm_max_abs": 0.0,
+      "fused_pre_rope_norm_sha256": "8fb2a6093ef88c46b9b36e92655ce90bbd1a9da1bd42806ed37dea08a60cb16d",
+      "fused_ring_sha256": "beef46bc7564568e8df184101c6b21645ab7ef552ce2e68a20204999c2a6a6f9",
+      "fused_physical_cache_sha256": "edbfc05d1c7370657e59dc852590eeea86210c70a68665f8c2ec2ec3ce7384f7",
+      "matched_frozen_all_three": true,
+      "oracle": "independent_cpu_fp32_decomposed",
+      "ring_equals_independent_cpu": true,
+      "full_cache_equals_reference_encoding_of_returned_norm": true
+    },
+    {
+      "B": 16,
+      "S": 6,
+      "record_bytes": 528,
+      "norm_elements": 49152,
+      "fused_vs_decomposed_norm_different": 0,
+      "fused_vs_decomposed_norm_max_abs": 0.0,
+      "fused_pre_rope_norm_sha256": "8fb2a6093ef88c46b9b36e92655ce90bbd1a9da1bd42806ed37dea08a60cb16d",
+      "fused_ring_sha256": "beef46bc7564568e8df184101c6b21645ab7ef552ce2e68a20204999c2a6a6f9",
+      "fused_physical_cache_sha256": "06cf0e47d6fb170e0b5c58e57ac30042680d6a9039e9e4a72f2d3795d7cd29dd",
+      "matched_frozen_all_three": true,
+      "oracle": "independent_cpu_fp32_decomposed",
+      "ring_equals_independent_cpu": true,
+      "full_cache_equals_reference_encoding_of_returned_norm": true
+    },
+    {
+      "B": 1,
+      "S": 4096,
+      "record_bytes": 288,
+      "norm_elements": 1048576,
+      "fused_vs_decomposed_norm_different": 39,
+      "fused_vs_decomposed_norm_max_abs": 0.015625,
+      "fused_pre_rope_norm_sha256": "1c3299f7ccbd26b5da5525348e726e8bd39ad73f825acfe30bbb6c9192005c1c",
+      "fused_ring_sha256": "f42ec7bbb40ccb1e9f605dec889a8cf382a49805671d00e9bceba79cdb0d21fe",
+      "fused_physical_cache_sha256": "2eff4af5d9f9c0a6aa345e30130e82e49d294d73c3fe2d166c929d6be2ac3cda",
+      "matched_frozen_all_three": true,
+      "oracle": "independent_cpu_fp32_decomposed",
+      "ring_equals_independent_cpu": true,
+      "full_cache_equals_reference_encoding_of_returned_norm": true
+    },
+    {
+      "B": 1,
+      "S": 4096,
+      "record_bytes": 528,
+      "norm_elements": 1048576,
+      "fused_vs_decomposed_norm_different": 39,
+      "fused_vs_decomposed_norm_max_abs": 0.015625,
+      "fused_pre_rope_norm_sha256": "1c3299f7ccbd26b5da5525348e726e8bd39ad73f825acfe30bbb6c9192005c1c",
+      "fused_ring_sha256": "f42ec7bbb40ccb1e9f605dec889a8cf382a49805671d00e9bceba79cdb0d21fe",
+      "fused_physical_cache_sha256": "2ed714a7dc0c355bd2c9c1e3cb191f74094013faaa6d3f8cc4dd8d093566da6a",
+      "matched_frozen_all_three": true,
+      "oracle": "independent_cpu_fp32_decomposed",
+      "ring_equals_independent_cpu": true,
+      "full_cache_equals_reference_encoding_of_returned_norm": true
+    }
+  ]
+}

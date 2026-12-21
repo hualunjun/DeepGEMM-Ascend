@@ -1,0 +1,17 @@
+phase,t,w_width,stage,kernel,calls,median_us
+decode,96,1056,w_projection,bf16_gemm_impl,3,14.633
+decode,96,1056,w_slice,aclnnInplaceCopy_SliceAiCore_Slice,3,2.005
+decode,96,1056,w_cast_bf16,aclnnInplaceCopy_CastAiCore_Cast,3,1.462
+decode,96,1056,joint_qb,fp8_gemm_impl,3,22.358
+decode,96,1056,index_q_rope_fp4,_fused_norm_rope_cast_store_kvcache_kernel,3,7.23
+decode,96,32,w_projection,bf16_gemm_impl,5,5.161
+decode,96,32,joint_qb,fp8_gemm_impl,5,22.054
+decode,96,32,index_q_rope_fp4,_fused_norm_rope_cast_store_kvcache_kernel,5,6.258
+prefill,4096,1056,w_projection,bf16_gemm_impl,3,109.585
+prefill,4096,1056,w_slice,aclnnInplaceCopy_SliceAiCore_Slice,3,4.841
+prefill,4096,1056,w_cast_bf16,aclnnInplaceCopy_CastAiCore_Cast,3,3.951
+prefill,4096,1056,joint_qb,fp8_gemm_impl,3,451.552
+prefill,4096,1056,index_q_rope_fp4,_fused_norm_rope_cast_store_kvcache_kernel,3,41.999
+prefill,1,32,w_projection,bf16_gemm_impl,5,4.029
+prefill,1,32,joint_qb,fp8_gemm_impl,5,17.677
+prefill,1,32,index_q_rope_fp4,_fused_norm_rope_cast_store_kvcache_kernel,5,7.852

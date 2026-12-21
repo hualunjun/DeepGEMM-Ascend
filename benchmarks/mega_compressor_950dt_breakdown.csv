@@ -1,0 +1,280 @@
+﻿scope,implementation,shape,record_bytes,operation,samples,median_us,measurement
+graph,dsl-chain,b16s6,288,whole_graph,11,68.43967735767365,μs per call; NPU events
+graph,dsl-chain,b16s6,528,whole_graph,11,48.231467604637146,μs per call; NPU events
+graph,dsl-chain,b1s4096,288,whole_graph,11,222.92152047157288,μs per call; NPU events
+graph,dsl-chain,b1s4096,528,whole_graph,11,166.70949757099152,μs per call; NPU events
+graph,dsl-chain,b96s1,288,whole_graph,11,412.43502497673035,μs per call; NPU events
+graph,dsl-chain,b96s1,528,whole_graph,11,390.577107667923,μs per call; NPU events
+graph,dsl-core,b16s6,,whole_graph,11,20.239368081092834,μs per call; NPU events
+graph,dsl-core,b1s4096,,whole_graph,11,120.19775807857513,μs per call; NPU events
+graph,dsl-core,b96s1,,whole_graph,11,351.20123624801636,μs per call; NPU events
+graph,optimized,b16s6,288,whole_graph,11,32.94816613197327,μs per call; NPU events
+graph,optimized,b16s6,528,whole_graph,11,25.933336466550827,μs per call; NPU events
+graph,optimized,b1s4096,288,whole_graph,11,122.89202958345413,μs per call; NPU events
+graph,optimized,b1s4096,528,whole_graph,11,122.46794998645782,μs per call; NPU events
+graph,optimized,b96s1,288,whole_graph,11,28.037218376994133,μs per call; NPU events
+graph,optimized,b96s1,528,whole_graph,11,22.993555292487144,μs per call; NPU events
+graph,original,b16s6,288,whole_graph,11,44.51431334018707,μs per call; NPU events
+graph,original,b16s6,528,whole_graph,11,36.02233901619911,μs per call; NPU events
+graph,original,b1s4096,288,whole_graph,11,6389.347553253174,μs per call; NPU events
+graph,original,b1s4096,528,whole_graph,11,4370.849609375,μs per call; NPU events
+graph,original,b96s1,288,whole_graph,11,56.75595998764038,μs per call; NPU events
+graph,original,b96s1,528,whole_graph,11,45.000940561294556,μs per call; NPU events
+graph,small,b16s6,288,whole_graph,11,89.6601527929306,μs per call; NPU events
+graph,small,b16s6,528,whole_graph,11,69.81463730335236,μs per call; NPU events
+graph,small,b1s4096,288,whole_graph,11,262.9220187664032,μs per call; NPU events
+graph,small,b1s4096,528,whole_graph,11,205.69150149822235,μs per call; NPU events
+graph,small,b96s1,288,whole_graph,11,89.7618755698204,μs per call; NPU events
+graph,small,b96s1,528,whole_graph,11,69.83698904514313,μs per call; NPU events
+deepinfer,deepinfer,b96s1,288,bf16_gemm_nt,0,,unmeasured
+deepinfer,deepinfer,b96s1,288,compress_and_update_state_decode,0,,unmeasured
+deepinfer,deepinfer,b96s1,288,fused_norm_rope_cast_store_kvcache,0,,unmeasured
+deepinfer,deepinfer,b96s1,288,whole_graph,0,,unmeasured
+stage,small,b96s1,288,KV/gate 投影,16,10.9715,device duration; decomposed reference
+stage,small,b96s1,288,历史 ring 读取与压缩组索引,16,9.464,device duration; decomposed reference
+stage,small,b96s1,288,Softmax,16,5.5245,device duration; decomposed reference
+stage,small,b96s1,288,加权 pooling 与 BF16 转换,16,9.5595,device duration; decomposed reference
+stage,small,b96s1,288,RMSNorm,16,5.6785,device duration; decomposed reference
+stage,small,b96s1,288,RoPE 查表、旋转及输出拼接,16,13.519000000000002,device duration; decomposed reference
+stage,small,b96s1,288,动态量化及载荷打包,16,31.967,device duration; decomposed reference
+stage,small,b96s1,288,写 cmpKV,16,4.311,device duration; decomposed reference
+stage,small,b96s1,288,更新 ring,16,4.3185,device duration; decomposed reference
+stage,small,b96s1,288,整理 RMSNorm 返回布局,16,4.916499999999999,device duration; decomposed reference
+kernel,small,b96s1,288,KV/gate 联合投影,16,10.9715,device duration; decomposed reference
+kernel,small,b96s1,288,收集上一 token 的 ring 行,16,2.934,device duration; decomposed reference
+kernel,small,b96s1,288,拼接投影与历史行,16,3.152,device duration; decomposed reference
+kernel,small,b96s1,288,按压缩组收集相邻行,16,3.2645,device duration; decomposed reference
+kernel,small,b96s1,288,取 softmax 的 gate 输入,16,2.184,device duration; decomposed reference
+kernel,small,b96s1,288,沿两个 token 做 softmax,16,3.3615000000000004,device duration; decomposed reference
+kernel,small,b96s1,288,softmax 权重乘 KV,16,3.635,device duration; decomposed reference
+kernel,small,b96s1,288,沿组内 token 求和,16,3.8745000000000003,device duration; decomposed reference
+kernel,small,b96s1,288,pooling 结果转 BF16,16,2.006,device duration; decomposed reference
+kernel,small,b96s1,288,计算并保留 RMSNorm,16,5.6785,device duration; decomposed reference
+kernel,small,b96s1,288,按位置读取 cos,16,1.7905,device duration; decomposed reference
+kernel,small,b96s1,288,按位置读取 sin,16,1.6045,device duration; decomposed reference
+kernel,small,b96s1,288,取尾部 64 通道,16,1.2805,device duration; decomposed reference
+kernel,small,b96s1,288,RoPE 输入转 FP32,16,1.387,device duration; decomposed reference
+kernel,small,b96s1,288,交错 RoPE,16,4.259499999999999,device duration; decomposed reference
+kernel,small,b96s1,288,旋转结果转 BF16,16,1.4155,device duration; decomposed reference
+kernel,small,b96s1,288,拼接未旋转通道和旋转结果,16,1.766,device duration; decomposed reference
+kernel,small,b96s1,288,FP4 分组输入转 FP32,16,1.6865,device duration; decomposed reference
+kernel,small,b96s1,288,FP4 绝对值,16,1.8395000000000001,device duration; decomposed reference
+kernel,small,b96s1,288,FP4 每 16 通道取最大值,16,2.6660000000000004,device duration; decomposed reference
+kernel,small,b96s1,288,FP4 最大值乘 1/6,16,1.533,device duration; decomposed reference
+kernel,small,b96s1,288,FP4 限制 scale 范围,16,1.4965000000000002,device duration; decomposed reference
+kernel,small,b96s1,288,FP4 scale 转 E4M3,16,1.3725,device duration; decomposed reference
+kernel,small,b96s1,288,FP4 读取舍入后的 scale,16,1.5955,device duration; decomposed reference
+kernel,small,b96s1,288,FP4 求 scale 倒数,16,1.802,device duration; decomposed reference
+kernel,small,b96s1,288,FP4 按 scale 归一化,16,3.8215000000000003,device duration; decomposed reference
+kernel,small,b96s1,288,FP4 限制到 ±6,16,2.3105,device duration; decomposed reference
+kernel,small,b96s1,288,FP4 填充硬件 32 通道组,16,3.5795,device duration; decomposed reference
+kernel,small,b96s1,288,FP4 打包 E2M1,16,4.4845,device duration; decomposed reference
+kernel,small,b96s1,288,FP4 取有效载荷,16,1.4929999999999999,device duration; decomposed reference
+kernel,small,b96s1,288,FP4 拼接载荷与 scale,16,2.148,device duration; decomposed reference
+kernel,small,b96s1,288,按物理 slot 写 cmpKV,16,4.311,device duration; decomposed reference
+kernel,small,b96s1,288,写 FP32 ring,16,4.3185,device duration; decomposed reference
+kernel,small,b96s1,288,清零 decode 的返回张量,16,2.222,device duration; decomposed reference
+kernel,small,b96s1,288,把有效 RMSNorm 放回对应 token 行,16,2.699,device duration; decomposed reference
+deepinfer,deepinfer,b96s1,528,bf16_gemm_nt,0,,unmeasured
+deepinfer,deepinfer,b96s1,528,compress_and_update_state_decode,0,,unmeasured
+deepinfer,deepinfer,b96s1,528,fused_norm_rope_cast_store_kvcache,0,,unmeasured
+deepinfer,deepinfer,b96s1,528,whole_graph,0,,unmeasured
+stage,small,b96s1,528,KV/gate 投影,16,10.591999999999999,device duration; decomposed reference
+stage,small,b96s1,528,历史 ring 读取与压缩组索引,16,9.367,device duration; decomposed reference
+stage,small,b96s1,528,Softmax,16,5.5385,device duration; decomposed reference
+stage,small,b96s1,528,加权 pooling 与 BF16 转换,16,9.389,device duration; decomposed reference
+stage,small,b96s1,528,RMSNorm,16,5.526999999999999,device duration; decomposed reference
+stage,small,b96s1,528,RoPE 查表、旋转及输出拼接,16,13.475,device duration; decomposed reference
+stage,small,b96s1,528,动态量化及载荷打包,16,9.8215,device duration; decomposed reference
+stage,small,b96s1,528,写 cmpKV,16,4.2805,device duration; decomposed reference
+stage,small,b96s1,528,更新 ring,16,4.3575,device duration; decomposed reference
+stage,small,b96s1,528,整理 RMSNorm 返回布局,16,4.694,device duration; decomposed reference
+kernel,small,b96s1,528,KV/gate 联合投影,16,10.591999999999999,device duration; decomposed reference
+kernel,small,b96s1,528,收集上一 token 的 ring 行,16,2.9835000000000003,device duration; decomposed reference
+kernel,small,b96s1,528,拼接投影与历史行,16,3.127,device duration; decomposed reference
+kernel,small,b96s1,528,按压缩组收集相邻行,16,3.2595,device duration; decomposed reference
+kernel,small,b96s1,528,取 softmax 的 gate 输入,16,2.1615,device duration; decomposed reference
+kernel,small,b96s1,528,沿两个 token 做 softmax,16,3.3765,device duration; decomposed reference
+kernel,small,b96s1,528,softmax 权重乘 KV,16,3.5835,device duration; decomposed reference
+kernel,small,b96s1,528,沿组内 token 求和,16,3.686,device duration; decomposed reference
+kernel,small,b96s1,528,pooling 结果转 BF16,16,2.021,device duration; decomposed reference
+kernel,small,b96s1,528,计算并保留 RMSNorm,16,5.526999999999999,device duration; decomposed reference
+kernel,small,b96s1,528,按位置读取 cos,16,1.7885,device duration; decomposed reference
+kernel,small,b96s1,528,按位置读取 sin,16,1.5750000000000002,device duration; decomposed reference
+kernel,small,b96s1,528,取尾部 64 通道,16,1.3085,device duration; decomposed reference
+kernel,small,b96s1,528,RoPE 输入转 FP32,16,1.3765,device duration; decomposed reference
+kernel,small,b96s1,528,交错 RoPE,16,4.2620000000000005,device duration; decomposed reference
+kernel,small,b96s1,528,旋转结果转 BF16,16,1.4264999999999999,device duration; decomposed reference
+kernel,small,b96s1,528,拼接未旋转通道和旋转结果,16,1.726,device duration; decomposed reference
+kernel,small,b96s1,528,FP8 E4M3 + UE8M0 动态量化,16,4.7059999999999995,device duration; decomposed reference
+kernel,small,b96s1,528,FP8 检查零 scale,16,1.5514999999999999,device duration; decomposed reference
+kernel,small,b96s1,528,FP8 修正零 scale,16,1.4535,device duration; decomposed reference
+kernel,small,b96s1,528,FP8 拼接载荷与 scale,16,2.133,device duration; decomposed reference
+kernel,small,b96s1,528,按物理 slot 写 cmpKV,16,4.2805,device duration; decomposed reference
+kernel,small,b96s1,528,写 FP32 ring,16,4.3575,device duration; decomposed reference
+kernel,small,b96s1,528,清零 decode 的返回张量,16,2.0335,device duration; decomposed reference
+kernel,small,b96s1,528,把有效 RMSNorm 放回对应 token 行,16,2.6624999999999996,device duration; decomposed reference
+deepinfer,deepinfer,b16s6,288,bf16_gemm_nt,0,,unmeasured
+deepinfer,deepinfer,b16s6,288,compress_and_update_state_decode,0,,unmeasured
+deepinfer,deepinfer,b16s6,288,fused_norm_rope_cast_store_kvcache,0,,unmeasured
+deepinfer,deepinfer,b16s6,288,whole_graph,0,,unmeasured
+stage,small,b16s6,288,KV/gate 投影,16,11.0375,device duration; decomposed reference
+stage,small,b16s6,288,历史 ring 读取与压缩组索引,16,9.361,device duration; decomposed reference
+stage,small,b16s6,288,Softmax,16,5.577,device duration; decomposed reference
+stage,small,b16s6,288,加权 pooling 与 BF16 转换,16,9.508000000000001,device duration; decomposed reference
+stage,small,b16s6,288,RMSNorm,16,5.7265,device duration; decomposed reference
+stage,small,b16s6,288,RoPE 查表、旋转及输出拼接,16,13.6035,device duration; decomposed reference
+stage,small,b16s6,288,动态量化及载荷打包,16,31.839499999999997,device duration; decomposed reference
+stage,small,b16s6,288,写 cmpKV,16,4.2145,device duration; decomposed reference
+stage,small,b16s6,288,更新 ring,16,4.382,device duration; decomposed reference
+stage,small,b16s6,288,整理 RMSNorm 返回布局,16,4.909,device duration; decomposed reference
+kernel,small,b16s6,288,KV/gate 联合投影,16,11.0375,device duration; decomposed reference
+kernel,small,b16s6,288,收集上一 token 的 ring 行,16,2.3145,device duration; decomposed reference
+kernel,small,b16s6,288,拼接投影与历史行,16,3.6315,device duration; decomposed reference
+kernel,small,b16s6,288,按压缩组收集相邻行,16,3.3695,device duration; decomposed reference
+kernel,small,b16s6,288,取 softmax 的 gate 输入,16,2.1775,device duration; decomposed reference
+kernel,small,b16s6,288,沿两个 token 做 softmax,16,3.3945,device duration; decomposed reference
+kernel,small,b16s6,288,softmax 权重乘 KV,16,3.6109999999999998,device duration; decomposed reference
+kernel,small,b16s6,288,沿组内 token 求和,16,3.8745000000000003,device duration; decomposed reference
+kernel,small,b16s6,288,pooling 结果转 BF16,16,2.0035,device duration; decomposed reference
+kernel,small,b16s6,288,计算并保留 RMSNorm,16,5.7265,device duration; decomposed reference
+kernel,small,b16s6,288,按位置读取 cos,16,1.823,device duration; decomposed reference
+kernel,small,b16s6,288,按位置读取 sin,16,1.6395,device duration; decomposed reference
+kernel,small,b16s6,288,取尾部 64 通道,16,1.298,device duration; decomposed reference
+kernel,small,b16s6,288,RoPE 输入转 FP32,16,1.3885,device duration; decomposed reference
+kernel,small,b16s6,288,交错 RoPE,16,4.243,device duration; decomposed reference
+kernel,small,b16s6,288,旋转结果转 BF16,16,1.411,device duration; decomposed reference
+kernel,small,b16s6,288,拼接未旋转通道和旋转结果,16,1.743,device duration; decomposed reference
+kernel,small,b16s6,288,FP4 分组输入转 FP32,16,1.6909999999999998,device duration; decomposed reference
+kernel,small,b16s6,288,FP4 绝对值,16,1.811,device duration; decomposed reference
+kernel,small,b16s6,288,FP4 每 16 通道取最大值,16,2.6814999999999998,device duration; decomposed reference
+kernel,small,b16s6,288,FP4 最大值乘 1/6,16,1.5434999999999999,device duration; decomposed reference
+kernel,small,b16s6,288,FP4 限制 scale 范围,16,1.4975,device duration; decomposed reference
+kernel,small,b16s6,288,FP4 scale 转 E4M3,16,1.3895,device duration; decomposed reference
+kernel,small,b16s6,288,FP4 读取舍入后的 scale,16,1.6095000000000002,device duration; decomposed reference
+kernel,small,b16s6,288,FP4 求 scale 倒数,16,1.818,device duration; decomposed reference
+kernel,small,b16s6,288,FP4 按 scale 归一化,16,3.5965,device duration; decomposed reference
+kernel,small,b16s6,288,FP4 限制到 ±6,16,2.275,device duration; decomposed reference
+kernel,small,b16s6,288,FP4 填充硬件 32 通道组,16,3.616,device duration; decomposed reference
+kernel,small,b16s6,288,FP4 打包 E2M1,16,4.6135,device duration; decomposed reference
+kernel,small,b16s6,288,FP4 取有效载荷,16,1.4755,device duration; decomposed reference
+kernel,small,b16s6,288,FP4 拼接载荷与 scale,16,2.166,device duration; decomposed reference
+kernel,small,b16s6,288,按物理 slot 写 cmpKV,16,4.2145,device duration; decomposed reference
+kernel,small,b16s6,288,写 FP32 ring,16,4.382,device duration; decomposed reference
+kernel,small,b16s6,288,清零 decode 的返回张量,16,2.202,device duration; decomposed reference
+kernel,small,b16s6,288,把有效 RMSNorm 放回对应 token 行,16,2.713,device duration; decomposed reference
+deepinfer,deepinfer,b16s6,528,bf16_gemm_nt,0,,unmeasured
+deepinfer,deepinfer,b16s6,528,compress_and_update_state_decode,0,,unmeasured
+deepinfer,deepinfer,b16s6,528,fused_norm_rope_cast_store_kvcache,0,,unmeasured
+deepinfer,deepinfer,b16s6,528,whole_graph,0,,unmeasured
+stage,small,b16s6,528,KV/gate 投影,16,10.6375,device duration; decomposed reference
+stage,small,b16s6,528,历史 ring 读取与压缩组索引,16,9.350999999999999,device duration; decomposed reference
+stage,small,b16s6,528,Softmax,16,5.4825,device duration; decomposed reference
+stage,small,b16s6,528,加权 pooling 与 BF16 转换,16,9.2925,device duration; decomposed reference
+stage,small,b16s6,528,RMSNorm,16,5.723,device duration; decomposed reference
+stage,small,b16s6,528,RoPE 查表、旋转及输出拼接,16,13.578,device duration; decomposed reference
+stage,small,b16s6,528,动态量化及载荷打包,16,9.683,device duration; decomposed reference
+stage,small,b16s6,528,写 cmpKV,16,4.3355,device duration; decomposed reference
+stage,small,b16s6,528,更新 ring,16,4.2995,device duration; decomposed reference
+stage,small,b16s6,528,整理 RMSNorm 返回布局,16,4.747,device duration; decomposed reference
+kernel,small,b16s6,528,KV/gate 联合投影,16,10.6375,device duration; decomposed reference
+kernel,small,b16s6,528,收集上一 token 的 ring 行,16,2.335,device duration; decomposed reference
+kernel,small,b16s6,528,拼接投影与历史行,16,3.639,device duration; decomposed reference
+kernel,small,b16s6,528,按压缩组收集相邻行,16,3.3525,device duration; decomposed reference
+kernel,small,b16s6,528,取 softmax 的 gate 输入,16,2.1609999999999996,device duration; decomposed reference
+kernel,small,b16s6,528,沿两个 token 做 softmax,16,3.3305,device duration; decomposed reference
+kernel,small,b16s6,528,softmax 权重乘 KV,16,3.54,device duration; decomposed reference
+kernel,small,b16s6,528,沿组内 token 求和,16,3.693,device duration; decomposed reference
+kernel,small,b16s6,528,pooling 结果转 BF16,16,2.0134999999999996,device duration; decomposed reference
+kernel,small,b16s6,528,计算并保留 RMSNorm,16,5.723,device duration; decomposed reference
+kernel,small,b16s6,528,按位置读取 cos,16,1.811,device duration; decomposed reference
+kernel,small,b16s6,528,按位置读取 sin,16,1.6440000000000001,device duration; decomposed reference
+kernel,small,b16s6,528,取尾部 64 通道,16,1.3035,device duration; decomposed reference
+kernel,small,b16s6,528,RoPE 输入转 FP32,16,1.3885,device duration; decomposed reference
+kernel,small,b16s6,528,交错 RoPE,16,4.273,device duration; decomposed reference
+kernel,small,b16s6,528,旋转结果转 BF16,16,1.4055,device duration; decomposed reference
+kernel,small,b16s6,528,拼接未旋转通道和旋转结果,16,1.7240000000000002,device duration; decomposed reference
+kernel,small,b16s6,528,FP8 E4M3 + UE8M0 动态量化,16,4.6925,device duration; decomposed reference
+kernel,small,b16s6,528,FP8 检查零 scale,16,1.418,device duration; decomposed reference
+kernel,small,b16s6,528,FP8 修正零 scale,16,1.3895,device duration; decomposed reference
+kernel,small,b16s6,528,FP8 拼接载荷与 scale,16,2.1580000000000004,device duration; decomposed reference
+kernel,small,b16s6,528,按物理 slot 写 cmpKV,16,4.3355,device duration; decomposed reference
+kernel,small,b16s6,528,写 FP32 ring,16,4.2995,device duration; decomposed reference
+kernel,small,b16s6,528,清零 decode 的返回张量,16,2.0305,device duration; decomposed reference
+kernel,small,b16s6,528,把有效 RMSNorm 放回对应 token 行,16,2.723,device duration; decomposed reference
+deepinfer,deepinfer,b1s4096,288,bf16_gemm_nt,0,,unmeasured
+deepinfer,deepinfer,b1s4096,288,compress_and_update_state_prefill,0,,unmeasured
+deepinfer,deepinfer,b1s4096,288,fused_norm_rope_cast_store_kvcache,0,,unmeasured
+deepinfer,deepinfer,b1s4096,288,whole_graph,0,,unmeasured
+stage,small,b1s4096,288,KV/gate 投影,16,105.7655,device duration; decomposed reference
+stage,small,b1s4096,288,Softmax,16,16.7945,device duration; decomposed reference
+stage,small,b1s4096,288,加权 pooling 与 BF16 转换,16,21.351499999999998,device duration; decomposed reference
+stage,small,b1s4096,288,RMSNorm,16,6.640499999999999,device duration; decomposed reference
+stage,small,b1s4096,288,RoPE 查表、旋转及输出拼接,16,28.923000000000002,device duration; decomposed reference
+stage,small,b1s4096,288,动态量化及载荷打包,16,73.1775,device duration; decomposed reference
+stage,small,b1s4096,288,写 cmpKV,16,6.2645,device duration; decomposed reference
+stage,small,b1s4096,288,更新 ring,16,7.129,device duration; decomposed reference
+kernel,small,b1s4096,288,KV/gate 联合投影,16,105.7655,device duration; decomposed reference
+kernel,small,b1s4096,288,取 softmax 的 gate 输入,16,6.412,device duration; decomposed reference
+kernel,small,b1s4096,288,沿两个 token 做 softmax,16,10.637,device duration; decomposed reference
+kernel,small,b1s4096,288,softmax 权重乘 KV,16,7.9945,device duration; decomposed reference
+kernel,small,b1s4096,288,沿组内 token 求和,16,7.9735,device duration; decomposed reference
+kernel,small,b1s4096,288,pooling 结果转 BF16,16,5.2635000000000005,device duration; decomposed reference
+kernel,small,b1s4096,288,计算并保留 RMSNorm,16,6.640499999999999,device duration; decomposed reference
+kernel,small,b1s4096,288,按位置读取 cos,16,4.218999999999999,device duration; decomposed reference
+kernel,small,b1s4096,288,按位置读取 sin,16,3.4995000000000003,device duration; decomposed reference
+kernel,small,b1s4096,288,取尾部 64 通道,16,3.9044999999999996,device duration; decomposed reference
+kernel,small,b1s4096,288,RoPE 输入转 FP32,16,4.2379999999999995,device duration; decomposed reference
+kernel,small,b1s4096,288,交错 RoPE,16,6.2475000000000005,device duration; decomposed reference
+kernel,small,b1s4096,288,旋转结果转 BF16,16,3.223,device duration; decomposed reference
+kernel,small,b1s4096,288,拼接未旋转通道和旋转结果,16,3.4665,device duration; decomposed reference
+kernel,small,b1s4096,288,FP4 分组输入转 FP32,16,3.501,device duration; decomposed reference
+kernel,small,b1s4096,288,FP4 绝对值,16,4.104,device duration; decomposed reference
+kernel,small,b1s4096,288,FP4 每 16 通道取最大值,16,4.868,device duration; decomposed reference
+kernel,small,b1s4096,288,FP4 最大值乘 1/6,16,2.9219999999999997,device duration; decomposed reference
+kernel,small,b1s4096,288,FP4 限制 scale 范围,16,2.9955,device duration; decomposed reference
+kernel,small,b1s4096,288,FP4 scale 转 E4M3,16,4.2170000000000005,device duration; decomposed reference
+kernel,small,b1s4096,288,FP4 读取舍入后的 scale,16,2.246,device duration; decomposed reference
+kernel,small,b1s4096,288,FP4 求 scale 倒数,16,4.7825,device duration; decomposed reference
+kernel,small,b1s4096,288,FP4 按 scale 归一化,16,6.681,device duration; decomposed reference
+kernel,small,b1s4096,288,FP4 限制到 ±6,16,3.7215,device duration; decomposed reference
+kernel,small,b1s4096,288,FP4 填充硬件 32 通道组,16,7.775,device duration; decomposed reference
+kernel,small,b1s4096,288,FP4 打包 E2M1,16,13.79,device duration; decomposed reference
+kernel,small,b1s4096,288,FP4 取有效载荷,16,6.359500000000001,device duration; decomposed reference
+kernel,small,b1s4096,288,FP4 拼接载荷与 scale,16,4.663,device duration; decomposed reference
+kernel,small,b1s4096,288,按物理 slot 写 cmpKV,16,6.2645,device duration; decomposed reference
+kernel,small,b1s4096,288,取 ring 保留的最后 8 行,16,2.3354999999999997,device duration; decomposed reference
+kernel,small,b1s4096,288,写 FP32 ring,16,4.768,device duration; decomposed reference
+deepinfer,deepinfer,b1s4096,528,bf16_gemm_nt,0,,unmeasured
+deepinfer,deepinfer,b1s4096,528,compress_and_update_state_prefill,0,,unmeasured
+deepinfer,deepinfer,b1s4096,528,fused_norm_rope_cast_store_kvcache,0,,unmeasured
+deepinfer,deepinfer,b1s4096,528,whole_graph,0,,unmeasured
+stage,small,b1s4096,528,KV/gate 投影,16,105.85249999999999,device duration; decomposed reference
+stage,small,b1s4096,528,Softmax,16,17.1725,device duration; decomposed reference
+stage,small,b1s4096,528,加权 pooling 与 BF16 转换,16,21.695500000000003,device duration; decomposed reference
+stage,small,b1s4096,528,RMSNorm,16,6.2695,device duration; decomposed reference
+stage,small,b1s4096,528,RoPE 查表、旋转及输出拼接,16,29.342,device duration; decomposed reference
+stage,small,b1s4096,528,动态量化及载荷打包,16,17.383,device duration; decomposed reference
+stage,small,b1s4096,528,写 cmpKV,16,7.343,device duration; decomposed reference
+stage,small,b1s4096,528,更新 ring,16,7.8455,device duration; decomposed reference
+kernel,small,b1s4096,528,KV/gate 联合投影,16,105.85249999999999,device duration; decomposed reference
+kernel,small,b1s4096,528,取 softmax 的 gate 输入,16,6.4745,device duration; decomposed reference
+kernel,small,b1s4096,528,沿两个 token 做 softmax,16,10.645,device duration; decomposed reference
+kernel,small,b1s4096,528,softmax 权重乘 KV,16,8.423,device duration; decomposed reference
+kernel,small,b1s4096,528,沿组内 token 求和,16,8.232,device duration; decomposed reference
+kernel,small,b1s4096,528,pooling 结果转 BF16,16,5.244,device duration; decomposed reference
+kernel,small,b1s4096,528,计算并保留 RMSNorm,16,6.2695,device duration; decomposed reference
+kernel,small,b1s4096,528,按位置读取 cos,16,4.468500000000001,device duration; decomposed reference
+kernel,small,b1s4096,528,按位置读取 sin,16,3.7205000000000004,device duration; decomposed reference
+kernel,small,b1s4096,528,取尾部 64 通道,16,3.7670000000000003,device duration; decomposed reference
+kernel,small,b1s4096,528,RoPE 输入转 FP32,16,4.082,device duration; decomposed reference
+kernel,small,b1s4096,528,交错 RoPE,16,6.2225,device duration; decomposed reference
+kernel,small,b1s4096,528,旋转结果转 BF16,16,3.3595,device duration; decomposed reference
+kernel,small,b1s4096,528,拼接未旋转通道和旋转结果,16,3.6365,device duration; decomposed reference
+kernel,small,b1s4096,528,FP8 E4M3 + UE8M0 动态量化,16,6.7555,device duration; decomposed reference
+kernel,small,b1s4096,528,FP8 检查零 scale,16,3.1115,device duration; decomposed reference
+kernel,small,b1s4096,528,FP8 修正零 scale,16,2.7195,device duration; decomposed reference
+kernel,small,b1s4096,528,FP8 拼接载荷与 scale,16,4.869,device duration; decomposed reference
+kernel,small,b1s4096,528,按物理 slot 写 cmpKV,16,7.343,device duration; decomposed reference
+kernel,small,b1s4096,528,取 ring 保留的最后 8 行,16,2.7775,device duration; decomposed reference
+kernel,small,b1s4096,528,写 FP32 ring,16,5.09,device duration; decomposed reference

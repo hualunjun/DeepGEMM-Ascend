@@ -17,6 +17,9 @@ using layout::BLOCK_M;
 using layout::BLOCK_N;
 using layout::kNumCompletionMBlocks;
 
+template <bool kNativePull>
+constexpr uint32_t kReleaseMBlocks = kNativePull ? 4 : kNumCompletionMBlocks;
+
 // Fixed L1 blocks; choose the MAD shape from each task's actual rows.
 constexpr uint32_t kNumL0Stages = 2;
 constexpr uint32_t BLOCK_K = L0ASizeBytes / BLOCK_M;
@@ -56,8 +59,6 @@ constexpr IntraBlockEvent<0> kL1BFull{0}, kL1BEmpty{0};
 
 // AIV0: FP4 0–3, full-tile NZ 0–1
 constexpr uint32_t kNumFP4Stages = 4;
-constexpr PipeEvent<PIPE_MTE2, PIPE_MTE3> kPackedFull{0};
-constexpr PipeEvent<PIPE_MTE3, PIPE_MTE2> kPackedEmpty{0};
 constexpr PipeEvent<PIPE_MTE2, PIPE_V> kFP4Full{0};
 constexpr PipeEvent<PIPE_V, PIPE_MTE2> kFP4Empty{0};
 constexpr PipeEvent<PIPE_V, PIPE_MTE3> kNZFull{0};
@@ -114,6 +115,7 @@ struct CombineReduceState {
     uint32_t num_remaining_tokens;
 
     bool shared_output_ready = false;
+    bool all_routes_valid = false;
     uint32_t blocking_rank_idx = 0;
     uint64_t combine_ready_prefix[kWorkspace.config.num_ranks]{};
 
@@ -145,7 +147,7 @@ __aicore__ constexpr uint32_t final_reduce_stages() {
 }
 
 // True once all output chunks are issued; when kPreloadStages > 0, preloads ready routes across UB stages
-template <const auto& kWorkspace, bool kRMSNorm, bool kFinalCombine = false, uint32_t kPreloadStages = 0,
+template <const auto& kWorkspace, bool kRMSNorm, bool kFinalCombine = false, uint32_t kPreloadStages = 0, bool kBatchTop6 = false,
           typename rmsnorm_type = bfloat16_t, typename slot_t = void>
 __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
                                               uint32_t num_tokens, CombineReduceState<kWorkspace>& state,
@@ -277,7 +279,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
         }
 
         // Reuse first-chunk validity checks when loading the inputs.
-        bool all_routes_valid = state.channel_idx == 0;
+        bool all_routes_valid = state.channel_idx == 0 or (kBatchTop6 and state.all_routes_valid);
         if (state.channel_idx == 0) {
             uint64_t metadata = 0;
             for (uint32_t topk_slot_idx = 0; topk_slot_idx < kConfig.num_topk; ++ topk_slot_idx) {
@@ -292,6 +294,9 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                     return false;
                 }
             }
+            // Only cache a completed check. An unready route advances to another token.
+            if constexpr (kBatchTop6)
+                state.all_routes_valid = all_routes_valid;
         }
 
         for (uint32_t channel_base = state.channel_idx; channel_base < kConfig.hidden; channel_base += num_chunk_channels) {
@@ -303,14 +308,28 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
 
             // Pack valid routed inputs, then shared output, preserving accumulation order.
             uint32_t num_inputs = 0;
-            for (uint32_t topk_slot_idx = 0; topk_slot_idx < kNumInputs; ++ topk_slot_idx) {
-                if (not all_routes_valid and topk_slot_idx < kConfig.num_topk and asc_load_dev(kWorkspace.token_dst_metadata.get_ptr(
-                        buffer, token_idx * kConfig.num_topk + topk_slot_idx)) == ~uint32_t{0})
-                    continue;
-                const auto src = combine_input + kConfig.get_combine_m_idx(topk_slot_idx, token_idx) * kConfig.hidden + channel_base;
-                copy_gm_to_ub(ub_reduce_inputs[stage_idx].ptr() + num_inputs * num_channels,
-                              src, 1, num_channels, num_channels * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_KEEP);
-                ++ num_inputs;
+            if constexpr (kBatchTop6) {
+                // The shared row follows the six routed slots. Gather the same
+                // channel slice of all seven in order, even after a partial reduce.
+                if (all_routes_valid) {
+                    constexpr uint64_t kSlotBytes = uint64_t{kConfig.num_max_tokens_per_rank} *
+                                                    kConfig.hidden * sizeof(bfloat16_t);
+                    const auto src = combine_input + kConfig.get_combine_m_idx(0, token_idx) * kConfig.hidden + channel_base;
+                    copy_gm_to_ub(ub_reduce_inputs[stage_idx].ptr(), src, kNumInputs, num_channels,
+                                  kSlotBytes, asc_load_l2_cache_mode::NOTALLOC_KEEP);
+                    num_inputs = kNumInputs;
+                }
+            }
+            if (not kBatchTop6 or not all_routes_valid) {
+                for (uint32_t topk_slot_idx = 0; topk_slot_idx < kNumInputs; ++ topk_slot_idx) {
+                    if (not all_routes_valid and topk_slot_idx < kConfig.num_topk and asc_load_dev(kWorkspace.token_dst_metadata.get_ptr(
+                            buffer, token_idx * kConfig.num_topk + topk_slot_idx)) == ~uint32_t{0})
+                        continue;
+                    const auto src = combine_input + kConfig.get_combine_m_idx(topk_slot_idx, token_idx) * kConfig.hidden + channel_base;
+                    copy_gm_to_ub(ub_reduce_inputs[stage_idx].ptr() + num_inputs * num_channels,
+                                  src, 1, num_channels, num_channels * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_KEEP);
+                    ++ num_inputs;
+                }
             }
             emit_chunk(stage_idx, token_idx, channel_base, num_inputs, num_channels);
             stage_idx = (stage_idx + 1) % kNumReduceStages;
@@ -331,7 +350,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
     return true;
 }
 
-template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, typename rmsnorm_type,
+template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, bool kNativePull, typename rmsnorm_type,
           typename epilogue_fn_t = decltype([]() __aicore__ { return true; })>
 __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
                                                uint32_t num_tokens, uint32_t rank_idx, uint32_t aiv_idx,
@@ -363,7 +382,7 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
     struct { uint32_t tok = ~0u, valid = 0, pending = 0, meta[kConfig.num_topk]{}; } slots[kPreloadStages ? kPreloadStages : 1]{};
     comm::wait_until([&]() __aicore__ {
         const uint32_t prev_rem = reduce.num_remaining_tokens;
-        const bool reduce_done = advance_combine_reduce<kWorkspace, kRMSNorm, true, kPreloadStages>(
+        const bool reduce_done = advance_combine_reduce<kWorkspace, kRMSNorm, true, kPreloadStages, kNativePull>(
             buffer, output, num_tokens, reduce, ub_reduce_inputs, rms_eps, rms_weight, ~0u, slots);
         if (poll_epilogue() and reduce_done)
             return true;
@@ -398,11 +417,135 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
     }
 }
 
-// AIV0: FP4 weights -> FP8 NZ -> L1B
-template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, bool kOverlapSharedDispatch, bool kShortRoutedK, typename rmsnorm_type>
+// The same cursor runs on AIV1 by default and on AIV0 for large native FP4 prefill.
+template <const auto& kWorkspace, bool kLowLatency>
+struct DispatchPullState {
+    __gm__ uint32_t* src_m_end = nullptr;
+    uint32_t pool_block_idx = 0;
+    uint32_t stage_idx = 0;
+    uint32_t m_idx_in_block;
+    uint32_t valid_m;
+    sched::ExpertCursor<kWorkspace, kLowLatency> expert;
+
+    // Permute the concatenated source rows without changing their counts
+    uint32_t src_m_stride = 1;
+    uint32_t src_m_step = 0;
+    uint32_t src_m_idx = 0;
+    uint32_t src_rank_idx = 0;
+
+    template <uint32_t kRows, typename Publish>
+    __aicore__ inline void advance(__gm__ uint8_t* buffer, uint32_t core_idx, uint32_t rank_idx,
+                                   uint32_t num_shared_m_blocks, bool metadata_ready,
+                                   const ub_ptr<float8_e4m3_t>& ub_pull_token, const ub_ptr<int16_t>& ub_pull_sf,
+                                   const ub_ptr<int64_t>& ub_offsets, const Publish& publish_block_progress) {
+        constexpr auto& kConfig = kWorkspace.config;
+        constexpr uint32_t kInputRowBytes = kConfig.hidden / (kConfig.linear1_fp4 ? 2 : 1);
+        auto& pull = *this;
+        if (pull.m_idx_in_block == core_idx) {
+            // Reuse input rows after all Linear1 N-blocks finish
+            if (pull.pool_block_idx >= kConfig.get_num_ring_blocks() and
+                    not comm::is_block_ready<kWorkspace>(buffer, layout::kLinear1Ready,
+                                                        num_shared_m_blocks + pull.pool_block_idx - kConfig.get_num_ring_blocks(),
+                                                        kConfig.get_num_linear1_n_blocks()))
+                return;
+
+            uint32_t expert_m_begin;
+            pull.valid_m = pull.expert.advance_to(buffer, pull.pool_block_idx, &expert_m_begin, not metadata_ready);
+            if (pull.valid_m == 0)
+                return;
+            if (expert_m_begin == 0) {
+                pull.src_m_end = kWorkspace.expert_src_m_end.get_ptr(buffer, pull.expert.local_expert_idx * kConfig.src_m_end_gm_stride);
+                // Invalidate only this ready prefix row.
+                for (uint32_t src_rank_idx = 0; src_rank_idx < kConfig.num_ranks; src_rank_idx += kDCacheLineBytes / sizeof(uint32_t))
+                    __asc_aicore::asc_dcci_single(pull.src_m_end + src_rank_idx);
+                pull.src_m_stride = asc_load_dev(kWorkspace.expert_src_m_stride.get_ptr(buffer, pull.expert.local_expert_idx));
+                pull.src_m_step = kNumAICores * pull.src_m_stride % pull.expert.num_expert_tokens;
+            }
+            pull.src_m_idx = static_cast<uint64_t>(expert_m_begin + core_idx) * pull.src_m_stride % pull.expert.num_expert_tokens;
+            if (pull.src_rank_idx != 0 and pull.src_m_idx < pull.src_m_end[pull.src_rank_idx - 1])
+                pull.src_rank_idx = 0;
+        }
+
+        for (uint32_t step_idx = 0; step_idx < kRows and pull.m_idx_in_block < pull.valid_m; ++ step_idx) {
+            const uint32_t m_idx_in_block = pull.m_idx_in_block;
+            pull.m_idx_in_block += kNumAICores;
+            const uint32_t stage_idx = pull.stage_idx;
+            pull.stage_idx = (pull.stage_idx + 1) % kNumPullStages;
+            const uint64_t pool_m_idx = static_cast<uint64_t>(pull.pool_block_idx) * BLOCK_M + m_idx_in_block;
+            const uint64_t ring_m_idx = kConfig.get_ring_m_idx(pull.pool_block_idx, m_idx_in_block);
+            while (pull.src_m_idx >= pull.src_m_end[pull.src_rank_idx])
+                ++ pull.src_rank_idx;
+            const uint32_t src_rank_idx = pull.src_rank_idx;
+            const uint32_t src_slot_idx = pull.src_m_idx - (src_rank_idx == 0 ? 0 : pull.src_m_end[src_rank_idx - 1]);
+
+            pull.src_m_idx += pull.src_m_step;
+            if (pull.src_m_idx >= pull.expert.num_expert_tokens) {
+                pull.src_m_idx -= pull.expert.num_expert_tokens;
+                pull.src_rank_idx = 0;
+            }
+            const auto remote_base = layout::SymBuffer::map(buffer, src_rank_idx, ub_offsets.ptr());
+
+            // Resolve the source token
+            wait<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx);
+            uint64_t token_metadata = 0;
+            if constexpr (kLowLatency) {
+                const auto metadata_ptr = kWorkspace.fast_src_metadata.get_ptr(buffer,
+                    kConfig.get_src_metadata_idx(pull.expert.local_expert_idx, src_rank_idx, src_slot_idx, layout::kNumFastSrcSlotsPerExpert));
+                comm::wait_until([&]() __aicore__ {
+                    if (((token_metadata = asc_load_dev(metadata_ptr)) & layout::kRecordArrivalBit) != 0)
+                        return true;
+                    comm::backoff();
+                    return false;
+                }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
+                asc_store_dev(metadata_ptr, uint64_t{0});
+                token_metadata &= ~uint64_t{layout::kRecordArrivalBit};
+            } else {
+                token_metadata = asc_load_dev(kWorkspace.src_token_metadata.get_ptr(buffer,
+                    kConfig.get_src_metadata_idx(pull.expert.local_expert_idx, src_rank_idx, src_slot_idx)));
+            }
+            const uint32_t token_topk_idx = static_cast<uint32_t>(token_metadata);
+            const uint32_t src_token_idx = token_topk_idx / kConfig.num_topk;
+
+            // Pull token data and scales
+            copy_gm_to_ub(ub_pull_token[stage_idx], kWorkspace.input.acts.data.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * kInputRowBytes),
+                          kInputRowBytes, kLowLatency ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+            copy_gm_to_ub(ub_pull_sf[stage_idx].ptr(),
+                          kWorkspace.input.acts.sf.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * kConfig.num_input_sf_pairs),
+                          1, kConfig.num_input_sf_pairs, kConfig.num_input_sf_pairs * sizeof(int16_t),
+                          kLowLatency ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
+            notify<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage_idx);
+
+            // Stage routed inputs
+            wait<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage_idx);
+            copy_ub_to_gm(kWorkspace.routed.l1_acts.data.get_ptr(buffer, ring_m_idx * kInputRowBytes),
+                          ub_pull_token[stage_idx].ptr(), 1, kInputRowBytes,
+                          kInputRowBytes, kWriteThroughShare);
+            copy_ub_to_gm(kWorkspace.routed.l1_acts.sf.get_ptr(buffer, ring_m_idx * kConfig.num_input_sf_pairs),
+                          ub_pull_sf[stage_idx].ptr(), 1, kConfig.num_input_sf_pairs,
+                          kConfig.num_input_sf_pairs * sizeof(int16_t), kWriteThroughShare);
+            notify<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx);
+
+            const uint64_t combine_m_idx = kConfig.get_combine_m_idx(token_topk_idx % kConfig.num_topk, src_token_idx);
+
+            // Copy route weights as FP32 bits while DMA runs
+            asc_store_dev(kWorkspace.routed.topk_weights.template get_ptr<uint32_t>(buffer, pool_m_idx), static_cast<uint32_t>(token_metadata >> 32));
+            // Source metadata: rank [31:24], combine M [23:0]
+            asc_store_dev(kWorkspace.routed.src_metadata.get_ptr(buffer, pool_m_idx), static_cast<uint32_t>(combine_m_idx) | (src_rank_idx << 24));
+        }
+
+        if (pull.m_idx_in_block >= pull.valid_m) {
+            publish_block_progress(layout::kDispatched, num_shared_m_blocks + pull.pool_block_idx);
+            ++ pull.pool_block_idx;
+            pull.m_idx_in_block = core_idx;
+        }
+    }
+};
+
+template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, bool kOverlapSharedDispatch, bool kShortRoutedK, bool kNativePull, typename rmsnorm_type>
 __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
                                             uint32_t num_tokens, CombineReduceState<kWorkspace>& reduce, uint32_t num_routed_m_blocks,
-                                            const layout::Weights& weights, uint32_t core_idx, __gm__ rmsnorm_type* rms_weight, float rms_eps) {
+                                            const layout::Weights& weights, uint32_t core_idx, __gm__ rmsnorm_type* rms_weight, float rms_eps,
+                                            const layout::SymBuffer& sym_buffer) {
     constexpr auto& kConfig = kWorkspace.config;
 
     constexpr uint32_t FRAC_K = get_frac_k<uint8_t>();
@@ -414,6 +557,58 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
     // Large-batch streaming mode (!kLowLatency) keeps 1 NZ slot to reserve UB for early combine reduction
     constexpr uint32_t kNumNZStages = kLowLatency ? 2 : 1;
     constexpr auto ub_reduce_inputs = make_reduce_buffer<kWorkspace, kRMSNorm, rmsnorm_type>(ub_nz.offset(1));
+    // Large DeepSeek W4A4 uses events 0-2 for dispatch and 3-4 for GM -> UB -> L1B.
+    // Reduction keeps events 5-7.
+    constexpr uint32_t kWeightPullStages = kNumPullStages;
+    constexpr uint32_t kPackedBase = kNativePull ? kWeightPullStages : 0;
+    constexpr PipeEvent<PIPE_MTE3, PIPE_MTE2> kPackedEmpty{kPackedBase};
+    constexpr PipeEvent<PIPE_MTE2, PIPE_MTE3> kPackedFull{kPackedBase};
+    static_assert(kWeightPullStages + kMaxReduceStages <= kNumPipeEvents);
+    using Pull = DispatchPullState<kWorkspace, kLowLatency>;
+    Pull pull{.m_idx_in_block = core_idx};
+    constexpr ub_ptr<float8_e4m3_t> ub_pull_token(1, kConfig.hidden / 2, ub_nz.offset(1));
+    constexpr ub_ptr<int16_t> ub_pull_sf(1, aligned(kConfig.num_input_sf_pairs * sizeof(int16_t), kDataBlockBytes) / sizeof(int16_t),
+                                         ub_pull_token.offset(kWeightPullStages));
+    constexpr ub_ptr<int64_t> ub_offsets(1, kConfig.num_ranks, ub_pull_sf.offset(kWeightPullStages));
+    constexpr ub_ptr<uint32_t> ub_progress_delta(1, kDataBlockBytes / sizeof(uint32_t), aligned(ub_offsets.offset(1), kDataBlockBytes));
+    if constexpr (kNativePull) {
+        static_assert(ub_progress_delta.offset(1) <= UBSizeBytes and kNumNZStages == 1);
+        for (uint32_t i = 0; i < ub_progress_delta.shape_n; ++ i)
+            ub_progress_delta.ptr()[i] = i == 0;
+        asc_sync_data_barrier(DSB_UB);
+        copy_gm_to_ub(ub_offsets.template ptr<uint8_t>(), reinterpret_cast<__gm__ uint8_t*>(sym_buffer.offsets),
+                      1, kConfig.num_ranks * sizeof(int64_t), kConfig.num_ranks * sizeof(int64_t));
+        notify<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
+        wait<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
+        notify<PIPE_MTE3, PIPE_MTE2, kWeightPullStages>(kPullEmpty);
+    }
+    const auto publish_block_progress = [&](layout::ProgressStage stage, uint32_t slot) __aicore__ {
+        const auto progress = kWorkspace.progress.blocks.get_ptr(buffer,
+            kConfig.get_progress_idx(stage, slot, core_idx % layout::kNumProgressShards, kWorkspace.num_max_progress_blocks));
+        asc_sync_data_barrier(DSB_DDR);
+        asc_sync_pipe(PIPE_MTE3);
+        asc_set_atomic_add_int32();
+        copy_ub_to_gm(progress, ub_progress_delta.ptr(), 1, ub_progress_delta.shape_n,
+                      kDataBlockBytes, asc_store_l2_cache_mode::NORMAL_LAST_VICTIM);
+        asc_set_atomic_none();
+    };
+    constexpr uint32_t kTilesPerBlock = kConfig.get_num_linear1_n_blocks() / kNumLocalityDomains;
+    const auto pull_inputs = [&]() __aicore__ {
+        if constexpr (kNativePull)
+            pull.template advance<1>(
+                buffer, core_idx, sym_buffer.rank_idx, ceil_div(num_tokens, BLOCK_M), true,
+                ub_pull_token, ub_pull_sf, ub_offsets, publish_block_progress);
+    };
+
+    if constexpr (kNativePull) {
+        // While AIC runs the shared expert, fill the input ring before
+        // routing weights through L1B. Stop before the first slot reuse,
+        // which requires Linear1 to have consumed the corresponding weights.
+        const uint32_t initial = min(kConfig.get_num_ring_blocks(), num_routed_m_blocks);
+        while (pull.pool_block_idx < initial)
+            pull_inputs();
+    }
+
     static_assert(ub_nz.offset(kNumNZStages) <= UBSizeBytes and ub_reduce_inputs.shape_n > 0, "AIV0 UB overflow");
 
     if constexpr (not kLowLatency and kRMSNorm)
@@ -426,6 +621,7 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
     constexpr uint32_t kDequantStages = kConfig.linear1_fp4 and not kReusePackedUB ? 2 : kNumFP4Stages;
     // The routed-only short-K path reuses the 128 KiB native staging region as four 32 KiB slots.
     constexpr uint32_t kNativeStages = kShortRoutedK ? 4 : (kConfig.linear2_fp4 or kReusePackedUB ? 2 : 1);
+    static_assert(not kNativePull or kPackedBase + kNativeStages <= 5);
     constexpr uint32_t kNativeStageBytes = kShortRoutedK ? BLOCK_N * BLOCK_K / 2 : L0BSizeBytes;
     constexpr ub_ptr<uint8_t> ub_native(1, kNativeStageBytes, kConfig.linear2_fp4 or kReusePackedUB ? 0 : ub_fp4.offset(kDequantStages));
     constexpr bool kSharedNeedsDequant = kConfig.shared_l2_needs_dequant();
@@ -444,7 +640,21 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
 
     while (true) {
         sched::BlockPhase block_phase;
-        const auto task_idx = sched::take_linear_task<kWorkspace, kLowLatency, kOverlapSharedDispatch>(num_tokens, num_routed_m_blocks, schedule, core_idx, block_phase);
+        const auto task_idx = sched::take_linear_task<kWorkspace, kLowLatency, kOverlapSharedDispatch, kNativePull>(num_tokens, num_routed_m_blocks, schedule, core_idx, block_phase);
+        if constexpr (kNativePull) {
+            // The task base is advanced by one complete domain wave, including
+            // lanes without a local tile. Stage all its input blocks before
+            // queuing L1B stores, which may themselves wait on Cube credits.
+            const uint32_t blocks = ceil_div(schedule.task_base[0], kTilesPerBlock);
+            const uint32_t needed = block_phase == sched::BlockPhase::kDone ? num_routed_m_blocks :
+                min(blocks, num_routed_m_blocks);
+            comm::wait_until([&]() __aicore__ {
+                if (pull.pool_block_idx >= needed)
+                    return true;
+                pull_inputs();
+                return pull.pool_block_idx >= needed;
+            }, [&]() __aicore__ { comm::print_local_timeout(sym_buffer.rank_idx); });
+        }
         if (block_phase == sched::BlockPhase::kDone)
             break;
 
@@ -525,16 +735,24 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
                 nz_stage_idx = (nz_stage_idx + 1) % kNumNZStages;
             }
             l1b_stage_idx = (l1b_stage_idx + 1) % kNumL1BStages;
-            if (not kLowLatency and (not kOverlapSharedDispatch or k_idx + valid_k == num_k))
+            if constexpr (kNativePull) {
+                // Fill future blocks between K tiles without waiting for a busy ring slot.
+                if (pull.pool_block_idx < num_routed_m_blocks and
+                    pull.pool_block_idx < ceil_div(schedule.task_base[0], kTilesPerBlock) + 6u)
+                    pull_inputs();
+            }
+            if (not kNativePull and not kLowLatency and (not kOverlapSharedDispatch or k_idx + valid_k == num_k))
                 advance_combine_reduce<kWorkspace, kRMSNorm>(buffer, output, num_tokens, reduce, ub_reduce_inputs, rms_eps, rms_weight, 1);
         }
     }
+    if constexpr (kNativePull)
+        wait<PIPE_MTE3, PIPE_MTE2, kNumPullStages>(kPullEmpty);
     if constexpr (kConfig.linear1_fp4)
         wait<PIPE_MTE3, PIPE_MTE2, kNativeStages>(kPackedEmpty);
 }
 
 // AIC: shared and routed GEMMs
-template <const auto& kWorkspace, bool kLowLatency, bool kDirectRoutedFP4, bool kOverlapSharedDispatch, bool kShortRoutedK>
+template <const auto& kWorkspace, bool kLowLatency, bool kDirectRoutedFP4, bool kOverlapSharedDispatch, bool kShortRoutedK, bool kNativePull>
 __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx,
                                          const layout::Weights& weights, uint32_t core_idx) {
     constexpr auto& kConfig = kWorkspace.config;
@@ -575,7 +793,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
 
     while (true) {
         sched::BlockPhase block_phase;
-        const auto task_idx = sched::take_linear_task<kWorkspace, kLowLatency, kOverlapSharedDispatch>(
+        const auto task_idx = sched::take_linear_task<kWorkspace, kLowLatency, kOverlapSharedDispatch, kNativePull>(
             num_tokens, num_routed_m_blocks, schedule, core_idx, block_phase, metadata_ready);
         if (block_phase == sched::BlockPhase::kDone)
             break;
@@ -735,7 +953,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                             continue;
 
                         if (n_idx == 0 and block_phase == sched::BlockPhase::kLinear2 and pool_block_idx >= kConfig.get_num_ring_blocks()) {
-                            const uint32_t block_end = ceil_div(pool_block_idx - kConfig.get_num_ring_blocks() + 1, kNumCompletionMBlocks) * kNumCompletionMBlocks;
+                            const uint32_t block_end = ceil_div(pool_block_idx - kConfig.get_num_ring_blocks() + 1, kReleaseMBlocks<kNativePull>) * kReleaseMBlocks<kNativePull>;
                             comm::wait_for_block<kWorkspace>(buffer, rank_idx, layout::kCombineSent,
                                                              num_shared_m_blocks + block_end - 1, kNumAICores);
                         }
@@ -818,8 +1036,8 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
     asc_sync_data_barrier(DSB_DDR);
 }
 
-// AIV1: epilogue, dispatch, and combine
-template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, bool kOverlapSharedDispatch, typename rmsnorm_type>
+// AIV1: epilogue, combine, and dispatch unless AIV0 owns it
+template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, bool kOverlapSharedDispatch, bool kNativePull, typename rmsnorm_type>
 __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
                                           uint32_t num_tokens, uint32_t rank_idx,
                                           CombineReduceState<kWorkspace>& reduce,
@@ -854,18 +1072,19 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     constexpr ub_ptr<int16_t> ub_pull_sf(1, aligned(kConfig.num_input_sf_pairs * sizeof(int16_t), kNumUBAlignmentBytes) / sizeof(int16_t),
                                          ub_pull_token.offset(kNumPullStages));
 
-    constexpr ub_ptr<int64_t> ub_offsets(1, kConfig.num_ranks, aligned(ub_pull_sf.offset(kNumPullStages), kNumUBAlignmentBytes));
+    constexpr ub_ptr<int64_t> ub_offsets(1, kConfig.num_ranks, aligned(kNativePull ? ub_pull_token.addr : ub_pull_sf.offset(kNumPullStages), kNumUBAlignmentBytes));
 
     // Progress stays separate; push and early reduction share only the optional stages
     constexpr ub_ptr<uint32_t> ub_progress_delta(1, kNumUBAlignmentBytes / sizeof(uint32_t), aligned(ub_offsets.offset(1), kNumUBAlignmentBytes));
     constexpr ub_ptr<bfloat16_t> ub_push_token(1, kConfig.hidden, ub_progress_delta.offset(1));
     constexpr ub_ptr<uint64_t> ub_ready_sentinel(1, kDataBlockBytes / sizeof(uint64_t), UBSizeBytes - (kLowLatency ? kDataBlockBytes : 0));
-    static_assert(ub_push_token.offset(kNumPushStagesWithEarlyReduce) <= ub_ready_sentinel.addr, "AIV1 push UB overflow");
-    constexpr auto ub_reduce_inputs = make_reduce_buffer<kWorkspace, kRMSNorm, rmsnorm_type>(ub_push_token.offset(kNumPushStagesWithEarlyReduce));
+    constexpr uint32_t kPushDepth = kNativePull ? 8u : kNumPushStagesWithEarlyReduce;
+    static_assert(ub_push_token.offset(kPushDepth) <= ub_ready_sentinel.addr, "AIV1 push UB overflow");
+    constexpr auto ub_reduce_inputs = make_reduce_buffer<kWorkspace, kRMSNorm, rmsnorm_type>(ub_push_token.offset(kPushDepth));
     if constexpr (not kLowLatency and kRMSNorm)
         static_assert(ub_reduce_inputs.addr + kConfig.hidden * (2 * sizeof(rmsnorm_type)) + sizeof(vector_float) <= UBSizeBytes);
     constexpr uint32_t num_push_stages_in_ub = (ub_ready_sentinel.addr - ub_push_token.addr) / ub_push_token.size_per_stage();
-    constexpr uint32_t num_push_stages = kLowLatency ? (num_push_stages_in_ub < kNumPushStages ? num_push_stages_in_ub : kNumPushStages) : kNumPushStagesWithEarlyReduce;
+    constexpr uint32_t num_push_stages = kLowLatency ? (num_push_stages_in_ub < kNumPushStages ? num_push_stages_in_ub : kNumPushStages) : kPushDepth;
 
     static_assert(kLowLatency or (ub_reduce_inputs.offset(kNumReduceStages) <= UBSizeBytes and ub_reduce_inputs.shape_n > 0), "AIV1 UB overflow");
 
@@ -874,7 +1093,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     notify_intra_block<PIPE_MTE3, 1, kNumEpilogueStages>(kLinear1Empty);
     notify_intra_block<PIPE_S, 1, kNumEpilogueStages>(kLinear2Empty);
     notify<PIPE_V, PIPE_MTE2>(kTopkEmpty);
-    notify<PIPE_MTE3, PIPE_MTE2, kNumPullStages>(kPullEmpty);
+    if constexpr (not kNativePull)
+        notify<PIPE_MTE3, PIPE_MTE2, kNumPullStages>(kPullEmpty);
 
     const auto routed_output = kWorkspace.routed.output.get_ptr(buffer);
 
@@ -907,121 +1127,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
     const auto num_issued_gemms_ptr = kWorkspace.progress.num_issued_gemms.get_ptr(buffer, core_idx);
 
-    struct DispatchPullState {
-        __gm__ uint32_t* src_m_end = nullptr;
-        uint32_t pool_block_idx = 0;
-        uint32_t stage_idx = 0;
-        uint32_t m_idx_in_block;
-        uint32_t valid_m;
-        sched::ExpertCursor<kWorkspace, kLowLatency> expert;
-
-        // Permute the concatenated source rows without changing their counts
-        uint32_t src_m_stride = 1;
-        uint32_t src_m_step = 0;
-        uint32_t src_m_idx = 0;
-        uint32_t src_rank_idx = 0;
-    };
-    DispatchPullState pull{.m_idx_in_block = core_idx};
-
-    // Burst the initial routed pull in low-latency mode
+    DispatchPullState<kWorkspace, kLowLatency> pull{.m_idx_in_block = core_idx};
     const auto advance_dispatch_pull = [&]() __aicore__ {
-        if (pull.m_idx_in_block == core_idx) {
-            // Reuse input rows after all Linear1 N-blocks finish
-            if (pull.pool_block_idx >= kConfig.get_num_ring_blocks() and
-                    not comm::is_block_ready<kWorkspace>(buffer, layout::kLinear1Ready,
-                                                        num_shared_m_blocks + pull.pool_block_idx - kConfig.get_num_ring_blocks(),
-                                                        kConfig.get_num_linear1_n_blocks()))
-                return;
-
-            uint32_t expert_m_begin;
-            pull.valid_m = pull.expert.advance_to(buffer, pull.pool_block_idx, &expert_m_begin, not metadata_ready);
-            if (pull.valid_m == 0)
-                return;
-            if (expert_m_begin == 0) {
-                pull.src_m_end = kWorkspace.expert_src_m_end.get_ptr(buffer, pull.expert.local_expert_idx * kConfig.src_m_end_gm_stride);
-                // Invalidate only this ready prefix row.
-                for (uint32_t src_rank_idx = 0; src_rank_idx < kConfig.num_ranks; src_rank_idx += kDCacheLineBytes / sizeof(uint32_t))
-                    __asc_aicore::asc_dcci_single(pull.src_m_end + src_rank_idx);
-                pull.src_m_stride = asc_load_dev(kWorkspace.expert_src_m_stride.get_ptr(buffer, pull.expert.local_expert_idx));
-                pull.src_m_step = kNumAICores * pull.src_m_stride % pull.expert.num_expert_tokens;
-            }
-            pull.src_m_idx = static_cast<uint64_t>(expert_m_begin + core_idx) * pull.src_m_stride % pull.expert.num_expert_tokens;
-            if (pull.src_rank_idx != 0 and pull.src_m_idx < pull.src_m_end[pull.src_rank_idx - 1])
-                pull.src_rank_idx = 0;
-        }
-
-        for (uint32_t step_idx = 0; step_idx < (kLowLatency ? ceil_div(BLOCK_M, kNumAICores) : kNumCommRowsPerStep) and pull.m_idx_in_block < pull.valid_m; ++ step_idx) {
-            const uint32_t m_idx_in_block = pull.m_idx_in_block;
-            pull.m_idx_in_block += kNumAICores;
-            const uint32_t stage_idx = pull.stage_idx;
-            pull.stage_idx = (pull.stage_idx + 1) % kNumPullStages;
-            const uint64_t pool_m_idx = static_cast<uint64_t>(pull.pool_block_idx) * BLOCK_M + m_idx_in_block;
-            const uint64_t ring_m_idx = kConfig.get_ring_m_idx(pull.pool_block_idx, m_idx_in_block);
-            while (pull.src_m_idx >= pull.src_m_end[pull.src_rank_idx])
-                ++ pull.src_rank_idx;
-            const uint32_t src_rank_idx = pull.src_rank_idx;
-            const uint32_t src_slot_idx = pull.src_m_idx - (src_rank_idx == 0 ? 0 : pull.src_m_end[src_rank_idx - 1]);
-
-            pull.src_m_idx += pull.src_m_step;
-            if (pull.src_m_idx >= pull.expert.num_expert_tokens) {
-                pull.src_m_idx -= pull.expert.num_expert_tokens;
-                pull.src_rank_idx = 0;
-            }
-            const auto remote_base = layout::SymBuffer::map(buffer, src_rank_idx, ub_offsets.ptr());
-
-            // Resolve the source token
-            wait<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx);
-            uint64_t token_metadata = 0;
-            if constexpr (kLowLatency) {
-                const auto metadata_ptr = kWorkspace.fast_src_metadata.get_ptr(buffer,
-                    kConfig.get_src_metadata_idx(pull.expert.local_expert_idx, src_rank_idx, src_slot_idx, layout::kNumFastSrcSlotsPerExpert));
-                comm::wait_until([&]() __aicore__ {
-                    if (((token_metadata = asc_load_dev(metadata_ptr)) & layout::kRecordArrivalBit) != 0)
-                        return true;
-                    comm::backoff();
-                    return false;
-                }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
-                asc_store_dev(metadata_ptr, uint64_t{0});
-                token_metadata &= ~uint64_t{layout::kRecordArrivalBit};
-            } else {
-                token_metadata = asc_load_dev(kWorkspace.src_token_metadata.get_ptr(buffer,
-                    kConfig.get_src_metadata_idx(pull.expert.local_expert_idx, src_rank_idx, src_slot_idx)));
-            }
-            const uint32_t token_topk_idx = static_cast<uint32_t>(token_metadata);
-            const uint32_t src_token_idx = token_topk_idx / kConfig.num_topk;
-
-            // Pull token data and scales
-            copy_gm_to_ub(ub_pull_token[stage_idx], kWorkspace.input.acts.data.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * kInputRowBytes),
-                          kInputRowBytes, kLowLatency ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
-            copy_gm_to_ub(ub_pull_sf[stage_idx].ptr(),
-                          kWorkspace.input.acts.sf.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * kConfig.num_input_sf_pairs),
-                          1, kConfig.num_input_sf_pairs, kConfig.num_input_sf_pairs * sizeof(int16_t),
-                          kLowLatency ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
-            notify<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage_idx);
-
-            // Stage routed inputs
-            wait<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage_idx);
-            copy_ub_to_gm(kWorkspace.routed.l1_acts.data.get_ptr(buffer, ring_m_idx * kInputRowBytes),
-                          ub_pull_token[stage_idx].ptr(), 1, kInputRowBytes,
-                          kInputRowBytes, kWriteThroughShare);
-            copy_ub_to_gm(kWorkspace.routed.l1_acts.sf.get_ptr(buffer, ring_m_idx * kConfig.num_input_sf_pairs),
-                          ub_pull_sf[stage_idx].ptr(), 1, kConfig.num_input_sf_pairs,
-                          kConfig.num_input_sf_pairs * sizeof(int16_t), kWriteThroughShare);
-            notify<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx);
-
-            const uint64_t combine_m_idx = kConfig.get_combine_m_idx(token_topk_idx % kConfig.num_topk, src_token_idx);
-
-            // Copy route weights as FP32 bits while DMA runs
-            asc_store_dev(kWorkspace.routed.topk_weights.template get_ptr<uint32_t>(buffer, pool_m_idx), static_cast<uint32_t>(token_metadata >> 32));
-            // Source metadata: rank [31:24], combine M [23:0]
-            asc_store_dev(kWorkspace.routed.src_metadata.get_ptr(buffer, pool_m_idx), static_cast<uint32_t>(combine_m_idx) | (src_rank_idx << 24));
-        }
-
-        if (pull.m_idx_in_block >= pull.valid_m) {
-            publish_block_progress(layout::kDispatched, num_shared_m_blocks + pull.pool_block_idx);
-            ++ pull.pool_block_idx;
-            pull.m_idx_in_block = core_idx;
-        }
+        constexpr uint32_t kRows = kLowLatency ? ceil_div(BLOCK_M, kNumAICores) : kNumCommRowsPerStep;
+        pull.template advance<kRows>(buffer, core_idx, rank_idx, num_shared_m_blocks, metadata_ready,
+                                     ub_pull_token, ub_pull_sf, ub_offsets, publish_block_progress);
     };
 
     struct EpilogueState {
@@ -1034,11 +1144,15 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         uint32_t num_completed_gemms = 0;  // Advanced by epilogue, paired with num_issued_gemms
     };
     EpilogueState epi{};
+    uint32_t return_step = 0;
+    const auto first_return_row = [&](uint32_t block) __aicore__ {
+        return kNativePull ? (core_idx + return_step * block) % kNumAICores : core_idx;
+    };
 
     // Process Linear1 rows or wait for Linear2 stores
     const auto advance_epilogue = [&](bool routed_push_submitted) __aicore__ -> void {
         if (epi.phase == sched::BlockPhase::kNone)
-            epi.task_idx = sched::take_linear_task<kWorkspace, kLowLatency, kOverlapSharedDispatch>(
+            epi.task_idx = sched::take_linear_task<kWorkspace, kLowLatency, kOverlapSharedDispatch, kNativePull>(
                 num_tokens, num_routed_m_blocks, epi.schedule, core_idx, epi.phase, metadata_ready);
 
         // Start pulling inputs as soon as metadata is complete when overlapping shared Linear1.
@@ -1047,6 +1161,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             asc_sync_data_barrier(DSB_DDR);
             num_routed_m_blocks = asc_load_dev(routed_m_block_count_ptr) & layout::kCountValueMask;
             metadata_ready = true;
+            if constexpr (kNativePull) {
+                // Keep fixed lanes under heavy skew. Estimate a uniform load
+                // from local input rows and decide once per receiving rank.
+                const uint32_t uniform_blocks = ceil_div(num_tokens * kConfig.num_topk, BLOCK_M);
+                return_step = num_routed_m_blocks <= 2 * uniform_blocks ? 7 : 0;
+            }
         }
         if (epi.phase == sched::BlockPhase::kNone or epi.phase == sched::BlockPhase::kDone)
             return;
@@ -1162,14 +1282,14 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
     // Send BF16 rows
     const auto advance_combine_push = [&]() __aicore__ {
-        if (push.pool_block_idx == num_routed_m_blocks or (push.m_idx_in_block == core_idx and
+        if (push.pool_block_idx == num_routed_m_blocks or (push.m_idx_in_block == first_return_row(push.pool_block_idx) and
                 not comm::is_block_ready<kWorkspace>(buffer, layout::kLinear2Ready,
                                                     num_shared_m_blocks + push.pool_block_idx,
                                                     kConfig.get_num_linear2_n_blocks())))
             return;
 
         const uint32_t pool_block_idx = push.pool_block_idx;
-        if (push.m_idx_in_block == core_idx)
+        if (push.m_idx_in_block == first_return_row(push.pool_block_idx))
             push.valid_m = push.expert.advance_to(buffer, pool_block_idx);
         const auto src_metadata_base = kWorkspace.routed.src_metadata.get_ptr(buffer, static_cast<uint64_t>(pool_block_idx) * BLOCK_M);
         const auto src_block = routed_output + kConfig.get_ring_m_idx(pool_block_idx) * kConfig.hidden;
@@ -1203,18 +1323,19 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         }
 
         if (push.m_idx_in_block >= push.valid_m) {
-            push.m_idx_in_block = core_idx;
             ++ push.pool_block_idx;
+            push.m_idx_in_block = first_return_row(push.pool_block_idx);
 
             // Enqueue completion publication after this batch's stores, including empty row owners
             if ((not kLowLatency or num_routed_m_blocks > kConfig.get_num_ring_blocks()) and
-                (push.pool_block_idx % kNumCompletionMBlocks == 0 or (not kLowLatency and push.pool_block_idx == num_routed_m_blocks)))
+                (push.pool_block_idx % kReleaseMBlocks<kNativePull> == 0 or (not kLowLatency and push.pool_block_idx == num_routed_m_blocks)))
                 publish_block_progress(layout::kCombineSent, num_shared_m_blocks + push.pool_block_idx - 1);
         }
     };
 
     // All ones marks final routed combine completion; cores without peers start finished
-    uint64_t published_prefix = core_idx >= kConfig.num_ranks ? ~uint64_t{0} : 0;
+    const uint32_t publisher_idx = kNativePull ? core_idx ^ (kNumAICores - kConfig.num_ranks) : core_idx;
+    uint64_t published_prefix = publisher_idx >= kConfig.num_ranks ? ~uint64_t{0} : 0;
     const auto advance_combine_completion = [&]() __aicore__ {
         if (published_prefix == ~uint64_t{0})
             return;
@@ -1227,7 +1348,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
         published_prefix = pool_block_end == num_routed_m_blocks ? ~uint64_t{0} : pool_block_end;
         asc_sync_data_barrier(DSB_DDR);
-        for (uint32_t step_idx = core_idx; step_idx < kConfig.num_ranks; step_idx += kNumAICores)
+        for (uint32_t step_idx = publisher_idx; step_idx < kConfig.num_ranks; step_idx += kNumAICores)
             asc_store_dev(layout::SymBuffer::map(kWorkspace.combine_ready_prefix.get_ptr(buffer, rank_idx), (rank_idx + step_idx) % kConfig.num_ranks, ub_offsets.ptr()), published_prefix);
     };
 
@@ -1243,7 +1364,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
         advance_epilogue(not kDeferSharedLinear2);
 
-        const bool pull_finished = metadata_ready and pull.pool_block_idx == num_routed_m_blocks;
+        const bool pull_finished = metadata_ready and (kNativePull or pull.pool_block_idx == num_routed_m_blocks);
         if (pull_finished and (epi.phase == sched::BlockPhase::kDone or
                                (kDeferSharedLinear2 and epi.phase == sched::BlockPhase::kSharedLinear2)) and
             (kLowLatency or published_prefix == ~uint64_t{0}) and push.pool_block_idx == num_routed_m_blocks)
@@ -1251,13 +1372,13 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
         // Advance pull and push independently of epilogue readiness
         // Prefix-ready experts can fill the first compute wave before metadata fully retires.
-        if (not pull_finished and (metadata_ready or (kLowLatency and pull.pool_block_idx < num_first_wave_blocks)))
+        if (not kNativePull and not pull_finished and (metadata_ready or (kLowLatency and pull.pool_block_idx < num_first_wave_blocks)))
             advance_dispatch_pull();
         if (metadata_ready)
             advance_combine_push();
         // Return epilogue credits and submit sends before spending the remaining turn on reduction
         if (not kLowLatency and pull_finished and epi.m_idx_in_block == 0)
-            advance_combine_reduce<kWorkspace, kRMSNorm>(buffer, output, num_tokens, reduce, ub_reduce_inputs, rms_eps, rms_weight, kOverlapSharedDispatch ? 1 : 2);
+            advance_combine_reduce<kWorkspace, kRMSNorm, false, 0, kNativePull>(buffer, output, num_tokens, reduce, ub_reduce_inputs, rms_eps, rms_weight, kOverlapSharedDispatch ? 1 : 2);
         if constexpr (kLowLatency) {
             const bool progressed = (pull.pool_block_idx != prev_pull_blk) or (pull.m_idx_in_block != prev_pull_m) or
                 (epi.num_completed_gemms != prev_epi_done) or (epi.m_idx_in_block != prev_epi_m) or
@@ -1278,7 +1399,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                                                  (rank_idx + step_idx) % kConfig.num_ranks, ub_offsets.ptr()),
                           ub_ready_sentinel.template ptr<uint32_t>(), 1, 8, kDataBlockBytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
     }
-    combine_reduce<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, 2 * core_idx + 1, reduce, rms_weight, rms_eps, [&]() __aicore__ {
+    combine_reduce<kWorkspace, kLowLatency, kRMSNorm, kNativePull>(buffer, output, num_tokens, rank_idx, 2 * core_idx + 1, reduce, rms_weight, rms_eps, [&]() __aicore__ {
         if (epi.phase != sched::BlockPhase::kDone)
             advance_epilogue(true);
         return epi.phase == sched::BlockPhase::kDone;
@@ -1290,7 +1411,7 @@ template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
           uint32_t kNumMaxTokensPerRank, uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
           bool kLowLatency, uint32_t kNumMaxProgressBlocks = 0, typename rmsnorm_type = bfloat16_t, bool kRMSNorm = false,
           bool kLinear1FP4 = false, bool kLinear2FP4 = false, bool kSharedW8A8 = false, bool kDirectRoutedFP4 = false,
-          bool kOverlapSharedDispatch = false, bool kShortRoutedK = false>
+          bool kOverlapSharedDispatch = false, bool kShortRoutedK = false, bool kNativePull = false>
 __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ int32_t* cumulative_local_expert_recv_stats,
                                             const layout::Weights weights, uint32_t num_tokens, float activation_clamp,
                                             layout::SymBuffer sym_buffer,
@@ -1313,6 +1434,9 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
 
     static_assert(kNumExperts <= layout::kNumMaxExperts and kNumExperts / kNumRanks <= layout::kNumMaxLocalExperts);
     static_assert(not kDirectRoutedFP4 or (kLinear1FP4 and kLinear2FP4 and kNumSharedExperts > 0));
+    static_assert(not kNativePull or (not kLowLatency and not kRMSNorm and not kDirectRoutedFP4 and
+                  kNumRanks == 8 and kNumExperts == 384 and kNumTopk == 6 and kNumSharedExperts == 1 and
+                  kHidden == 5120 and kIntermediateHidden == 2304 and kSharedW8A8 and kLinear1FP4 and kLinear2FP4));
     static_assert(not kShortRoutedK or (kLowLatency and kNumSharedExperts == 0 and kLinear1FP4));
     static_assert(not kOverlapSharedDispatch or (not kLowLatency and not kDirectRoutedFP4 and
                   kLinear1FP4 and kLinear2FP4 and kSharedW8A8 and kNumSharedExperts == 1));
@@ -1325,7 +1449,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
 
     // AIC clears controls while AIV finishes vector computation and output stores.
     if ASCEND_IS_AIC {
-        aic_gemm_pipeline<kWorkspace, kLowLatency, kDirectRoutedFP4, kOverlapSharedDispatch, kShortRoutedK>(buffer, num_tokens, rank_idx, weights, core_idx);
+        aic_gemm_pipeline<kWorkspace, kLowLatency, kDirectRoutedFP4, kOverlapSharedDispatch, kShortRoutedK, kNativePull>(buffer, num_tokens, rank_idx, weights, core_idx);
         return;
     }
 
@@ -1365,18 +1489,18 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
         notify_intra_block<PIPE_S, 0>(kMetadataFull);
 
         if constexpr (not kDirectRoutedFP4)
-            aiv0_weight_pipeline<kWorkspace, kLowLatency, kRMSNorm, kOverlapSharedDispatch, kShortRoutedK>(buffer, output, num_tokens, reduce, num_routed_m_blocks, weights, core_idx, rms_weight, rms_eps);
+            aiv0_weight_pipeline<kWorkspace, kLowLatency, kRMSNorm, kOverlapSharedDispatch, kShortRoutedK, kNativePull>(buffer, output, num_tokens, reduce, num_routed_m_blocks, weights, core_idx, rms_weight, rms_eps, sym_buffer);
         if constexpr (kLowLatency) {
             if constexpr (not kRMSNorm)
                 notify<PIPE_MTE3, PIPE_MTE2, final_reduce_stages<kWorkspace, rmsnorm_type>()>(kReduceEmpty);
             asc_sync_inter_arrive(PIPE_MTE3, kCombinePushRetiredID);
         }
-        combine_reduce<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, aiv_idx, reduce, rms_weight, rms_eps);
+        combine_reduce<kWorkspace, kLowLatency, kRMSNorm, kNativePull>(buffer, output, num_tokens, rank_idx, aiv_idx, reduce, rms_weight, rms_eps);
         if constexpr (kLowLatency)
             asc_sync_inter_wait(PIPE_V, kCombinePushRetiredID);
     } else {
         // AIV1: epilogue, communication, and early reduction
-        aiv1_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, kOverlapSharedDispatch>(buffer, output, num_tokens, rank_idx, reduce, activation_clamp, core_idx, sym_buffer, rms_weight, rms_eps);
+        aiv1_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, kOverlapSharedDispatch, kNativePull>(buffer, output, num_tokens, rank_idx, reduce, activation_clamp, core_idx, sym_buffer, rms_weight, rms_eps);
     }
     // Handoff read retirement without waiting for the final output stores.
     asc_sync_block_arrive(PIPE_MTE2, kCleanupReadyID);

@@ -14,6 +14,7 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <torch/torch.h>
+#include <torch_npu/csrc/core/npu/NPUFormat.h>
 
 #include <deep_gemm/layout/mega_moe.hpp>
 
@@ -244,7 +245,63 @@ static void fp8_fp4_mega_moe(
     });
 }
 
+static bool has_plain_storage(const torch::Tensor& tensor) {
+    try {
+        const auto format = at_npu::native::get_npu_format(tensor);
+        return format == ACL_FORMAT_ND or format == ACL_FORMAT_NCHW;
+    } catch (const c10::Error&) {
+        // External storage such as from_blob can lack torch_npu format metadata.
+        return false;
+    }
+}
+
+static bool try_prepare_w4_inputs(const torch::Tensor& x, const torch::Tensor& ids, const torch::Tensor& weights,
+                              const torch::Tensor& dst_ids, const torch::Tensor& dst_weights,
+                              const torch::Tensor& routed, const torch::Tensor& routed_sf,
+                              const torch::Tensor& shared, const torch::Tensor& shared_sf) {
+    DJ_HOST_ASSERT(x.device().type() == c10::DeviceType::PrivateUse1 and x.dim() == 2);
+    const int64_t rows = x.size(0);
+    DJ_HOST_ASSERT(rows > 0 and rows <= 128);
+    const auto check = [&](const torch::Tensor& t, at::ScalarType dtype, int64_t cols) {
+        DJ_HOST_ASSERT(t.device() == x.device() and t.scalar_type() == dtype and t.is_contiguous() and
+                       t.dim() == 2 and t.size(0) == rows and t.size(1) == cols);
+    };
+    constexpr int64_t hidden = 5120, topk = 6;
+    check(x, at::kBFloat16, hidden);
+    check(ids, at::kLong, topk);
+    check(weights, at::kFloat, topk);
+    check(dst_ids, at::kLong, topk);
+    check(dst_weights, at::kFloat, topk);
+    check(routed, at::kChar, hidden / 2);
+    check(routed_sf, at::kShort, hidden / 64);
+    check(shared, at::kFloat8_e4m3fn, hidden);
+    check(shared_sf, at::kShort, hidden / 64);
+    // One lane copies routes. Leave at least one lane for each MX format.
+    const auto cores = 2 * static_cast<uint32_t>(runtime->get_num_sms());
+    // Raw DMA expects plain input storage. The outputs are views of SymmBuffer.
+    if (cores < 3 or not has_plain_storage(x) or not has_plain_storage(ids) or not has_plain_storage(weights))
+        return false;
+    const c10::DeviceGuard guard(x.device());
+    const auto code = R"(
+#include <deep_gemm/regular_prepare.hpp>
+static void __instantiate() {
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::regular_prepare);
+}
+)";
+    if (runtime->get_dry_run()) {
+        jit->compile_without_load("regular_prepare", code);
+        return true;
+    }
+    const auto kernel = jit->compile("regular_prepare", code);
+    jit->launch(kernel, {.stream = get_current_npu_stream(), .num_blocks = static_cast<int>(cores)},
+                x.data_ptr(), ids.data_ptr(), weights.data_ptr(), dst_ids.data_ptr(), dst_weights.data_ptr(),
+                routed.data_ptr(), routed_sf.data_ptr(), shared.data_ptr(), shared_sf.data_ptr(),
+                static_cast<uint32_t>(rows), cores);
+    return true;
+}
+
 static void register_apis(py::module_& m) {
+    m.def("_prepare_w4_inputs", &try_prepare_w4_inputs);
     m.attr("_mega_moe_block_n") = layout::BLOCK_N;
     py::class_<SymmBuffer>(m, "SymmBuffer")
         .def(py::init<uint32_t, uint32_t, const std::string&, int64_t>(),

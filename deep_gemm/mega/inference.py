@@ -103,6 +103,37 @@ class SymmBuffer:
             _C._dynamic_mx_quant_into(x, self.x[:m], self.x_sf[:m], fp4_scale_alg)
             _C._dynamic_mx_quant_into(x, self.shared_l1_acts[:m], self.shared_l1_acts_sf[:m], fp8_scale_alg)
 
+    def prepare_w4_inputs(self, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor) -> None:
+        """Quantize BF16 and stage Top-6 routes together on DeepSeek EP8.
+
+        Use FP4 algorithm 0 and FP8 algorithm 1. Pass routed columns only.
+        Non-contiguous inputs and unsupported shapes use the original operations.
+        """
+        if (self.handle is None or not self.linear2_fp4 or not self.shared_w8a8 or
+                self.num_shared_experts != 1):
+            raise ValueError("expected W4A4 with one W8A8 shared expert")
+        if (x.ndim != 2 or x.shape[1] != self.hidden or x.shape[0] > self.num_max_tokens_per_rank or
+                x.dtype != torch.bfloat16 or x.device != self.x.device):
+            raise ValueError("expected BF16 input [M, hidden] on the buffer device within capacity")
+        m = x.shape[0]
+        if (topk_idx.shape != (m, self.num_topk) or topk_weights.shape != topk_idx.shape or
+                topk_idx.device != x.device or topk_weights.device != x.device or
+                topk_idx.dtype not in (torch.int32, torch.int64) or topk_weights.dtype not in (torch.float32, torch.bfloat16)):
+            raise ValueError("expected integer indices and FP32 or BF16 probabilities [M, topk] on the input device")
+        if not m:
+            return
+        deepseek = (m <= 128 and self.linear1_fp4 and self.num_experts == 384 and self.num_topk == 6 and
+                    self.hidden == 5120 and self.intermediate_hidden == 2304)
+        if (deepseek and self.group.size() == 8 and
+                x.is_contiguous() and topk_idx.is_contiguous() and topk_weights.is_contiguous() and
+                topk_idx.dtype == torch.int64 and topk_weights.dtype == torch.float32):
+            if _C._prepare_w4_inputs(x, topk_idx, topk_weights, self.topk_idx[:m], self.topk_weights[:m],
+                                     self.x[:m], self.x_sf[:m], self.shared_l1_acts[:m], self.shared_l1_acts_sf[:m]):
+                return
+        self.prepare_fp4_fp8_inputs(x)
+        self.topk_idx[:m].copy_(topk_idx)
+        self.topk_weights[:m].copy_(topk_weights)
+
     def destroy(self) -> None:
         """Drop this owner's references; views require another live owner of the allocation."""
         self.handle = None

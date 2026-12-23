@@ -323,11 +323,13 @@ static bool m2_wide_projection_tile(int64_t rows, int64_t n) {
     return padded_work(384) <= padded_work(256);
 }
 
-// On 32 cores, use one wave for down projection and two for up projection.
+// On 32 cores, target one wave for down projection and one or two for up projection.
 // Four 96-row tiles need 8/16 N tiles. Eight 96- or 112-row tiles need 4/8.
 static const char* m2_compact_projection_tile(int64_t rows, bool down) {
     if (rows <= 4 * 96)
         return down ? "96, 192, 384, 96, 96, 128" : "96, 192, 384, 96, 192, 64";
+    if (not down and rows <= 4 * 128)
+        return "128, 384, 256, 128, 128, 128";
     return rows <= 8 * 96 ? "96, 384, 256, 96, 128, 128" : "112, 384, 256, 112, 128, 128";
 }
 

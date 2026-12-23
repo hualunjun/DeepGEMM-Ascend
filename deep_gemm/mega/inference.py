@@ -398,8 +398,10 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
                   (64 < m <= 128 and w4a4_decode) or
                   (128 < m < 1024 and low_latency_projection is True))
     if bf16_up and (decode_sum or 1024 <= m < 4096 or prefill_sum):
+        # Four 128-row tiles by eight 384-column tiles fill one wave on 32 cores.
+        compact_up = compact_projection or (w4a4_decode and 384 < m <= 512)
         output = _C._m2_project_and_add_shared(routed, up_projection, shared, gates[:, 12],
-                                               compact_projection)
+                                               compact_up)
         if output is not None:
             return output
     if bf16_up:

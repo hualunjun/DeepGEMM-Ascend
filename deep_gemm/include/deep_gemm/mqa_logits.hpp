@@ -9,6 +9,9 @@
 namespace deep_gemm {
 using namespace __cce_simd;
 
+template <bool kIsFP4>
+using mqa_qk_t = std::conditional_t<kIsFP4, float4_e2m1x2_t, float8_e4m3_t>;
+
 // Pack SF into 16-token L0B_MX fragments.
 __simd_vf__ inline void vf_mqa_logits_pack_scales(__ubuf__ int16_t* scales, uint32_t num_elems) {
     vector_bool mask = asc_create_mask_b16(PAT_ALL);
@@ -202,8 +205,8 @@ template <
     bool kGlobalIndices = false
 >
 __aicore__ inline void mqa_logits_core_impl(
-    gm_ptr<uint8_t, Major::K> q,
-    gm_ptr<uint8_t, Major::K> kv,
+    gm_ptr<mqa_qk_t<kIsFP4>, Major::K> q_t,
+    gm_ptr<mqa_qk_t<kIsFP4>, Major::K> kv_t,
     __gm__ int16_t* sf_q,
     __gm__ int16_t* sf_kv,
     gm_ptr<bfloat16_t, Major::K> weights,
@@ -212,6 +215,9 @@ __aicore__ inline void mqa_logits_core_impl(
     __gm__ int32_t* candidates = nullptr, uint32_t block_topk = 0
 ) {
     constexpr bool kIsPaged = kPageSize != 0;
+    // Local dense outputs break ties by position. Paged and global selectors
+    // retain DeepSelect page order for both tokens and candidate blocks.
+    constexpr bool kMatchPages = kIsPaged || kGlobalIndices;
     constexpr bool kBoundedDense = kCandidateKV != 0;
     constexpr bool kCachedCandidates = kBoundedDense && !kOnline;
     static_assert(!kBoundedDense || ((kCandidateBlock || kGlobalIndices) && !kIsPaged && kRing && kCompact));
@@ -226,7 +232,7 @@ __aicore__ inline void mqa_logits_core_impl(
     static_assert(kNumHeads >= 4 and kNumHeads <= 64 and kNumHeads % 4 == 0,
                   "Number of heads must be a multiple of 4 in [4, 64]");
     static_assert(kHeadDim == 64 or kHeadDim == 128, "Unsupported head dimension");
-    using qk_dtype_t = std::conditional_t<kIsFP4, float4_e2m1x2_t, float8_e4m3_t>;
+    using qk_dtype_t = mqa_qk_t<kIsFP4>;
 
     constexpr uint32_t kNumVecElems = asc_get_vf_len() / sizeof(bfloat16_t);
     constexpr uint32_t MAD_M_PADDED = aligned(MAD_M, FRAC_MN);
@@ -333,8 +339,7 @@ __aicore__ inline void mqa_logits_core_impl(
         else
             return reinterpret_cast<__ubuf__ mqa_topk::PageOrder*>(kCandidateOffset) + local;
     };
-    constexpr uint32_t kCachedOrder = kPackedOffset + mqa_topk::kMaxK * sizeof(int32_t);
-    static_assert(!kCachedCandidates || kCachedOrder + sizeof(mqa_topk::PageOrder) <= kUBBudgetBytes);
+    static_assert(!kCachedCandidates || kPackedOffset + mqa_topk::kMaxK * sizeof(int32_t) <= kUBBudgetBytes);
     static_assert(!kCandidateBlock || kCachedCandidates || (kOnline && SPLIT_KV == mqa_candidates::kTile));
     static_assert(!kCandidateBlock || kCachedCandidates || kBlockPacked + mqa_topk::kMaxK * sizeof(int32_t) <= kUBBudgetBytes,
                   "Candidate TopK exceeds UB");
@@ -347,8 +352,6 @@ __aicore__ inline void mqa_logits_core_impl(
     // can consume it directly instead of launching a GM transpose first.
     const gm_ptr<int16_t, kRowMajorQSF ? Major::K : Major::MN> sf_q_t(
         kRowMajorQSF ? kSFPairs : scheduler.get_q_sf_stride(), reinterpret_cast<uintptr_t>(sf_q));
-    const gm_ptr<qk_dtype_t, Major::K> q_t(q.stride_outer, q.addr, q.stride_batch);
-    const gm_ptr<qk_dtype_t, Major::K> kv_t(kv.stride_outer, kv.addr, kv.stride_batch);
     uint32_t q_block_idx, kv_token_base, num_kv_splits;
     if ASCEND_IS_AIC {
         asc_set_mmad_direction_n();
@@ -833,11 +836,11 @@ __aicore__ inline void mqa_logits_core_impl(
                             const uint32_t local = local_tile * kNumQTokensPerTile + r;
                             auto* line = lines + r * SPLIT_KV;
                             if constexpr (kCandidateBlock || kGlobalIndices) {
-                                auto* order = token_order(local);
                                 const uint32_t total = scheduler.get_kv_token_end(desc.q_idx + r) - start;
                                 if constexpr (kBoundedDense)
                                     ascendc_assert(total <= kCandidateKV, "MQA row exceeds declared bound");
-                                if (total > 4096) {
+                                if (kMatchPages && total > 4096) {
+                                    auto* order = token_order(local);
                                     // The seed is still at the front of the bank until the first
                                     // compaction. Build once, even for an unaligned one-token head.
                                     if (begin - start <= 1024 && end - start > 1024)
@@ -1059,14 +1062,14 @@ __aicore__ inline void mqa_logits_core_impl(
                             const auto begin = scheduler.get_kv_token_begin(q_idx);
                             const auto end = scheduler.get_kv_token_end(q_idx);
                             const auto local = (tile / 2) * kNumQTokensPerTile + r;
-                            if (end > begin && end - begin > 4096)
+                            if (kMatchPages && end > begin && end - begin > 4096)
                                 mqa_online::finish<kWideIndices, true, kGlobalIndices>(token_row, tmp, dst, token_order(local), begin);
                             else
                                 mqa_online::finish<kWideIndices, false, kGlobalIndices>(token_row, tmp, dst, nullptr, begin);
                             if constexpr (kCandidateBlock) {
                                 const auto count = end > begin ? ceil_div(end - begin, kCandidateBlock) : 0u;
                                 auto* row = reinterpret_cast<__ubuf__ CandidateRow*>(kCandidateOffset) + local;
-                                mqa_topk::finish_row<true, true>(row->keys,
+                                mqa_topk::finish_row<true, kMatchPages>(row->keys,
                                     reinterpret_cast<__ubuf__ uint16_t*>(kBlockPositions),
                                     reinterpret_cast<__ubuf__ int32_t*>(kBlockPacked),
                                     candidates + static_cast<uint64_t>(q_idx) * block_topk, count, block_topk, &row->order);
@@ -1102,10 +1105,10 @@ __aicore__ inline void mqa_logits_core_impl(
                             // token rows separate until the whole group has drained.
                             static_assert(kRowCapacity * sizeof(uint16_t) >= mqa_topk::kMaxK * sizeof(int32_t));
                             static_assert(kLocalRows * mqa_online::k <= mqa_topk::kMaxK);
-                            auto* order = reinterpret_cast<__ubuf__ mqa_topk::PageOrder*>(kCachedOrder);
                             const auto local = (tile / 2) * kNumQTokensPerTile + r;
-                            mqa_topk::prepare_row<false, true, true>(row, positions, packed + local * topk,
-                                                                     count, topk, order);
+                            // Keep the parallel histogram and stable prefilter, without page ranking.
+                            mqa_topk::prepare_row<false, false, true>(row, positions, packed + local * topk,
+                                                                      count, topk);
                             mqa_topk::pack_all_blocks(reinterpret_cast<__ubuf__ int32_t*>(row),
                                                       ceil_div(count, kCandidateBlock), block_topk);
                         } else {
@@ -1178,7 +1181,7 @@ template <
 >
 __aicore__ inline void run_dense_mqa_logits(
     uint32_t num_q_tokens, uint32_t num_kv_tokens,
-    gm_ptr<uint8_t, Major::K> q, gm_ptr<uint8_t, Major::K> kv,
+    gm_ptr<mqa_qk_t<kIsFP4>, Major::K> q, gm_ptr<mqa_qk_t<kIsFP4>, Major::K> kv,
     __gm__ int16_t* sf_q, __gm__ int16_t* sf_kv,
     gm_ptr<bfloat16_t, Major::K> weights,
     gm_ptr<bfloat16_t, Major::K> logits,
@@ -1268,7 +1271,7 @@ template <
 >
 __global__ __mix__(1, 2) void mqa_logits_impl(
     uint32_t num_q_tokens, uint32_t num_kv_tokens,
-    gm_ptr<uint8_t, Major::K> q, gm_ptr<uint8_t, Major::K> kv,
+    gm_ptr<mqa_qk_t<kIsFP4>, Major::K> q, gm_ptr<mqa_qk_t<kIsFP4>, Major::K> kv,
     __gm__ int16_t* sf_q, __gm__ int16_t* sf_kv,
     gm_ptr<bfloat16_t, Major::K> weights,
     gm_ptr<bfloat16_t, Major::K> logits,
@@ -1334,7 +1337,8 @@ __aicore__ inline void run_paged_mqa_logits(
         mqa_logits_core_impl<kIsFP4, kNumHeads, kHeadDim, SPLIT_KV, kEffectiveM, kNumCDStages,
                              kNumQStages, kNumKVStages, kPageSize, kUseAscendKVLayout, decltype(make_scheduler),
                              kSelect, kCompact, kCompact, kOnline, kSelect ? 4u : 0u, kOnline, false, 0, kRowMajorQSF>(
-            q, kv, sf_q, sf_kv, weights, logits, make_scheduler, topk);
+            {q.stride_outer, q.addr, q.stride_batch}, {kv.stride_outer, kv.addr, kv.stride_batch},
+            sf_q, sf_kv, weights, logits, make_scheduler, topk);
     }
 }
 
@@ -1363,19 +1367,26 @@ __global__ __mix__(1, 2) void paged_mqa_logits_impl(
         context_lens, block_table, indices, metadata, topk, max_context_len);
 }
 
+// Paged KV mixes data and scales in one byte-addressed allocation.
+template <uint32_t kPageSize, bool kIsFP4>
+using mqa_candidate_data_t = std::conditional_t<kPageSize == 0, mqa_qk_t<kIsFP4>, uint8_t>;
+
 // Bounded dense rows use one 64-head MAD per pair of queries. Packed
 // prefill also supports token-only output and a per-request KV bound.
 // The generic layout keeps its 32-head MAD for paged and projection paths.
 template <uint32_t kNumCores, uint32_t kPageSize, uint32_t kCandidateBlock,
           bool kRowMajorQSF = false, bool kRowMajorKVSF = false, uint32_t kCandidateKV = 0,
-          bool kGlobalIndices = false>
+          bool kGlobalIndices = false, bool kIsFP4 = true>
 __aicore__ inline void run_mqa_candidate_topk(
     uint32_t num_q, uint32_t kv_length, uint32_t block_topk,
     uint32_t weight_stride, uint32_t table_stride, uint64_t page_stride,
-    __gm__ uint8_t* q, __gm__ uint8_t* kv, __gm__ int16_t* sf_q, __gm__ int16_t* sf_kv,
+    __gm__ mqa_candidate_data_t<kPageSize, kIsFP4>* q, __gm__ mqa_candidate_data_t<kPageSize, kIsFP4>* kv,
+    __gm__ int16_t* sf_q, __gm__ int16_t* sf_kv,
     __gm__ bfloat16_t* weights, __gm__ uint32_t* bounds, __gm__ uint32_t* ends_or_table,
     __gm__ uint32_t* requests, __gm__ int32_t* tokens, __gm__ int32_t* blocks
 ) {
+    static_assert(!kPageSize || kIsFP4, "Paged candidate cache stores FP4 data and scales");
+    constexpr uint32_t qk_stride = kIsFP4 ? 64u : 128u;
     if constexpr (kPageSize != 0) {
         // The whole-row scheduler skips requests with no valid KV.
         if ASCEND_IS_AIV {
@@ -1388,7 +1399,7 @@ __aicore__ inline void run_mqa_candidate_topk(
                 }
             }
         }
-        sf_kv = reinterpret_cast<__gm__ int16_t*>(kv + kPageSize * 64);
+        sf_kv = reinterpret_cast<__gm__ int16_t*>(kv + kPageSize * qk_stride);
     }
     static_assert(kCandidateKV == 0 || kCandidateKV == 16384 || kCandidateKV == 65536 ||
                   kCandidateKV == 131072 || kCandidateKV == 131088);
@@ -1405,27 +1416,29 @@ __aicore__ inline void run_mqa_candidate_topk(
             return PagedMQALogitsScheduler<4, 512, kPageSize, 32, true>(
                 core_id, num_q, bounds, requests, nullptr, ends_or_table, table_stride, page_stride, kv_length);
     };
-    mqa_logits_core_impl<true, 32, 128, 512, mad_m, 2, 2, 4, kPageSize, false, decltype(make_scheduler),
+    mqa_logits_core_impl<kIsFP4, 32, 128, 512, mad_m, 2, 2, 4, kPageSize, false, decltype(make_scheduler),
                          true, true, true, !cached, rows * 32 / mad_m, wide, false, kCandidateBlock,
                          kRowMajorQSF, kRowMajorKVSF, kCandidateKV, kGlobalIndices>(
-        gm_ptr<uint8_t>{64, reinterpret_cast<uintptr_t>(q)},
-        gm_ptr<uint8_t>{64, reinterpret_cast<uintptr_t>(kv)}, sf_q, sf_kv,
+        gm_ptr<mqa_qk_t<kIsFP4>>{qk_stride, reinterpret_cast<uintptr_t>(q)},
+        gm_ptr<mqa_qk_t<kIsFP4>>{qk_stride, reinterpret_cast<uintptr_t>(kv)}, sf_q, sf_kv,
         gm_ptr<bfloat16_t>{weight_stride, reinterpret_cast<uintptr_t>(weights)},
         gm_ptr<bfloat16_t>{512, reinterpret_cast<uintptr_t>(tokens)},
         make_scheduler, 512, blocks, block_topk);
 }
 
 template <uint32_t kNumCores, uint32_t kPageSize, uint32_t kCandidateBlock, uint32_t kCandidateKV = 0,
-          bool kGlobalIndices = false, bool kRowMajor = false>
+          bool kGlobalIndices = false, bool kRowMajor = false, bool kIsFP4 = true>
 __global__ __mix__(1, 2) void mqa_candidate_topk_impl(
     uint32_t num_q, uint32_t kv_length, uint32_t block_topk,
     uint32_t weight_stride, uint32_t table_stride, uint64_t page_stride,
-    __gm__ uint8_t* q, __gm__ uint8_t* kv, __gm__ int16_t* sf_q, __gm__ int16_t* sf_kv,
+    __gm__ mqa_candidate_data_t<kPageSize, kIsFP4>* q, __gm__ mqa_candidate_data_t<kPageSize, kIsFP4>* kv,
+    __gm__ int16_t* sf_q, __gm__ int16_t* sf_kv,
     __gm__ bfloat16_t* weights, __gm__ uint32_t* bounds, __gm__ uint32_t* ends_or_table,
     __gm__ uint32_t* requests, __gm__ int32_t* tokens, __gm__ int32_t* blocks
 ) {
     asc_init();
-    run_mqa_candidate_topk<kNumCores, kPageSize, kCandidateBlock, kRowMajor, kRowMajor, kCandidateKV, kGlobalIndices>(
+    run_mqa_candidate_topk<kNumCores, kPageSize, kCandidateBlock, kRowMajor, kRowMajor, kCandidateKV,
+                           kGlobalIndices, kIsFP4>(
         num_q, kv_length, block_topk, weight_stride, table_stride, page_stride, q, kv, sf_q, sf_kv,
         weights, bounds, ends_or_table, requests, tokens, blocks);
 }

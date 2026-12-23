@@ -38,7 +38,8 @@ __global__ __mix__(1, 2) void dense_kernel(
         }
     } else if constexpr (CandidateBlock) {
         run_mqa_candidate_topk<Cores, 0, CandidateBlock, true, RowMajorKV>(
-            t, n, block_topk, 32, 0, 0, q, kv, sf, kv_sf, w, starts, ends, nullptr, tokens, candidates);
+            t, n, block_topk, 32, 0, 0, reinterpret_cast<__gm__ float4_e2m1x2_t*>(q),
+            reinterpret_cast<__gm__ float4_e2m1x2_t*>(kv), sf, kv_sf, w, starts, ends, nullptr, tokens, candidates);
     } else {
         // The general online path groups 16 queries, leaving three quarters of the
         // cores idle for a four-row wave. Give each core four independent rows.

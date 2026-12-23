@@ -54,6 +54,19 @@ def shared_fp8_reference(x, l1, l2, clamp):
     return y.float()
 
 
+def _combine_mxfp8_roundtrip(values):
+    """Quantize BF16 Linear2 results by group exponent, then decode into FP32."""
+    groups = values.unflatten(-1, (-1, 32))
+    # The input is BF16 widened to FP32, so the biased exponent has the same bits.
+    exponent = groups.abs().amax(-1, keepdim=True).view(torch.int32) // (1 << 23)
+    code = (exponent - 8).clamp_min(0)
+    scale = torch.exp2(code.float() - 127)
+    scaled = torch.where(code == 0, 0.0, groups / scale)
+    quant = scaled.clamp(-448, 448).to(torch.float8_e4m3fn).float()
+    decoded = torch.where(exponent == 255, float('nan'), quant * scale)
+    return decoded.flatten(-2)
+
+
 def fp4_reference(case):
     """Gather test tokens, compute each rank's experts, and sum route contributions."""
     group = case.buffer.group
@@ -78,6 +91,8 @@ def fp4_reference(case):
             l1 = tuple(t[i] for t in case.l1_weights)
             l2 = tuple(t[i] for t in case.l2_weights)
             values = _expert(inputs[rows], l1, l2, weights[rows, slots], case.activation_clamp, case.buffer.linear2_fp4)
+            if case.combine_quant_mode:
+                values = _combine_mxfp8_roundtrip(values)
             out.index_add_(0, rows, values)
     if group.size() > 1:
         dist.all_reduce(out, group=group)

@@ -86,6 +86,10 @@ constexpr uint32_t kNumCommRowsPerStep = 2;
 constexpr uint32_t kNumPushStages = 32, kNumPushStagesWithEarlyReduce = 3;
 constexpr PipeEvent<PIPE_MTE2, PIPE_MTE3> kPullFull{0};
 constexpr PipeEvent<PIPE_MTE3, PIPE_MTE2> kPullEmpty{0};
+// Two MX push slots use events 3-4 between pull (0-2) and reduce (5-7).
+constexpr PipeEvent<PIPE_MTE2, PIPE_V> kPushInputFull{3};
+constexpr PipeEvent<PIPE_V, PIPE_MTE3> kPushRecordFull{3};
+constexpr PipeEvent<PIPE_MTE3, PIPE_MTE2> kPushEmpty{3};
 // Peer-offset loads consumed by Scalar
 constexpr PipeEvent<PIPE_MTE2, PIPE_S> kPeerOffsetsFull{0};
 
@@ -126,8 +130,9 @@ template <const auto& kWorkspace, bool kRMSNorm, typename rmsnorm_type, bool kFi
 __aicore__ constexpr auto make_reduce_buffer(uint32_t addr = 0, uint32_t end_addr = UBSizeBytes) {
     constexpr auto& kConfig = kWorkspace.config;
     constexpr uint32_t kNumInputs = kConfig.num_topk + (kConfig.num_shared_experts > 0);
-    // Extra FP32 OFF output storage in BF16 row units
-    constexpr uint32_t kNumOutputBF16Rows = not kRMSNorm and std::is_same_v<rmsnorm_type, float> ? sizeof(rmsnorm_type) / sizeof(bfloat16_t) : 0;
+    // Widening a packed MX row in place would overwrite unread channels and scales.
+    constexpr bool kSeparateOutput = not kRMSNorm and (kConfig.combine_mxfp8 or std::is_same_v<rmsnorm_type, float>);
+    constexpr uint32_t kNumOutputBF16Rows = kSeparateOutput ? sizeof(rmsnorm_type) / sizeof(bfloat16_t) : 0;
     constexpr uint32_t kNumBF16Rows = kNumInputs + kNumOutputBF16Rows;
     constexpr uint32_t kNumChannelsPerVector = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
     constexpr uint32_t kReservedBytes = kRMSNorm ? (1 + kFinalCombine) * kConfig.hidden * sizeof(rmsnorm_type) + sizeof(vector_float) : 0;
@@ -142,6 +147,30 @@ __aicore__ constexpr uint32_t final_reduce_stages() {
     constexpr uint32_t kEnd = UBSizeBytes - kDataBlockBytes;
     constexpr uint32_t kFit = kEnd / make_reduce_buffer<kWorkspace, false, rmsnorm_type, true>(0, kEnd).size_per_stage();
     return kFit < kMaxReduceStages ? kFit : kMaxReduceStages;
+}
+
+// Keep the same 2-byte-per-channel UB capacity for routed and shared chunks.
+template <const auto& kWorkspace>
+__aicore__ inline void load_combine_chunk(__ubuf__ bfloat16_t* dst, __gm__ bfloat16_t* base,
+                                          uint32_t slot, uint32_t token, uint32_t first, uint32_t count,
+                                          asc_load_l2_cache_mode hint) {
+    constexpr auto& kConfig = kWorkspace.config;
+    const auto row = base + kConfig.get_combine_m_idx(slot, token) * kConfig.hidden;
+    if constexpr (kConfig.combine_mxfp8) {
+        if (slot < kConfig.num_topk) {
+            auto packed = reinterpret_cast<__ubuf__ uint8_t*>(dst);
+            auto src = reinterpret_cast<__gm__ uint8_t*>(row);
+            if (count == kConfig.hidden) {
+                copy_gm_to_ub(packed, src, 1, kConfig.mx_row_bytes(), kConfig.mx_row_bytes(), hint);
+            } else {
+                copy_gm_to_ub(packed, src + first, 1, count, count, hint);
+                // Every 128-channel slice starts on a scale word, including resumed early reductions.
+                copy_gm_to_ub(packed + count, src + kConfig.hidden + first / 32, 1, count / 32, count / 32, hint);
+            }
+            return;
+        }
+    }
+    copy_gm_to_ub(dst, row + first, 1, count, count * sizeof(bfloat16_t), hint);
 }
 
 // True once all output chunks are issued; when kPreloadStages > 0, preloads ready routes across UB stages
@@ -170,7 +199,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
         __ubuf__ rmsnorm_type* ub_output;
         if constexpr (kRMSNorm)
             ub_output = ub_output_row.ptr() + channel_base;
-        else if constexpr (std::is_same_v<rmsnorm_type, float>)
+        else if constexpr (kConfig.combine_mxfp8 or std::is_same_v<rmsnorm_type, float>)
             ub_output = reinterpret_cast<__ubuf__ rmsnorm_type*>(ub_inputs + kNumInputs * num_chunk_channels);
         else
             ub_output = reinterpret_cast<__ubuf__ rmsnorm_type*>(ub_inputs);
@@ -179,7 +208,8 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
             if (channel_base == 0)
                 wait<PIPE_MTE3, PIPE_V>(kOutputRowEmpty);
         }
-        vf_combine_reduce<kRMSNorm>(ub_inputs, ub_output, num_inputs, num_channels, ub_square_sum.ptr(), channel_base == 0);
+        vf_combine_reduce<kRMSNorm, kConfig.combine_mxfp8, kHasSharedExperts>(
+            ub_inputs, ub_output, num_inputs, num_channels, ub_square_sum.ptr(), channel_base == 0);
         const auto output_row = output + static_cast<uint64_t>(token_idx) * kConfig.hidden;
         if constexpr (kRMSNorm) {
             notify<PIPE_V, PIPE_MTE2>(kReduceInputsEmpty, reduce_stage_idx);
@@ -243,9 +273,9 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                 }
                 for (uint32_t i = kNumInputs; slot.pending and i -- > 0;) {
                     if ((slot.pending & (1u << i)) and (i == kConfig.num_topk ? state.shared_output_ready : is_route_ready(slot.meta[i]))) {
-                        copy_gm_to_ub(ub_reduce_inputs[s].ptr() + static_cast<uint32_t>(asc_popc(slot.valid & ((1u << i) - 1u))) * kConfig.hidden,
-                                      combine_input + kConfig.get_combine_m_idx(i, slot.tok) * kConfig.hidden,
-                                      1, kConfig.hidden, kConfig.hidden * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_DROP);
+                        const uint32_t row = asc_popc(slot.valid & ((1u << i) - 1u));
+                        load_combine_chunk<kWorkspace>(ub_reduce_inputs[s].ptr() + row * kConfig.hidden,
+                            combine_input, i, slot.tok, 0, kConfig.hidden, asc_load_l2_cache_mode::NOTALLOC_DROP);
                         slot.pending &= ~(1u << i);
                     }
                 }
@@ -307,9 +337,8 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                 if (not all_routes_valid and topk_slot_idx < kConfig.num_topk and asc_load_dev(kWorkspace.token_dst_metadata.get_ptr(
                         buffer, token_idx * kConfig.num_topk + topk_slot_idx)) == ~uint32_t{0})
                     continue;
-                const auto src = combine_input + kConfig.get_combine_m_idx(topk_slot_idx, token_idx) * kConfig.hidden + channel_base;
-                copy_gm_to_ub(ub_reduce_inputs[stage_idx].ptr() + num_inputs * num_channels,
-                              src, 1, num_channels, num_channels * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_KEEP);
+                load_combine_chunk<kWorkspace>(ub_reduce_inputs[stage_idx].ptr() + num_inputs * num_channels,
+                    combine_input, topk_slot_idx, token_idx, channel_base, num_channels, asc_load_l2_cache_mode::NOTALLOC_KEEP);
                 ++ num_inputs;
             }
             emit_chunk(stage_idx, token_idx, channel_base, num_inputs, num_channels);
@@ -840,7 +869,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     // Pull SF             3  align(H/32, 32)
     // Peer offsets        1  num_ranks * 8
     // Progress delta      1  32: [1, 0, ..., 0] for atomic publication
-    // Push tokens         3  H * 2
+    // Push rows       BF16: 3 x 2H, MX: up to 2 x (2H + aligned record)
     // Early reduce        2  Remaining UB, rounded down to whole vectors
     // Without early reduction, push expands into available UB up to kNumPushStages
     // Peer offsets and push tokens start at 32-byte boundaries
@@ -860,12 +889,22 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     constexpr ub_ptr<uint32_t> ub_progress_delta(1, kNumUBAlignmentBytes / sizeof(uint32_t), aligned(ub_offsets.offset(1), kNumUBAlignmentBytes));
     constexpr ub_ptr<bfloat16_t> ub_push_token(1, kConfig.hidden, ub_progress_delta.offset(1));
     constexpr ub_ptr<uint64_t> ub_ready_sentinel(1, kDataBlockBytes / sizeof(uint64_t), UBSizeBytes - (kLowLatency ? kDataBlockBytes : 0));
-    static_assert(ub_push_token.offset(kNumPushStagesWithEarlyReduce) <= ub_ready_sentinel.addr, "AIV1 push UB overflow");
-    constexpr auto ub_reduce_inputs = make_reduce_buffer<kWorkspace, kRMSNorm, rmsnorm_type>(ub_push_token.offset(kNumPushStagesWithEarlyReduce));
+    constexpr uint32_t kMXSlotBytes = kConfig.hidden * sizeof(bfloat16_t) + kConfig.mx_row_bytes();
+    constexpr uint32_t kDoubleEnd = ub_push_token.addr + 2 * kMXSlotBytes;
+    constexpr uint32_t kRmsReserve = kRMSNorm ? 2 * kConfig.hidden * sizeof(rmsnorm_type) + sizeof(vector_float) : 0;
+    constexpr bool kDoubleFits = kDoubleEnd + kRmsReserve <= ub_ready_sentinel.addr and
+        (kLowLatency or make_reduce_buffer<kWorkspace, kRMSNorm, rmsnorm_type>(kDoubleEnd).shape_n > 0);
+    constexpr uint32_t kMXStages = kDoubleFits ? 2 : 1;
+    constexpr uint32_t kPushEnd = kConfig.combine_mxfp8 ? ub_push_token.addr + kMXStages * kMXSlotBytes :
+        ub_push_token.offset(kNumPushStagesWithEarlyReduce);
+    static_assert(kPushEnd <= ub_ready_sentinel.addr, "AIV1 push UB overflow");
+    constexpr auto ub_reduce_inputs = make_reduce_buffer<kWorkspace, kRMSNorm, rmsnorm_type>(kPushEnd);
     if constexpr (not kLowLatency and kRMSNorm)
         static_assert(ub_reduce_inputs.addr + kConfig.hidden * (2 * sizeof(rmsnorm_type)) + sizeof(vector_float) <= UBSizeBytes);
     constexpr uint32_t num_push_stages_in_ub = (ub_ready_sentinel.addr - ub_push_token.addr) / ub_push_token.size_per_stage();
-    constexpr uint32_t num_push_stages = kLowLatency ? (num_push_stages_in_ub < kNumPushStages ? num_push_stages_in_ub : kNumPushStages) : kNumPushStagesWithEarlyReduce;
+    constexpr uint32_t kLowLatencyStages = num_push_stages_in_ub < kNumPushStages ? num_push_stages_in_ub : kNumPushStages;
+    constexpr uint32_t num_push_stages = kConfig.combine_mxfp8 ? kMXStages :
+        (kLowLatency ? kLowLatencyStages : kNumPushStagesWithEarlyReduce);
 
     static_assert(kLowLatency or (ub_reduce_inputs.offset(kNumReduceStages) <= UBSizeBytes and ub_reduce_inputs.shape_n > 0), "AIV1 UB overflow");
 
@@ -875,6 +914,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     notify_intra_block<PIPE_S, 1, kNumEpilogueStages>(kLinear2Empty);
     notify<PIPE_V, PIPE_MTE2>(kTopkEmpty);
     notify<PIPE_MTE3, PIPE_MTE2, kNumPullStages>(kPullEmpty);
+    if constexpr (kConfig.combine_mxfp8)
+        notify<PIPE_MTE3, PIPE_MTE2, kMXStages>(kPushEmpty);
 
     const auto routed_output = kWorkspace.routed.output.get_ptr(buffer);
 
@@ -1160,7 +1201,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     };
     CombinePushState push{.m_idx_in_block = core_idx};
 
-    // Send BF16 rows
+    // Return each routed row to its original slot. Completion covers both data and scales.
     const auto advance_combine_push = [&]() __aicore__ {
         if (push.pool_block_idx == num_routed_m_blocks or (push.m_idx_in_block == core_idx and
                 not comm::is_block_ready<kWorkspace>(buffer, layout::kLinear2Ready,
@@ -1184,22 +1225,34 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             const uint32_t combine_m_idx = combine_metadata & 0x00ffffffu;
             const auto src = src_block + m_idx_in_block * kConfig.hidden;
 
-            // Load a BF16 output row
-            asc_lock(PIPE_MTE2, stage_idx);
-            copy_gm_to_ub(ub_push_token[stage_idx], src,
-                          kConfig.hidden * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_DROP);
-            asc_unlock(PIPE_MTE2, stage_idx);
-
             const uint32_t dst_rank_idx = combine_metadata >> 24;
             const auto dst = layout::SymBuffer::map(
                 kWorkspace.combine_input.get_ptr(buffer, static_cast<uint64_t>(combine_m_idx) * kConfig.hidden),
                 dst_rank_idx, ub_offsets.ptr());
 
-            // Push the BF16 row to its source rank through the mapped UBMEM address
-            asc_lock(PIPE_MTE3, stage_idx);
-            copy_ub_to_gm(dst, ub_push_token[stage_idx].ptr(), 1, kConfig.hidden,
-                          kConfig.hidden * sizeof(bfloat16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
-            asc_unlock(PIPE_MTE3, stage_idx);
+            if constexpr (kConfig.combine_mxfp8) {
+                const ub_ptr<bfloat16_t> input(1, kConfig.hidden, ub_push_token.addr + stage_idx * kMXSlotBytes);
+                auto record = reinterpret_cast<__ubuf__ uint8_t*>(input.ptr() + kConfig.hidden);
+                wait<PIPE_MTE3, PIPE_MTE2>(kPushEmpty, stage_idx);
+                copy_gm_to_ub(input, src, kConfig.hidden * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_DROP);
+                notify<PIPE_MTE2, PIPE_V>(kPushInputFull, stage_idx);
+                wait<PIPE_MTE2, PIPE_V>(kPushInputFull, stage_idx);
+                vf_pack_combine_mxfp8<kConfig.hidden>(input.ptr(), record);
+                notify<PIPE_V, PIPE_MTE3>(kPushRecordFull, stage_idx);
+                wait<PIPE_V, PIPE_MTE3>(kPushRecordFull, stage_idx);
+                copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(dst), record, 1, kConfig.mx_row_bytes(),
+                              kConfig.mx_row_bytes(), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+                notify<PIPE_MTE3, PIPE_MTE2>(kPushEmpty, stage_idx);
+            } else {
+                asc_lock(PIPE_MTE2, stage_idx);
+                copy_gm_to_ub(ub_push_token[stage_idx], src,
+                              kConfig.hidden * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_DROP);
+                asc_unlock(PIPE_MTE2, stage_idx);
+                asc_lock(PIPE_MTE3, stage_idx);
+                copy_ub_to_gm(dst, ub_push_token[stage_idx].ptr(), 1, kConfig.hidden,
+                              kConfig.hidden * sizeof(bfloat16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+                asc_unlock(PIPE_MTE3, stage_idx);
+            }
         }
 
         if (push.m_idx_in_block >= push.valid_m) {
@@ -1268,6 +1321,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         }
         return false;
     }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
+    if constexpr (kConfig.combine_mxfp8)
+        wait<PIPE_MTE3, PIPE_MTE2, kMXStages>(kPushEmpty);
     if constexpr (kLowLatency) {
         if constexpr (not kRMSNorm)
             notify<PIPE_MTE3, PIPE_MTE2, final_reduce_stages<kWorkspace, rmsnorm_type>()>(kReduceEmpty);
@@ -1290,14 +1345,16 @@ template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
           uint32_t kNumMaxTokensPerRank, uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
           bool kLowLatency, uint32_t kNumMaxProgressBlocks = 0, typename rmsnorm_type = bfloat16_t, bool kRMSNorm = false,
           bool kLinear1FP4 = false, bool kLinear2FP4 = false, bool kSharedW8A8 = false, bool kDirectRoutedFP4 = false,
-          bool kOverlapSharedDispatch = false, bool kShortRoutedK = false>
+          bool kOverlapSharedDispatch = false, bool kShortRoutedK = false, bool kCombineMXFP8 = false>
 __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ int32_t* cumulative_local_expert_recv_stats,
                                             const layout::Weights weights, uint32_t num_tokens, float activation_clamp,
                                             layout::SymBuffer sym_buffer,
                                             __gm__ rmsnorm_type* rms_weight, float rms_eps) {
     static constexpr layout::Workspace kWorkspace{
-        {kNumRanks, kNumExperts, kNumSharedExperts, kNumMaxTokensPerRank, kNumTopk, kHidden, kIntermediateHidden, kLinear1FP4, kLinear2FP4, kSharedW8A8}, kNumMaxProgressBlocks};
+        {kNumRanks, kNumExperts, kNumSharedExperts, kNumMaxTokensPerRank, kNumTopk, kHidden, kIntermediateHidden,
+         kLinear1FP4, kLinear2FP4, kSharedW8A8, kCombineMXFP8}, kNumMaxProgressBlocks};
     constexpr auto& kConfig = kWorkspace.config;
+    static_assert(not kCombineMXFP8 or (kLinear1FP4 and kLinear2FP4 and kConfig.mx_row_bytes() <= 2 * kHidden));
     static_assert(kWorkspace.num_max_progress_blocks >= kConfig.get_num_max_progress_blocks());
 
     static_assert(kConfig.get_num_max_m_blocks() < 0x00ffffffu);

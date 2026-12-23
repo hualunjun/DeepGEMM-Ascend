@@ -91,9 +91,11 @@ class MegaMoECase:
     def __init__(self, group, hidden, intermediate_hidden, num_experts, num_topk,
                  num_max_tokens_per_rank, num_shared_experts=0, activation_clamp=7.0,
                  with_baseline=True, base=None, rms_norm=False,
-                 out_dtype=torch.bfloat16, rms_eps=None, routing='uniform', mma_type='fp8xfp4', shared_w8a8=False):
+                 out_dtype=torch.bfloat16, rms_eps=None, routing='uniform', mma_type='fp8xfp4', shared_w8a8=False,
+                 combine_quant_mode=0):
         assert not rms_norm or rms_eps is not None, 'rms_eps is required when rms_norm is enabled'
         self.routing = routing
+        self.combine_quant_mode = combine_quant_mode
         rank_idx, num_ranks = group.rank(), group.size()
         num_experts_per_rank = num_experts // num_ranks
         self.buffer = deep_gemm.SymmBuffer(
@@ -169,16 +171,19 @@ class MegaMoECase:
         buffer.topk_weights[:num_tokens].copy_(self.topk_weights)
         self.y = torch.empty((num_tokens, buffer.hidden), dtype=self.out_dtype, device='npu')
 
-    def run_fused(self, cumulative_local_expert_recv_stats=None, out=None, use_rms_norm=True, low_latency=None):
+    def run_fused(self, cumulative_local_expert_recv_stats=None, out=None, use_rms_norm=True, low_latency=None,
+                  combine_quant_mode=None):
         out = self.y if out is None else out
         rms_weight = self.rms_weight if use_rms_norm else None
+        if combine_quant_mode is None:
+            combine_quant_mode = self.combine_quant_mode
         deep_gemm.fp8_fp4_mega_moe(
             out, self.transformed_l1_weights, self.transformed_l2_weights, self.buffer,
             shared_l1_weights=self.transformed_shared_l1_weights,
             shared_l2_weights=self.transformed_shared_l2_weights,
             cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats, activation_clamp=self.activation_clamp,
             rms_weight=rms_weight, rms_eps=self.rms_eps if rms_weight is not None else None,
-            low_latency=low_latency)
+            low_latency=low_latency, combine_quant_mode=combine_quant_mode)
         return out
 
     def run_baseline(self, synchronize_compile=False):
@@ -267,8 +272,20 @@ def check_correctness(case, num_runs, low_latency=None):
         # Alternate inputs, ending on the original seed for benchmarking
         seed_offset = run_idx % 2 if run_idx < num_runs + 1 else 0
         case.create_inputs(case.y.size(0), seed_offset=seed_offset)
+        if case.combine_quant_mode and seed_offset and case.y.size(0):
+            # Invalid routes have no packed row. Exercise zero routed rows and
+            # noncontiguous valid slots without changing the benchmark input.
+            case.topk_idx[0].fill_(-1)
+            case.topk_idx[1:2, ::2].fill_(-1)
+            buffer.topk_idx[:case.y.size(0)].copy_(case.topk_idx)
         case.y.fill_(float('nan'))
+        if case.combine_quant_mode and run_idx == 0:
+            # Reuse the same allocation and check that MX writes do not affect a subsequent BF16 launch.
+            bf16_before = case.run_fused(out=torch.empty_like(case.y), low_latency=low_latency, combine_quant_mode=0)
         output = case.run_fused(stats, low_latency=low_latency)
+        if case.combine_quant_mode and run_idx == 0:
+            bf16_after = case.run_fused(out=torch.empty_like(case.y), low_latency=low_latency, combine_quant_mode=0)
+            assert torch.equal(bf16_before.view(torch.int16), bf16_after.view(torch.int16)), 'BF16 changed after MXFP8'
         if seed_offset not in references:
             if case.rms_weight is not None:
                 unnormalized = case.run_fused(out=torch.full_like(output, float('nan')), use_rms_norm=False,
@@ -338,9 +355,10 @@ def benchmark(case, skip_baseline_timing=False, low_latency=None):
         num_hbm_bytes += 3 * hidden * intermediate * shared / (2 if buffer.linear1_fp4 else 1)
         num_hbm_bytes += num_tokens * (input_width + 2 * hidden + 2 * intermediate_width * shared)
     num_hbm_bytes += num_tokens * hidden * (case.y.element_size() - 2)
-    # Remote activation pulls + BF16 pushes; exclude local routes, SFs, metadata and cache effects
+    # Remote payload bytes, including dispatch scales and any padding in the MX push.
     num_remote_tokens = num_recv_tokens - int(recv_counts[buffer.group.rank()].sum())
-    num_comm_bytes = num_remote_tokens * (input_width + 2 * hidden)
+    push_bytes = hidden + ((hidden // 32 + 31) // 32) * 32 if case.combine_quant_mode else 2 * hidden
+    num_comm_bytes = num_remote_tokens * (input_width + hidden // 32 + push_bytes)
     local_stats = torch.tensor((prof.dur_us, baseline_us, flops, num_hbm_bytes, num_comm_bytes, on_us),
                                dtype=torch.float32, device='npu')
     rank_stats = [torch.empty_like(local_stats) for _ in range(buffer.group.size())]
@@ -384,7 +402,7 @@ def test(local_rank, args):
         case = MegaMoECase(group, hidden, intermediate_hidden, num_experts, num_topk, num_max_tokens, shared,
                            activation_clamp=clamp, with_baseline=with_reference,
                            mma_type=args.mma_type, shared_w8a8=args.shared_w8a8, base=base, routing=args.routing, rms_norm=args.rms_norm, rms_eps=args.rms_eps,
-                           out_dtype=getattr(torch, args.out_dtype))
+                           out_dtype=getattr(torch, args.out_dtype), combine_quant_mode=args.combine_quant_mode)
         def prepare(num_tokens):
             case.buffer.destroy()
             case.buffer = deep_gemm.SymmBuffer(
@@ -399,6 +417,8 @@ def test(local_rank, args):
                 for config in configs[local_rank::args.num_processes]:
                     prepare(config[3])
                     case.run_fused(low_latency=args.low_latency)
+                    if not args.skip_correctness and case.combine_quant_mode:
+                        case.run_fused(low_latency=args.low_latency, combine_quant_mode=0)
                     if args.rms_norm:
                         case.run_fused(use_rms_norm=False, low_latency=args.low_latency)
                     if not args.skip_correctness and args.low_latency is None and config[3] <= 4096:
@@ -411,7 +431,8 @@ def test(local_rank, args):
                 case_idx += 1
                 routing_tag = f' | routing={args.routing}' if args.routing != 'uniform' else ''
                 config = (f'[{case_idx:>{case_width}}/{len(args.configs)}] H/I={hidden:4}/{intermediate_hidden:4} | E={num_experts:3} | '
-                          f'topk={num_topk:2} | shared={shared} | mma_type={args.mma_type} | tokens={num_tokens:5} | RMSNorm={args.rms_norm}{routing_tag}')
+                          f'topk={num_topk:2} | shared={shared} | mma_type={args.mma_type} | combine={args.combine_quant_mode} | '
+                          f'tokens={num_tokens:5} | RMSNorm={args.rms_norm}{routing_tag}')
                 if local_rank == 0:
                     print(f'{config} | ', end='', flush=True)
                 prepare(num_tokens)
@@ -453,6 +474,8 @@ if __name__ == '__main__':
     parser.add_argument('--out-dtype', choices=('bfloat16', 'float32'), default='bfloat16')
 
     parser.add_argument('--shared-w8a8', action='store_true')
+    parser.add_argument('--combine-quant-mode', type=int, choices=(0, 1), default=0,
+                        help='routed combine format: 0 BF16, 1 MXFP8 E4M3FN (W4A4 only)')
     parser.add_argument('--mma-type', default='fp8xfp4',
                         choices=('fp8xfp4', 'fp8xfp4+fp8xfp4', 'fp4xfp4+fp8xfp4', 'fp4xfp4+fp4xfp4'))
 

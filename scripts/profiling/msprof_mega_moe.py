@@ -34,11 +34,13 @@ def worker(local_rank, args):
 
     rank, world_size, group = init_dist(local_rank, args.ranks)
     metadata = dict(rank=rank, local_rank=local_rank, world_size=world_size,
-                    node_rank=int(os.getenv('RANK', 0)), pid=os.getpid(), case=args.case, mma_type=args.mma_type)
+                    node_rank=int(os.getenv('RANK', 0)), pid=os.getpid(), case=args.case, mma_type=args.mma_type,
+                    combine_quant_mode=args.combine_quant_mode, shared_w8a8=args.shared_w8a8)
     (args.output / 'workers' / f'{os.getpid()}.json').write_text(json.dumps(metadata))
     case = None
     try:
-        case = MegaMoECase(group, *args.case, with_baseline=False, mma_type=args.mma_type)
+        case = MegaMoECase(group, *args.case, with_baseline=False, mma_type=args.mma_type,
+                           combine_quant_mode=args.combine_quant_mode, shared_w8a8=args.shared_w8a8)
         case.create_inputs(args.case[4])
         for _ in range(args.warmups):
             case.run_fused()
@@ -216,6 +218,8 @@ def main():
     parser.add_argument('--export-ranks', type=int, nargs='+', help='select global ranks for offline export')
     parser.add_argument('--mma-type', default='fp8xfp4',
                         choices=('fp8xfp4', 'fp8xfp4+fp8xfp4', 'fp4xfp4+fp8xfp4', 'fp4xfp4+fp4xfp4'))
+    parser.add_argument('--combine-quant-mode', type=int, choices=(0, 1), default=0)
+    parser.add_argument('--shared-w8a8', action='store_true')
     parser.add_argument('--ranks', type=int, default=8, help='number of local workers per node; use 8 on each of four nodes for EP32')
     parser.add_argument('--case', type=lambda s: tuple(map(int, s.split(','))),
                         default=(4096, 2048, 64, 6, 8192, 1), metavar='H,I,E,K,T,S')
@@ -249,6 +253,7 @@ def main():
         subprocess.run(['msprof', '--instr-profiling=on', f'--output={args.capture}',
                         sys.executable, str(Path(__file__).resolve()), '--launch-only', '--output', str(node_output),
                         '--ranks', str(args.ranks), '--mma-type', args.mma_type, '--case', ','.join(map(str, args.case)),
+                        '--combine-quant-mode', str(args.combine_quant_mode), *(['--shared-w8a8'] if args.shared_w8a8 else []),
                         '--warmups', str(args.warmups), '--iters', str(args.iters)], cwd=ROOT, check=True)
         output = node_output
     else:

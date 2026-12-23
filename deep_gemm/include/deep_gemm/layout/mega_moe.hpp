@@ -57,6 +57,10 @@ struct Config {
     bool linear1_fp4 = false;
     bool linear2_fp4 = false;
     bool shared_w8a8 = false;  // Separate FP8 shared input alongside routed FP4
+    bool combine_mxfp8 = false;
+
+    // H is a multiple of 512. Append one E8M0 per MX32 group and align the DMA.
+    constexpr __aicore__ uint32_t mx_row_bytes() const { return hidden + aligned(hidden / 32, 32u); }
     constexpr bool shared_l1_fp4() const { return linear1_fp4 and not shared_w8a8; }
     constexpr bool shared_l2_fp4() const { return linear2_fp4 and not shared_w8a8; }
     constexpr bool shared_l2_needs_dequant() const { return shared_l1_fp4() and not linear2_fp4; }
@@ -259,7 +263,8 @@ public:
         .output = {next_offset, config.num_ring_rows * config.hidden, kNumBufferAlignmentBytes},
     };
 
-    // One BF16 slot per route, plus one combined shared slot
+    // Keep the BF16 stride even for MXFP8 so a view can switch modes between launches.
+    // Routed MX slots store [H E4M3 bytes | H/32 E8M0 bytes | padding]. Shared stays BF16.
     Buffer<bf16_t> combine_input{
         next_offset, static_cast<uint64_t>(config.num_topk + (config.num_shared_experts > 0)) * config.num_max_tokens_per_rank * config.hidden,
         kNumBufferAlignmentBytes};

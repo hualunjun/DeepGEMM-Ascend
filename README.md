@@ -163,6 +163,27 @@ MQA scoring for the DeepSeek Lightning Indexer. The kernel is FIX-pipe bound rat
 
 Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked over EP8 with top-k=6 (each token routed to 6 experts) and one shared expert; all values are averaged across 8 ranks.
 
+For W4A4 (`mma_type="fp4xfp4+fp4xfp4"`), choose the routed combine format per call
+with `deep_gemm.fp8_fp4_mega_moe(..., combine_quant_mode=1)`. The default `0` sends
+BF16. Mode `1` packs each routed BF16 Linear2 row as MXFP8 E4M3FN with one E8M0
+scale per 32 channels. At H=5120 the return payload is 5280 bytes per route
+instead of 10240. The symmetric buffer allocation stays the same.
+
+Use the same mode on every rank. Local routed rows follow the same quantization
+as remote rows. Routing weights are already applied before Linear2. The receiver
+decodes each routed row, accumulates in FP32, adds any local BF16 shared output,
+and writes the requested output dtype. This option is independent of `shared_w8a8`.
+
+To check the MXFP8 path on an idle EP8 group, run
+
+```bash
+python3 tests/test_mega_moe.py --num-processes 8 --hidden 5120 --intermediate-hidden 2304 \
+    --num-experts 96 --num-topk 6 --num-tokens 64 --num-shared-experts 1 \
+    --mma-type fp4xfp4+fp4xfp4 --shared-w8a8 --combine-quant-mode 1 --skip-prof
+```
+
+The following benchmark uses the default BF16 combine.
+
 | #Experts | Hidden | Intermediate | Tokens | Latency (us) | Computation (TFLOPS) | Memory bandwidth (GB/s) | Communication bandwidth (GB/s) |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | 96 | 5120 | 2304 | 64 | 138.7 | 228.5 | 1850.0 | 37.5 |

@@ -215,13 +215,22 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      fast_math: bool = True,
                      rms_weight: torch.Tensor | None = None,
                      *, rms_eps: float | None = None,
-                     low_latency: bool | None = None) -> None:
+                     low_latency: bool | None = None,
+                     combine_quant_mode: int = 0) -> None:
     """Combine into BF16/FP32 y, optionally applying FP32 RMSNorm with matching rms_weight.
 
     If `low_latency` is specified, all ranks in the group must pass the same value;
     `low_latency=True` requires `y.size(0) <= 4096` with unique experts per token.
+
+    All ranks must use the same combine_quant_mode. Mode 0 returns BF16 routed rows.
+    Mode 1 requires fp4xfp4+fp4xfp4 and returns routed rows as MXFP8 E4M3FN with
+    one E8M0 scale per 32 channels. Shared rows stay BF16. Both modes sum in FP32.
     """
     assert sym_buffer.buffer is not None and sym_buffer.handle is not None
+    if combine_quant_mode not in (0, 1):
+        raise ValueError('combine_quant_mode must be 0 (BF16) or 1 (MXFP8)')
+    if combine_quant_mode and not sym_buffer.linear2_fp4:
+        raise ValueError('combine_quant_mode=1 requires mma_type="fp4xfp4+fp4xfp4"')
     _C.fp8_fp4_mega_moe(
         y,
         l1_weights, l2_weights,
@@ -235,5 +244,5 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         recipe,
         activation, activation_clamp,
         fast_math,
-        rms_weight, rms_eps, low_latency, sym_buffer.mma_type, sym_buffer.shared_w8a8
+        rms_weight, rms_eps, low_latency, sym_buffer.mma_type, sym_buffer.shared_w8a8, combine_quant_mode
     )

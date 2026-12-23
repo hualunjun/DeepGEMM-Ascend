@@ -169,8 +169,114 @@ __simd_callee__ inline void load_as_float(vector_float& value, __ubuf__ rmsnorm_
     }
 }
 
-// Combine BF16 inputs in their fixed route order; input stride is num_channels
-template <bool kRMSNorm, typename rmsnorm_type>
+// MX32 communication uses the largest biased BF16 exponent, not the SwiGLU amax rule.
+// Deinterleaving turns each group of 32 into a pair of 16-lane data blocks.
+template <uint32_t kHidden>
+__simd_vf__ inline void vf_pack_combine_mxfp8(__ubuf__ bfloat16_t* input, __ubuf__ uint8_t* record) {
+    static_assert(kHidden % 256 == 0);
+    const auto mask32 = asc_create_mask_b32(PAT_ALL);
+    const auto mask16 = asc_create_mask_b16(PAT_ALL);
+    const auto mask8 = asc_create_mask_b8(PAT_ALL);
+    vector_uint16_t group, exponent_mask, emax, bias;
+    asc_arange(reinterpret_cast<vector_int16_t&>(group), 0);
+    asc_shiftright_scalar(group, group, 4, mask16);
+    asc_duplicate_scalar(exponent_mask, uint16_t{0x7f80});
+    asc_duplicate_scalar(emax, uint16_t{8 << 7});
+    asc_duplicate_scalar(bias, uint16_t{254 << 7});
+    auto scales = record + kHidden;
+    vector_store_unalign scale_store;
+    for (uint32_t c = 0; c < kHidden; c += 256) {
+        vector_bfloat16_t even, odd;
+        asc_loadalign_deintlv(even, odd, input + c);
+        vector_uint16_t e0, e1, maximum, scale_exp, inverse, expanded;
+        asc_and(e0, reinterpret_cast<vector_uint16_t&>(even), exponent_mask, mask16);
+        asc_and(e1, reinterpret_cast<vector_uint16_t&>(odd), exponent_mask, mask16);
+        asc_max(maximum, e0, e1, mask16);
+        asc_reduce_max_datablock(maximum, maximum, mask16);
+        vector_bool nonfinite, zero;
+        asc_eq_scalar(nonfinite, maximum, uint16_t{0x7f80}, mask16);
+        asc_eq_scalar(zero, maximum, uint16_t{0}, mask16);
+        asc_max(maximum, maximum, emax, mask16);
+        asc_sub(scale_exp, maximum, emax, mask16);
+        asc_sub(inverse, bias, scale_exp, mask16);
+        asc_duplicate_scalar_merge(inverse, uint16_t{0x7f81}, nonfinite);
+        asc_duplicate_scalar_merge(inverse, uint16_t{0}, zero);
+        asc_shiftright_scalar(scale_exp, scale_exp, 7, mask16);
+        asc_duplicate_scalar_merge(scale_exp, uint16_t{255}, nonfinite);
+        vector_uint8_t scale_bytes;
+        asc_pack_to_low(scale_bytes, scale_exp);
+        asc_storeunalign_postupdate(scales, scale_store, scale_bytes, 8);
+
+        asc_gather(expanded, inverse, group);
+        asc_mul(even, even, reinterpret_cast<vector_bfloat16_t&>(expanded), mask16);
+        asc_mul(odd, odd, reinterpret_cast<vector_bfloat16_t&>(expanded), mask16);
+        vector_float values[4];
+        asc_bfloat162float(values[0], even, mask16);
+        asc_bfloat162float(values[1], odd, mask16);
+        asc_bfloat162float_v2(values[2], even, mask16);
+        asc_bfloat162float_v2(values[3], odd, mask16);
+        // Exponent-only scaling can reach 510. Do not depend on the caller's
+        // FP8 overflow mode, which can encode finite outliers as NaNs.
+        #pragma unroll
+        for (uint32_t i = 0; i < 4; ++i) {
+            asc_min_scalar(values[i], values[i], 448.0f, mask32);
+            asc_max_scalar(values[i], values[i], -448.0f, mask32);
+        }
+        vector_fp8_e4m3fn_t packed[4];
+        asc_float2e4m3_rn_sat(packed[0], values[0], mask8);
+        asc_float2e4m3_rn_sat_v2(packed[1], values[1], mask8);
+        asc_float2e4m3_rn_sat_v3(packed[2], values[2], mask8);
+        asc_float2e4m3_rn_sat_v4(packed[3], values[3], mask8);
+        auto& bytes = reinterpret_cast<vector_uint8_t(&)[4]>(packed);
+        vector_uint8_t output;
+        asc_or(output, bytes[0], bytes[1], mask8);
+        asc_or(output, output, bytes[2], mask8);
+        asc_or(output, output, bytes[3], mask8);
+        asc_storealign(record + c, output, mask8);
+    }
+    constexpr uint32_t kPadding = aligned(kHidden / 32, 32u) - kHidden / 32;
+    if constexpr (kPadding > 0) {
+        vector_uint8_t zeros;
+        asc_duplicate_scalar(zeros, uint8_t{0});
+        asc_storeunalign_postupdate(scales, scale_store, zeros, kPadding);
+    }
+    asc_storeunalign_post_postupdate(scales, scale_store, 0);
+}
+
+// One 32-bit scale word covers the two FP32 vectors consumed by this iteration.
+__simd_callee__ inline void accumulate_combine_mxfp8(__ubuf__ uint8_t* row, uint32_t num_channels,
+                                                    uint32_t channel_idx, vector_float& sum0, vector_float& sum1) {
+    const auto mask = asc_create_mask_b32(PAT_ALL);
+    vector_uint32_t word, shifts, byte_mask;
+    asc_loadalign_brc(word, reinterpret_cast<__ubuf__ uint32_t*>(row + num_channels + channel_idx / 32));
+    asc_arange(reinterpret_cast<vector_int32_t&>(shifts), 0);
+    asc_shiftright_scalar(shifts, shifts, 5, mask);
+    asc_shiftleft_scalar(shifts, shifts, 3, mask);
+    asc_duplicate_scalar(byte_mask, 255u);
+    #pragma unroll
+    for (uint32_t half_idx = 0; half_idx < 2; ++half_idx) {
+        vector_uint32_t shift, scale;
+        asc_add_scalar(shift, shifts, half_idx * 16, mask);
+        asc_shiftright(scale, word, reinterpret_cast<vector_int32_t&>(shift), mask);
+        asc_and(scale, scale, byte_mask, mask);
+        vector_bool nonfinite;
+        asc_eq_scalar(nonfinite, scale, 255u, mask);
+        asc_shiftleft_scalar(scale, scale, 23, mask);
+        asc_duplicate_scalar_merge(scale, 0x7fc00000u, nonfinite);
+        vector_fp8_e4m3fn_t data;
+        vector_float value;
+        asc_loadalign_unpack4(data, reinterpret_cast<__ubuf__ float8_e4m3_t*>(row + channel_idx + half_idx * 64));
+        asc_e4m32float(value, data, mask, ASC_DISPERSE_FIRST_QUARTER);
+        asc_mul(value, value, reinterpret_cast<vector_float&>(scale), mask);
+        if (half_idx == 0)
+            asc_add(sum0, sum0, value, mask);
+        else
+            asc_add(sum1, sum1, value, mask);
+    }
+}
+
+// Valid routes are packed in slot order, followed by the optional BF16 shared row.
+template <bool kRMSNorm, bool kCombineMXFP8, bool kHasShared, typename rmsnorm_type>
 __simd_vf__ inline void vf_combine_reduce(__ubuf__ bfloat16_t* inputs, __ubuf__ rmsnorm_type* output,
                                           uint32_t num_inputs, uint32_t num_channels, __ubuf__ float* row_square_sum, bool is_first_chunk) {
     constexpr uint32_t kNumChannelsPerVector = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
@@ -192,8 +298,15 @@ __simd_vf__ inline void vf_combine_reduce(__ubuf__ bfloat16_t* inputs, __ubuf__ 
         vector_float sum0, sum1;
         asc_duplicate_scalar(sum0, 0.0f);
         asc_duplicate_scalar(sum1, 0.0f);
-        auto input_ptr = inputs + channel_idx;
-        for (uint32_t input_idx = 0; input_idx < num_inputs; ++ input_idx) {
+        uint32_t input_idx = 0;
+        if constexpr (kCombineMXFP8) {
+            for (; input_idx < num_inputs - kHasShared; ++input_idx) {
+                auto row = reinterpret_cast<__ubuf__ uint8_t*>(inputs + input_idx * num_channels);
+                accumulate_combine_mxfp8(row, num_channels, channel_idx, sum0, sum1);
+            }
+        }
+        auto input_ptr = inputs + input_idx * num_channels + channel_idx;
+        for (; input_idx < num_inputs; ++ input_idx) {
             vector_bfloat16_t value;
             vector_float value0, value1;
             asc_loadalign_postupdate(value, input_ptr, num_channels);

@@ -28,7 +28,7 @@ struct MQALogitsConfig {
 // The source layer consumes token positions and publishes sequence-local block IDs.
 // Both outputs are produced by the same AIC/AIV launch.
 static void launch_mqa_candidate_topk(
-    const MQALogitsConfig& config, uint32_t rows, uint32_t num_kv_tokens,
+    const MQALogitsConfig& config, bool is_fp4, uint32_t rows, uint32_t num_kv_tokens,
     uint32_t page_size, uint32_t block_size, uint32_t block_topk,
     uint32_t weight_stride, uint32_t table_stride, uint64_t page_stride,
     void* q, void* kv, void* sf_q, void* sf_kv, void* weights,
@@ -55,10 +55,10 @@ static void launch_mqa_candidate_topk(
 #include <deep_gemm/mqa_logits.hpp>
 using namespace deep_gemm;
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&mqa_candidate_topk_impl<{}, {}, {}, {}, {}, {}>);
+    auto p = reinterpret_cast<void*>(&mqa_candidate_topk_impl<{}, {}, {}, {}, {}, {}, {}>);
 }}
 )", config.launch_options.num_blocks.value(), page_size, block_size, kv_capacity,
-        global_indices ? "true" : "false", row_major ? "true" : "false");
+        global_indices ? "true" : "false", row_major ? "true" : "false", is_fp4 ? "true" : "false");
     constexpr auto name = "mqa_candidate_topk";
     if (runtime->get_dry_run()) {
         jit->compile_without_load(name, code);
@@ -115,15 +115,21 @@ static void __instantiate() {{
     }
     const auto kernel = jit->compile(name, code);
 
-    const uint32_t qk_stride = desc.is_fp4 ? desc.head_dim / 2u : desc.head_dim;
-    jit->launch(kernel, config.launch_options,
-                desc.num_q_tokens, desc.num_kv_tokens,
-                gm_ptr<uint8_t>{static_cast<uint64_t>(qk_stride), reinterpret_cast<uintptr_t>(q)},
-                gm_ptr<uint8_t>{static_cast<uint64_t>(qk_stride), reinterpret_cast<uintptr_t>(kv)},
-                sf_q, sf_kv,
-                gm_ptr<uint8_t>{static_cast<uint64_t>(weights_stride), reinterpret_cast<uintptr_t>(weights)},
-                gm_ptr<uint8_t>{static_cast<uint64_t>(logits_stride), reinterpret_cast<uintptr_t>(logits)},
-                cu_seq_len_k_start, cu_seq_len_k_end, topk);
+    // The stride counts storage elements, including pairs of packed FP4 values.
+    const auto launch = [&]<typename QK>(uint32_t stride) {
+        jit->launch(kernel, config.launch_options,
+                    desc.num_q_tokens, desc.num_kv_tokens,
+                    gm_ptr<QK>{stride, reinterpret_cast<uintptr_t>(q)},
+                    gm_ptr<QK>{stride, reinterpret_cast<uintptr_t>(kv)},
+                    sf_q, sf_kv,
+                    gm_ptr<uint8_t>{static_cast<uint64_t>(weights_stride), reinterpret_cast<uintptr_t>(weights)},
+                    gm_ptr<uint8_t>{static_cast<uint64_t>(logits_stride), reinterpret_cast<uintptr_t>(logits)},
+                    cu_seq_len_k_start, cu_seq_len_k_end, topk);
+    };
+    if (desc.is_fp4)
+        launch.operator()<c10::Float4_e2m1fn_x2>(desc.head_dim / 2u);
+    else
+        launch.operator()<c10::Float8_e4m3fn>(desc.head_dim);
 }
 
 struct PagedMQALogitsDesc {

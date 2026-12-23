@@ -185,7 +185,7 @@ __simd_callee__ inline void select_positions(__ubuf__ uint16_t* src, __ubuf__ ui
     asc_or(pivot, pivot, lower, all);
 
     if constexpr (Filtered) {
-        static_assert(Blocks && Permuted);
+        static_assert(Blocks);  // Filtered rows have room for count extra positions.
         lows = positions + k;
         count = filter_positions(src, lows, count, pivot, reinterpret_cast<__ubuf__ uint32_t*>(positions));
     }
@@ -391,14 +391,15 @@ __aicore__ inline void prepare_row(__ubuf__ uint16_t* row_keys, __ubuf__ uint16_
                                    __ubuf__ int32_t* packed, uint32_t count, uint32_t k,
                                    __ubuf__ PageOrder* order = nullptr) {
     const uint32_t warmup = k <= 512 ? 2u : (k <= 1024 ? 3u : 4u);
-    if (MatchPages && count > warmup * 2048) {
+    if ((MatchPages || Filtered) && count > warmup * 2048) {
         if constexpr (Filtered) {
             ascendc_assert(count <= 16384 && k == 512, "Cached MQA requires Top512 and at most eight pages");
-            build_cached_order(order, row_keys, count);
+            if constexpr (MatchPages)
+                build_cached_order(order, row_keys, count);
         } else {
             build_page_order(order, row_keys, count, warmup);
         }
-        pack_row<true, NegativePad, true, Filtered>(row_keys, positions, packed, count, k, order);
+        pack_row<true, NegativePad, MatchPages, Filtered>(row_keys, positions, packed, count, k, order);
     } else if (count > k) {
         pack_row<true>(row_keys, positions, packed, count, k);
     } else {

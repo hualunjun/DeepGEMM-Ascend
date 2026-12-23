@@ -325,13 +325,16 @@ static torch::Tensor fp8_fp4_sparse_mqa_logits_topk(
 
 static uint32_t check_candidate_output(const std::optional<torch::Tensor>& blocks,
                                        const torch::Tensor& q, uint32_t heads, uint32_t dim,
-                                       uint32_t max_length, uint32_t topk, uint32_t block_size) {
+                                       uint32_t max_length, uint32_t topk, uint32_t block_size,
+                                       bool allow_fp8 = false) {
     if (!blocks.has_value()) {
         DJ_HOST_ASSERT(block_size == 0, "candidate_block_size requires candidate_blocks");
         return 0;
     }
-    DJ_HOST_ASSERT(q.scalar_type() == kPackedFP4 && heads == 32 && dim == 128 && topk == 512,
-                   "candidate MQA requires FP4, 32 heads, head_dim=128 and topk=512");
+    DJ_HOST_ASSERT(q.scalar_type() == kPackedFP4 || (allow_fp8 && q.scalar_type() == torch::kFloat8_e4m3fn),
+                   "candidate MQA requires packed FP4 or, for dense inputs, FP8 E4M3FN");
+    DJ_HOST_ASSERT(heads == 32 && dim == 128 && topk == 512,
+                   "candidate MQA requires 32 heads, head_dim=128 and topk=512");
     DJ_HOST_ASSERT((block_size == 8 || block_size == 16) && max_length <= 32768u * block_size,
                    "candidate MQA supports block size 8/16 and up to 32768 blocks per row");
     const auto& out = *blocks;
@@ -383,7 +386,7 @@ static torch::Tensor mqa_logits_forward(
                        and sf_q.has_value() and sf_q->device() == q_data.device() and sf_kv.device() == q_data.device());
     }
     const auto block_topk = check_candidate_output(candidate_blocks, q_data, num_heads, head_dim,
-                                                   max_seqlen_k, topk, candidate_block_size);
+                                                   max_seqlen_k, topk, candidate_block_size, /*allow_fp8=*/true);
     if (return_global_indices) {
         DJ_HOST_ASSERT(kSelect && is_fp4 && num_heads == 32 && head_dim == 128 && topk == 512 &&
                        max_seqlen_k <= 131072 && kv_data.size(0) <= INT32_MAX,
@@ -444,7 +447,7 @@ static torch::Tensor mqa_logits_forward(
         return logits;
 
     if (block_topk || return_global_indices) {
-        launch_mqa_candidate_topk(config, num_q_tokens, num_kv_tokens, 0, candidate_block_size, block_topk,
+        launch_mqa_candidate_topk(config, is_fp4, num_q_tokens, num_kv_tokens, 0, candidate_block_size, block_topk,
                                   weights.stride(0), 0, 0, q_data.data_ptr(), kv_data.data_ptr(),
                                   sf_q_packed.data_ptr(), sf_kv_packed.data_ptr(), weights.data_ptr(),
                                   cu_seq_len_k_start.data_ptr(), cu_seq_len_k_end.data_ptr(), nullptr,
@@ -599,7 +602,7 @@ static torch::Tensor paged_mqa_logits_forward(
         if (num_q_tokens == 0)
             return logits;
     if (block_topk) {
-        launch_mqa_candidate_topk(config, num_q_tokens, max_context_len, page_size, candidate_block_size, block_topk,
+        launch_mqa_candidate_topk(config, is_fp4, num_q_tokens, max_context_len, page_size, candidate_block_size, block_topk,
                                   weights.stride(0), block_table.stride(0), fused_kv_cache.stride(0), q_data.data_ptr(),
                                   fused_kv_cache.data_ptr(), sf_q_view.data_ptr(), nullptr, weights.data_ptr(),
                                   context_lens.data_ptr(), block_table.data_ptr(), indices.data_ptr(),
@@ -708,9 +711,12 @@ prepared by get_sparse_mqa_logits_metadata with the matching configuration.
     m.attr("mqa_topk_supports_candidates") = true;
     m.attr("mqa_topk_supports_global_indices") = true;
     m.def("fp8_fp4_mqa_logits_topk", fp8_fp4_mqa_logits_topk, R"doc(
+Q and KV must both be packed MXFP4 E2M1 (two values per int8) or both MXFP8 E4M3FN.
+Both support dense candidate output. Global token indices require MXFP4.
 Select sequence-local token positions padded with INT_MAX by default. Optional candidate_blocks is a separate int32
 output for ascending block IDs, padded with -1. Each block uses its maximum BF16
 score and the last nonempty block always wins. Blocks start at the query's KV start.
+For local outputs, ties favor earlier token and block positions within the row.
 For MXFP4 H32 D128 K512, return_global_indices=True adds each row's start to
 valid token IDs and pads with -1. Ties follow DeepSelect. Block IDs stay local.
 The caller must provide 0 <= start <= end <= packed_K and end-start <= max_seqlen_k.
@@ -737,7 +743,7 @@ must be in [0, max_context_len] and its logical pages must map to valid cache pa
 The int32 result has shape [Q, topk] with indices in ascending order. For candidate output, ties follow DeepSelect page order.
 For token-only output, ties favor earlier logical positions. Positions beyond the valid count contain
 2147483647. Supports 1 <= topk <= 4096, non-NaN scores and sorted_index=True.
-Optional candidate_blocks follows the same block selection rules as dense MQA.
+Optional candidate_blocks uses block maxima and always includes the last nonempty block.
 )doc",    py::arg("q"), py::arg("kv_cache"), py::arg("weights"),
           py::arg("context_lens"), py::arg("block_table"), py::arg("schedule_meta"),
           py::arg("max_context_len"), py::arg("indices"), py::arg("topk"),

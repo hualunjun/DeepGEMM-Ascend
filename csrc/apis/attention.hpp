@@ -709,6 +709,7 @@ prepared by get_sparse_mqa_logits_metadata with the matching configuration.
           py::arg("cu_seq_len_k_start"), py::arg("cu_seq_len_k_end"),
           py::arg("max_seqlen_k"));
     m.attr("mqa_topk_supports_candidates") = true;
+    m.attr("mqa_topk_supports_dense_fp8_candidates") = true;
     m.attr("mqa_topk_supports_global_indices") = true;
     m.def("fp8_fp4_mqa_logits_topk", fp8_fp4_mqa_logits_topk, R"doc(
 Q and KV must both be packed MXFP4 E2M1 (two values per int8) or both MXFP8 E4M3FN.

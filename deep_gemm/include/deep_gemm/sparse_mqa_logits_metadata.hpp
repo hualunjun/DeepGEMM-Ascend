@@ -113,7 +113,7 @@ __simt_callee__ inline void sparse_mqa_kv_split_outputs(
     }
 }
 
-template <uint32_t kSparseBlockKV>
+template <uint32_t kSparseBlockKV, bool Relative>
 __simd_vf__ inline void sparse_mqa_logits_stage_indices(
     __ubuf__ uint32_t* ub_workspace, uint32_t capacity, uint32_t row_stride,
     uint32_t start0, uint32_t start1, uint32_t start2, uint32_t start3,
@@ -136,7 +136,8 @@ __simd_vf__ inline void sparse_mqa_logits_stage_indices(
             vector_uint32_t values;
             asc_loadalign(values, ub_blocks + block_idx);
             asc_shiftleft_scalar(values, values, __builtin_ctz(kSparseBlockKV), all);
-            asc_add_scalar(values, values, start % kSparseBlockKV, all);
+            // For sequence-local block IDs fold the base into this existing add.
+            asc_add_scalar(values, values, Relative ? start : start % kSparseBlockKV, all);
             asc_storealign(ub_blocks + block_idx, values, all);
         }
     }
@@ -301,7 +302,7 @@ __simt_vf__ __aicore__ __launch_bounds__(kNumMetadataThreads) inline void sparse
     }
 }
 
-template <uint32_t kSparseBlockKV, uint32_t kNumMetadataCores, uint32_t kNumAICores, uint32_t kNumScheduleCores>
+template <uint32_t kSparseBlockKV, uint32_t kNumMetadataCores, uint32_t kNumAICores, uint32_t kNumScheduleCores, bool Relative = false>
 __global__ __mix__(0, 1) void sparse_mqa_logits_metadata(
     __gm__ int32_t* sparse_kv_block_indices, __gm__ uint32_t* cu_seq_len_k_start, __gm__ uint32_t* cu_seq_len_k_end,
     uint32_t num_q_tokens, uint32_t num_kv_tokens, MetadataHeader layout, __gm__ uint32_t* metadata
@@ -348,7 +349,7 @@ __global__ __mix__(0, 1) void sparse_mqa_logits_metadata(
                           indices, num_q_block_queries, capacity * sizeof(uint32_t), capacity * sizeof(uint32_t), row_stride * sizeof(uint32_t));
         asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
         asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
-        asc_vf_call<sparse_mqa_logits_stage_indices<kSparseBlockKV>>(
+        asc_vf_call<sparse_mqa_logits_stage_indices<kSparseBlockKV, Relative>>(
             ub_workspace.ptr(), has_input ? capacity : 0, row_stride,
             starts[0], starts[1], starts[2], starts[3], ends[0], ends[1], ends[2], ends[3]);
         asc_vf_call<sparse_mqa_logits_metadata_vf<kSparseBlockKV>>(

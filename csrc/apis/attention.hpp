@@ -59,7 +59,7 @@ static void check_sparse_mqa_q_and_weights(const torch::Tensor& q, const std::op
 static torch::Tensor get_sparse_mqa_logits_metadata(
     const torch::Tensor& cu_seq_len_k_start, const torch::Tensor& cu_seq_len_k_end,
     uint32_t num_kv_tokens, const torch::Tensor& sparse_kv_block_indices,
-    at::ScalarType qk_dtype, uint32_t sparse_block_kv) {
+    at::ScalarType qk_dtype, uint32_t sparse_block_kv, bool relative_blocks) {
     using namespace layout::sparse_mqa_logits;
     validate_sparse_indices(sparse_kv_block_indices, qk_dtype, sparse_block_kv);
     const auto [num_q_tokens, num_max_sparse_blocks] = get_shape<2>(sparse_kv_block_indices);
@@ -75,7 +75,7 @@ static torch::Tensor get_sparse_mqa_logits_metadata(
     launch_sparse_mqa_logits_metadata(
         layout, num_kv_tokens,
         sparse_kv_block_indices.data_ptr(), cu_seq_len_k_start.data_ptr(), cu_seq_len_k_end.data_ptr(),
-        metadata.data_ptr());
+        metadata.data_ptr(), relative_blocks);
     return metadata;
 }
 
@@ -661,6 +661,7 @@ static torch::Tensor fp8_fp4_paged_mqa_logits_topk(
 }
 
 static void register_apis(pybind11::module_& m) {
+    m.attr("sparse_mqa_supports_relative_blocks") = true;
     m.def("get_sparse_mqa_logits_metadata", get_sparse_mqa_logits_metadata, R"doc(
 Prepare metadata for token-major sparse MQA logits.
 
@@ -668,7 +669,8 @@ For each query, let B = sparse_block_kv, capacity = sparse_kv_block_indices.size
 ks = cu_seq_len_k_start[q], and end = min(cu_seq_len_k_end[q], num_kv_tokens).
 The bounds must be nonnegative. The first min(capacity, ceil(max(0, end - ks) / B))
 indices must be unique and strictly increasing. Each block ID i must satisfy
-ks <= i * B + ks % B < end. The remaining entries are unused padding and may repeat.
+ks <= i * B + ks % B < end by default. With relative_blocks=True the required
+range is ks <= i * B + ks < end. The remaining entries are unused padding and may repeat.
 
 The caller must guarantee these data constraints; no device-value validation is
 performed. Violations can produce incorrect results or out-of-bounds accesses.
@@ -676,7 +678,8 @@ The metadata must be consumed with the same Q/KV sizes, sparse capacity, block s
 and active core count used to prepare it.
 )doc",
           py::arg("cu_seq_len_k_start"), py::arg("cu_seq_len_k_end"), py::arg("num_kv_tokens"),
-          py::arg("sparse_kv_block_indices"), py::arg("qk_dtype"), py::arg("sparse_block_kv"));
+          py::arg("sparse_kv_block_indices"), py::arg("qk_dtype"), py::arg("sparse_block_kv"),
+          py::arg("relative_blocks") = false);
     // Internal paged bindings: deep_gemm Python wrappers own configuration and FIRST/REUSE state.
     m.def("_get_paged_sparse_mqa_logits_metadata", get_paged_sparse_mqa_logits_metadata,
           py::arg("context_lens"), py::arg("block_table"), py::arg("indices"), py::arg("page_kv"),

@@ -214,6 +214,8 @@ struct CombineReduceState {
     // Resume at a channel boundary
     uint32_t token_idx, channel_idx = 0, stage_idx = 0;
     uint32_t num_remaining_tokens;
+    // AIV0 can append a suffix of its paired AIV1 rows to its logical range.
+    uint32_t logical_end = 0, imported_row_offset = 0;
 
     bool shared_output_ready = false;
     uint32_t blocking_rank_idx = 0;
@@ -378,17 +380,24 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
         return false;
 
     while (state.num_remaining_tokens > 0) {
-        const uint32_t token_idx = state.token_idx;
-        const uint32_t next_token_idx = token_idx + kNumAIVs < num_tokens ? token_idx + kNumAIVs : token_idx % kNumAIVs;
-        const uint32_t word_idx = token_idx / (kNumAIVs * state.kNumBitsPerWord);
-        const uint32_t token_bit = 1u << (token_idx / kNumAIVs % state.kNumBitsPerWord);
+        // The progress mask and resume index use logical rows. All GM traffic
+        // keeps the original physical token IDs and Top-K slot order.
+        const uint32_t logical = state.token_idx;
+        constexpr bool kCanImport = kBatchRoutes and kProjectedW4EP8<kWorkspace> and
+            kConfig.linear1_fp4 and kConfig.linear2_fp4 and kConfig.shared_w8a8 and
+            kConfig.num_max_tokens_per_rank == 32768;
+        const uint32_t limit = kCanImport ? state.logical_end : num_tokens;
+        const uint32_t token_idx = kCanImport and logical >= num_tokens ? logical - state.imported_row_offset : logical;
+        const uint32_t next_token_idx = logical + kNumAIVs < limit ? logical + kNumAIVs : logical % kNumAIVs;
+        const uint32_t word_idx = logical / (kNumAIVs * state.kNumBitsPerWord);
+        const uint32_t token_bit = 1u << (logical / kNumAIVs % state.kNumBitsPerWord);
 
         // Skip completed bits; a full uint32_t word has its first zero at bit 32
         const uint32_t completed_mask = state.reduced_token_mask[word_idx];
         if (completed_mask & token_bit) {
             const uint32_t next_bit_idx = asc_ffz(static_cast<uint64_t>(completed_mask | (token_bit - 1u)));
-            const uint32_t next_pending_token_idx = (word_idx * state.kNumBitsPerWord + next_bit_idx) * kNumAIVs + token_idx % kNumAIVs;
-            state.token_idx = next_pending_token_idx < num_tokens ? next_pending_token_idx : token_idx % kNumAIVs;
+            const uint32_t next_pending_token_idx = (word_idx * state.kNumBitsPerWord + next_bit_idx) * kNumAIVs + logical % kNumAIVs;
+            state.token_idx = next_pending_token_idx < limit ? next_pending_token_idx : logical % kNumAIVs;
             continue;
         }
 
@@ -1986,7 +1995,31 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
 
     // Both AIVs own round-robin tokens and reduce as their producers finish
     const uint32_t num_reduce_tokens = num_tokens > aiv_idx ? ceil_div(num_tokens - aiv_idx, kNumAIVs) : 0;
-    CombineReduceState<kWorkspace> reduce{.token_idx = aiv_idx, .num_remaining_tokens = num_reduce_tokens};
+    CombineReduceState<kWorkspace> reduce{
+        .token_idx = aiv_idx, .num_remaining_tokens = num_reduce_tokens, .logical_end = num_tokens};
+    if constexpr (kPipelineM2Combine<kWorkspace, kLowLatency, kRMSNorm, rmsnorm_type> and
+                  kNumRanks == 8 and kNumMaxTokensPerRank == 32768 and kSiTUGLU and
+                  kLinear1FP4 and kLinear2FP4 and kSharedW8A8 and kNumTopk == 12) {
+        // AIV0 starts reducing while AIV1 is still sending. Move one quarter
+        // of AIV1's complete strides to AIV0 without extending the done mask.
+        constexpr uint32_t kMaxRows = 24576;
+        static_assert(kNumAIVs == 64 and kMaxRows + kMaxRows / 4 <= kNumMaxTokensPerRank);
+        if (num_tokens >= 3840 and num_tokens <= kMaxRows) {
+            const uint32_t moved = num_tokens / (4 * kNumAIVs);
+            const uint32_t span = moved * kNumAIVs;
+            if (subblock_idx == 0) {
+                reduce.num_remaining_tokens += moved;
+                reduce.logical_end += span;
+                // If the last even row has no odd partner, the imported
+                // suffix starts one stride earlier relative to AIV0's end.
+                const bool unpaired = num_tokens % kNumAIVs == aiv_idx + 1;
+                reduce.imported_row_offset = span - 1 + (unpaired ? kNumAIVs : 0);
+            } else {
+                reduce.num_remaining_tokens -= moved;
+                reduce.logical_end -= span;
+            }
+        }
+    }
     if constexpr (kRMSNorm) {
         notify<PIPE_V, PIPE_MTE2, kNumReduceStages>(kReduceInputsEmpty);
         notify<PIPE_MTE3, PIPE_V>(kOutputRowEmpty);

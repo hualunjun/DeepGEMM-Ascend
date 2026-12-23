@@ -1,5 +1,7 @@
 # CPU 与 NPU Golden 验证记录
 
+> 以下为旧版按 DeepSelect 页序处理同分时的历史记录。最新局部索引实现按位置从前向后选择，见[本次复测](local_ties.md)。
+
 [使用方法](golden.md) · [CPU 逐行说明](golden_cpu.md) · [未融合 NPU 逐行说明](golden_npu.md) · [QBMM 小算子逐行说明](golden_npu_basic.md)
 
 验证目标为 [qli-qqy-final · 7ea0beb](https://github.com/hualunjun/DeepGEMM-Ascend/commit/7ea0bebb2167e0753467bb210ef207e45877897c) 的稠密局部索引路径。设备为 Ascend 950DT 7 号卡，CANN 9.2.1，Python 3.12，PyTorch 2.10.0+cpu，torch_npu 2.10.0.post7。按该提交源码单独编译 attention、runtime 绑定与 JIT 设备核，原未融合参考的选择器使用 [DeepSelect e90f113](https://github.com/deepseek-ai/DeepSelect/commit/e90f113014a2b8ad49082ecc4829c4511b1e9c13) 的 Ascend 后端。未运行整模型。下表均用随机种子 47。

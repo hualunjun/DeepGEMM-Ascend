@@ -20,14 +20,14 @@ def check_rows(rows, lengths, size, width, device):
 
 
 class BasicSelectorTests(unittest.TestCase):
-    def test_page_boundaries(self):
+    def test_cross_page_leftmost_ties(self):
         for k, lengths in [(512, [4096, 4097, 6145, 65537, 131088]),
                            (768, [6144, 6145, 8193, 65535]),
                            (2048, [8192, 8193, 16381, 32768])]:
             rng = torch.Generator().manual_seed(k)
             rows = torch.randint(-2, 3, (len(lengths), max(lengths)), generator=rng).bfloat16()
             lens = torch.tensor(lengths, dtype=torch.int32)[:, None]
-            got = basic.select(rows, lens, k, -1, page_ties=True)
+            got = basic.select(rows, lens, k, -1)
             want = torch.stack([cpu.select(r[:n], k, -1) for r, n in zip(rows, lengths, strict=True)])
             torch.testing.assert_close(got, want, atol=0, rtol=0)
 

@@ -50,17 +50,19 @@ class GoldenTests(unittest.TestCase):
                 _, _, blocks = g.reference_row(row, 8, size)
                 self.assertEqual(blocks.tolist(), [0, 1, 2, 3, 4, 5, 6, 8])
 
-    def test_physical_and_deepselect_ties(self):
-        row = torch.zeros(8194, dtype=torch.bfloat16)
-        plain, tokens, _ = g.reference_row(row, 8, 8)
+    def test_leftmost_ties_across_pages(self):
+        row = torch.zeros(131072, dtype=torch.bfloat16)
+        plain, tokens, blocks = g.reference_row(row, 2048, 8)
         self.assertEqual(plain.tolist(), list(range(512)))
-        self.assertEqual(tokens.tolist(), list(range(4096, 4608)))
+        self.assertTrue(torch.equal(tokens, plain))
+        self.assertEqual(blocks.tolist(), list(range(2047)) + [16383])
 
-    def test_page_order_is_a_permutation(self):
-        for k, n in [(512, 4097), (1024, 6145), (2048, 8193), (4096, 131088)]:
-            bits = torch.zeros(n, dtype=torch.int32)
-            bits[:2] = torch.tensor([0x81FE, 0x7642])
-            self.assertTrue(torch.equal(g.visit_order(bits, k).sort().values, torch.arange(n)))
+    def test_late_winner_beats_early_ties(self):
+        row = torch.zeros(100352, dtype=torch.bfloat16)
+        row[80003] = 1
+        _, tokens, blocks = g.reference_row(row, 2048, 8)
+        self.assertEqual(tokens.tolist(), list(range(511)) + [80003])
+        self.assertEqual(blocks.tolist(), list(range(2046)) + [10000, 12543])
 
     def test_invalid_indices_fail(self):
         row = torch.tensor([2., 5., 3.])

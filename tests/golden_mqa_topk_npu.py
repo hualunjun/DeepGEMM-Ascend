@@ -4,6 +4,7 @@ import torch_npu  # noqa: F401
 import deep_gemm as dg
 
 import golden_mqa_topk_cpu as cpu
+from golden_mqa_topk_npu_basic import outputs
 
 
 def device_inputs(case):
@@ -15,45 +16,11 @@ def device_inputs(case):
             case['ends'].npu(), case['max_seqlen_k'])
 
 
-def plain_topk(row, valid, cols):
-    """Use the physical column order at the cutoff, including ties across pages."""
-    raw = row.contiguous().view(torch.int16).int()
-    rank = torch.where(raw < 0, -32769 - raw, raw).float()
-    rank.masked_fill_(~valid, -65536.)
-    pivot = rank.topk(cpu.TOPK, dim=1).values[:, -1:]
-    better, equal = rank > pivot, rank == pivot
-    quota = cpu.TOPK - better.float().sum(1, keepdim=True)
-    keep = valid & (better | (equal & (equal.float().cumsum(1) <= quota)))
-    sentinel = row.size(1)
-    positions = torch.where(keep, cols, sentinel).float()
-    ids = positions.topk(cpu.TOPK, dim=1, largest=False).values.int()
-    return ids.masked_fill_(ids == sentinel, cpu.PAD)
-
-
-def select(scores, lengths, k, pad):
-    """Use the independent Ascend BF16 selector for both dual outputs."""
-    import deep_select
-
-    return deep_select.topk(scores, k, end=lengths, sorted=False, sorted_index=True,
-                            indices_type=torch.int32, idx_oob_fill_value=pad, return_value=False)[1]
-
-
 def device_topk(logits, lengths, size, width):
-    """Mask the invalid suffix before reducing blocks. Keep aligned DeepSelect rows."""
-    bound = logits.size(1)
-    stride = (bound + 511) // 512 * 512
-    cols = torch.arange(stride, dtype=torch.int32, device=logits.device)[None, :]
-    valid = cols < lengths[:, None]
-    row = torch.nn.functional.pad(logits, (0, stride - bound), value=-torch.inf)
-    row = row.masked_fill(~valid, -torch.inf)
-    plain = plain_topk(row, valid, cols)
-    tokens = select(row, lengths, cpu.TOPK, cpu.PAD)
-    count = (lengths + size - 1) // size
-    blocks = row.reshape(len(row), -1, size).amax(2).clamp_max(torch.finfo(row.dtype).max)
-    last = (count - 1).clamp_min(0).long()[:, None]
-    blocks.scatter_(1, last, torch.inf)
-    blocks = torch.nn.functional.pad(blocks, (0, -blocks.size(1) % 512), value=-torch.inf)
-    return plain, tokens, select(blocks, count, width, -1)
+    """Remove undefined suffixes before sharing the stable QBMM selector."""
+    cols = torch.arange(logits.size(1), dtype=torch.int32, device=logits.device)[None, :]
+    scores = logits.masked_fill(cols >= lengths.reshape(-1, 1), -torch.inf)
+    return outputs(scores, lengths, size, width)
 
 
 def npu_golden(inputs, size, width):

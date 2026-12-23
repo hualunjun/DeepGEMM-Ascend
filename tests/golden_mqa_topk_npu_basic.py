@@ -27,61 +27,36 @@ def qbmm_scores(q, sq, k, sk, weights):
     return scores
 
 
-def page_ranks(bits, lengths, cols, k):
-    """Give each local column an integer priority in the BF16 selector's visit order."""
-    page = cpu.PAGE
-    warm = 2 if k <= 512 else 3 if k <= 1024 else 4
-    if bits.size(1) <= warm * page:
-        return cols
-    pages = (bits.size(1) + page - 1) // page
-    d = ((lengths + page - 1) // page - 2).clamp_min(1)
-    lo = (bits[:, :1] & 65535) ^ (lengths & 65535)
-    hi = (bits[:, 1:2] & 65535) ^ (lengths // 65536)
-    slot = torch.arange(pages, dtype=torch.int32, device=bits.device)[None, :].expand(len(bits), -1)
-    # Keep unused slots fixed so scatter has exactly one writer per page.
-    physical = (((hi - lo - slot * 65537) % d) * 65521 + hi) % d
-    physical = torch.where(slot < d, physical, slot)
-    inverse = torch.empty_like(slot).scatter_(1, physical.long(), slot)
-    visit = inverse.gather(1, (cols // page).long().expand(len(bits), -1))
-    visit = visit + (visit >= warm - 1).int()
-    tail = ((lengths - page + 127) // 128) * 128
-    order = visit * page + cols % page
-    order = torch.where(cols >= tail, (warm - 1) * page + cols - tail, order)
-    return torch.where(lengths > warm * page, order, cols)
-
-
-def select(scores, lengths, k, pad, *, page_ties):
-    """Resolve cutoff ties explicitly, then sort the selected local positions."""
+def select(scores, lengths, k, pad):
+    """Take every strict winner, then fill the quota from left to right."""
     n = max(scores.size(1), k)
-    span = ((n + cpu.PAGE - 1) // cpu.PAGE) * cpu.PAGE
     cols = torch.arange(n, dtype=torch.int32, device=scores.device)[None, :]
-    valid = cols < lengths
+    valid = cols < lengths.reshape(-1, 1)
     padded = torch.nn.functional.pad(scores, (0, n - scores.size(1)), value=-torch.inf)
     bits = padded.contiguous().view(torch.int16).int()
+    # Monotonic BF16 score, independent of the original column position.
     rank = torch.where(bits < 0, -32769 - bits, bits).float()
     rank.masked_fill_(~valid, -65536.)
     pivot = rank.topk(k, dim=1).values[:, -1:]
-    tie = page_ranks(bits, lengths, cols, k) if page_ties else cols
-    # Strict winners precede cutoff ties. Losers and padding come last.
-    priority = torch.where(rank > pivot, cols, span + tie)
-    priority.masked_fill_(~valid | (rank < pivot), 2 * span)
-    cutoff = priority.float().topk(k, dim=1, largest=False).values[:, -1:]
-    keep = (priority <= cutoff) & (priority < 2 * span)
-    positions = torch.where(keep, cols, span).float()
+    better, equal = rank > pivot, rank == pivot
+    quota = k - better.float().sum(1, keepdim=True)
+    keep = valid & (better | (equal & (equal.float().cumsum(1) <= quota)))
+    # Compact in column order. Padding sorts after every valid position.
+    positions = torch.where(keep, cols, n).float()
     ids = positions.topk(k, dim=1, largest=False).values.int()
-    return ids.masked_fill_(ids == span, pad)
+    return ids.masked_fill_(ids == n, pad)
 
 
 def outputs(scores, lengths, size, width):
-    plain = select(scores, lengths, cpu.TOPK, cpu.PAD, page_ties=False)
-    tokens = select(scores, lengths, cpu.TOPK, cpu.PAD, page_ties=True)
+    lengths = lengths.reshape(-1, 1)
+    tokens = select(scores, lengths, cpu.TOPK, cpu.PAD)
     padded = torch.nn.functional.pad(scores, (0, -scores.size(1) % size), value=-torch.inf)
     maxima = padded.reshape(len(scores), -1, size).amax(2).clamp_max(torch.finfo(scores.dtype).max)
     count = (lengths + size - 1) // size
     block_ids = torch.arange(maxima.size(1), dtype=torch.int32, device=scores.device)[None, :]
     maxima = torch.where(block_ids == count - 1, torch.inf, maxima)
-    blocks = select(maxima, count, width, -1, page_ties=True)
-    return plain, tokens, blocks
+    blocks = select(maxima, count, width, -1)
+    return tokens.clone(), tokens, blocks
 
 
 def npu_basic_golden(case):

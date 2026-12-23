@@ -6,7 +6,6 @@ import torch
 
 PAD = torch.iinfo(torch.int32).max
 TOPK = 512
-PAGE = 2048
 
 
 def pack(x):
@@ -62,26 +61,8 @@ def score_rows(case):
         yield (dots.relu() * case['weights'][i, :, None].float()).sum(0)
 
 
-def visit_order(bits, k):
-    """Reproduce DeepSelect's BF16 page order using integer arithmetic."""
-    n = bits.numel()
-    order = torch.arange(n)
-    warmup = 2 if k <= 512 else 3 if k <= 1024 else 4
-    if n <= PAGE * warmup:
-        return order
-    seed = (int(bits[0]) | (int(bits[1]) << 16)) ^ n
-    a, b = seed & 65535, seed >> 16
-    d = (n + PAGE - 1) // PAGE - 2
-    pages = [((b - a - i * 65537) * 65521 + b) % d for i in range(d)]
-    tail = (n - PAGE + 127) // 128 * 128
-    parts = [order[p * PAGE:(p + 1) * PAGE] for p in pages]
-    parts.insert(warmup - 1, order[tail:])
-    parts.append(order[d * PAGE:tail])
-    return torch.cat(parts)
-
-
-def select(scores, k, pad, *, paged_ties=True):
-    """Rank BF16 bit keys stably. Return ascending local indices, then padding."""
+def select(scores, k, pad):
+    """Stable BF16 ranking keeps the earliest columns at the cutoff."""
     n = scores.numel()
     out = torch.full((k,), pad, dtype=torch.int32)
     if n <= k:
@@ -89,14 +70,12 @@ def select(scores, k, pad, *, paged_ties=True):
         return out
     bits = scores.contiguous().view(torch.int16).int() & 65535
     keys = torch.where(bits >= 32768, bits, bits ^ 32767)
-    order = visit_order(bits, k) if paged_ties else torch.arange(n)
-    winners = keys[order].argsort(stable=True)[:k]
-    return order[winners].sort().values.int()
+    winners = keys.argsort(stable=True)[:k]
+    return winners.sort().values.int()
 
 
 def reference_row(scores, width, size):
     """Return ordinary tokens, dual-output tokens and candidate block IDs."""
-    plain = select(scores, TOPK, PAD, paged_ties=False)
     tokens = select(scores, TOPK, PAD)
     blocks = scores.new_empty((scores.numel() + size - 1) // size)
     if blocks.numel():
@@ -105,7 +84,7 @@ def reference_row(scores, width, size):
             maxima = scores[:end].reshape(-1, size).amax(1)
             blocks[:-1] = maxima.clamp_max(torch.finfo(scores.dtype).max)
         blocks[-1] = torch.inf
-    return plain, tokens, select(blocks, width, -1)
+    return tokens.clone(), tokens, select(blocks, width, -1)
 
 
 def check_scores(ids, scores, pad):

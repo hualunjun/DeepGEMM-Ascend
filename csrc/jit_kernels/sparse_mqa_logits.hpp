@@ -42,7 +42,7 @@ struct SparseMQALayout {
 static void launch_sparse_mqa_logits_metadata(
     const SparseMQALayout& layout, uint32_t num_kv_tokens,
     void* sparse_kv_block_indices, void* cu_seq_len_k_start, void* cu_seq_len_k_end,
-    void* metadata
+    void* metadata, bool relative_blocks
 ) {
     const uint32_t num_q_tokens = layout.num_q_tokens, num_ai_cores = layout.num_ai_cores;
     DJ_HOST_ASSERT(num_ai_cores > 0);
@@ -54,11 +54,11 @@ static void launch_sparse_mqa_logits_metadata(
 #include <deep_gemm/sparse_mqa_logits_metadata.hpp>
 using namespace deep_gemm::sparse_mqa_logits_metadata;
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&sparse_mqa_logits_metadata<{}, {}, {}, {}>);
+    auto p = reinterpret_cast<void*>(&sparse_mqa_logits_metadata<{}, {}, {}, {}, {}>);
 }}
 )",
         layout.sparse_block_kv, num_metadata_cores,
-        num_ai_cores, num_schedule_cores);
+        num_ai_cores, num_schedule_cores, relative_blocks ? "true" : "false");
     if (runtime->get_dry_run()) {
         jit->compile_without_load("sparse_mqa_logits_metadata", code);
         return;

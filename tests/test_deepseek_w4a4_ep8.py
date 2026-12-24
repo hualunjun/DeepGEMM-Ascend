@@ -20,7 +20,7 @@ def quantize(x, fp4=False):
 
 def check_prepare(buf, rank):
     gen = torch.Generator(device='npu').manual_seed(127 + rank)
-    for m in (1, 2, 3, 4, 5, 17, 32, 63, 64, 65, 127, 128, 129):
+    for m in (1, 2, 3, 4, 5, 17, 32, 63, 64, 65, 127, 128, 129, 512, 513, 1025, 4096, 8191, 8192, 8193):
         for narrow in (False, True):
             x = torch.randn((m, 5120 + 32 * narrow), device='npu', dtype=torch.bfloat16, generator=gen)[:, :5120]
             prob, ids = torch.randn((m, 384), device='npu', generator=gen).topk(6, sorted=False)
@@ -34,6 +34,21 @@ def check_prepare(buf, rank):
                 ref, sf = quantize(x.contiguous(), fp4)
                 assert torch.equal(values[:m].view(torch.uint8), ref.view(torch.uint8))
                 assert torch.equal(scales[:m], sf)
+
+
+def check_gate_owned_routes(buf, rank):
+    # Exercise the DeepInfer entry point, including the path above the fused row limit.
+    generator = torch.Generator(device='npu').manual_seed(773 + rank)
+    for m in (1, 96, 403, 4096, 8192, 8193):
+        x = torch.randn((m, 5120), device='npu', dtype=torch.bfloat16, generator=generator)
+        buf.topk_idx[:m].fill_(rank)
+        buf.topk_weights[:m].fill_(0.25)
+        buf.prepare_fp4_fp8_inputs(x)
+        assert (buf.topk_idx[:m] == rank).all() and (buf.topk_weights[:m] == 0.25).all()
+        for fp4, values, sf in ((True, buf.x, buf.x_sf), (False, buf.shared_l1_acts, buf.shared_l1_acts_sf)):
+            golden, scales = quantize(x, fp4)
+            assert torch.equal(values[:m].view(torch.uint8), golden.view(torch.uint8))
+            assert torch.equal(sf[:m], scales)
 
 
 def check_schedules(buf, rank):
@@ -124,6 +139,7 @@ if __name__ == '__main__':
                             mma_type='fp4xfp4+fp4xfp4', shared_w8a8=True)
         try:
             check_prepare(buf, rank)
+            check_gate_owned_routes(buf, rank)
             check_schedules(buf, rank)
             dist.barrier()
             if not rank:

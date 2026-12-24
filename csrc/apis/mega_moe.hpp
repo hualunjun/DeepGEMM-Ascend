@@ -255,28 +255,62 @@ static bool has_plain_storage(const torch::Tensor& tensor) {
     }
 }
 
-static bool try_prepare_w4_inputs(const torch::Tensor& x, const torch::Tensor& ids, const torch::Tensor& weights,
-                              const torch::Tensor& dst_ids, const torch::Tensor& dst_weights,
-                              const torch::Tensor& routed, const torch::Tensor& routed_sf,
-                              const torch::Tensor& shared, const torch::Tensor& shared_sf) {
+static void check_w4_quant_tensors(const torch::Tensor& x, const torch::Tensor& routed, const torch::Tensor& routed_sf,
+                                   const torch::Tensor& shared, const torch::Tensor& shared_sf) {
     DJ_HOST_ASSERT(x.device().type() == c10::DeviceType::PrivateUse1 and x.dim() == 2);
     const int64_t rows = x.size(0);
-    DJ_HOST_ASSERT(rows > 0 and rows <= 128);
+    DJ_HOST_ASSERT(rows > 0 and rows <= 8192);
     const auto check = [&](const torch::Tensor& t, at::ScalarType dtype, int64_t cols) {
         DJ_HOST_ASSERT(t.device() == x.device() and t.scalar_type() == dtype and t.is_contiguous() and
                        t.dim() == 2 and t.size(0) == rows and t.size(1) == cols);
     };
-    constexpr int64_t hidden = 5120, topk = 6;
+    constexpr int64_t hidden = 5120;
     check(x, at::kBFloat16, hidden);
-    check(ids, at::kLong, topk);
-    check(weights, at::kFloat, topk);
-    check(dst_ids, at::kLong, topk);
-    check(dst_weights, at::kFloat, topk);
     check(routed, at::kChar, hidden / 2);
     check(routed_sf, at::kShort, hidden / 64);
     check(shared, at::kFloat8_e4m3fn, hidden);
     check(shared_sf, at::kShort, hidden / 64);
-    // One lane copies routes. Leave at least one lane for each MX format.
+}
+
+static bool try_dual_quant(const torch::Tensor& x, const torch::Tensor& routed, const torch::Tensor& routed_sf,
+                           const torch::Tensor& shared, const torch::Tensor& shared_sf) {
+    check_w4_quant_tensors(x, routed, routed_sf, shared, shared_sf);
+    if (not has_plain_storage(x))
+        return false;
+    const c10::DeviceGuard guard(x.device());
+    const uint32_t cores = std::min(static_cast<uint32_t>(x.size(0)), 2u * static_cast<uint32_t>(runtime->get_num_sms()));
+    const auto code = R"(
+#include <deep_gemm/regular_dual_quant.hpp>
+static void __instantiate() {
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::regular_dual_quant);
+}
+)";
+    if (runtime->get_dry_run()) {
+        jit->compile_without_load("regular_dual_quant", code);
+        return true;
+    }
+    const auto kernel = jit->compile("regular_dual_quant", code);
+    jit->launch(kernel, {.stream = get_current_npu_stream(), .num_blocks = static_cast<int>(cores)},
+                x.data_ptr(), routed.data_ptr(), routed_sf.data_ptr(), shared.data_ptr(), shared_sf.data_ptr(),
+                static_cast<uint32_t>(x.size(0)), cores);
+    return true;
+}
+
+static bool try_prepare_w4_inputs(const torch::Tensor& x, const torch::Tensor& ids, const torch::Tensor& weights,
+                              const torch::Tensor& dst_ids, const torch::Tensor& dst_weights,
+                              const torch::Tensor& routed, const torch::Tensor& routed_sf,
+                              const torch::Tensor& shared, const torch::Tensor& shared_sf) {
+    check_w4_quant_tensors(x, routed, routed_sf, shared, shared_sf);
+    const auto rows = x.size(0);
+    const auto check_route = [&](const torch::Tensor& t, at::ScalarType dtype) {
+        DJ_HOST_ASSERT(t.device() == x.device() and t.scalar_type() == dtype and t.is_contiguous() and
+                       t.dim() == 2 and t.size(0) == rows and t.size(1) == 6);
+    };
+    check_route(ids, at::kLong);
+    check_route(weights, at::kFloat);
+    check_route(dst_ids, at::kLong);
+    check_route(dst_weights, at::kFloat);
+    // One or two lanes copy routes. Leave at least one lane for each MX format.
     const auto cores = 2 * static_cast<uint32_t>(runtime->get_num_sms());
     // Raw DMA expects plain input storage. The outputs are views of SymmBuffer.
     if (cores < 3 or not has_plain_storage(x) or not has_plain_storage(ids) or not has_plain_storage(weights))
@@ -301,6 +335,7 @@ static void __instantiate() {
 }
 
 static void register_apis(py::module_& m) {
+    m.def("_dual_quant", &try_dual_quant);
     m.def("_prepare_w4_inputs", &try_prepare_w4_inputs);
     m.attr("_mega_moe_block_n") = layout::BLOCK_N;
     py::class_<SymmBuffer>(m, "SymmBuffer")

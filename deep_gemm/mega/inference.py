@@ -1,3 +1,5 @@
+import os
+
 import torch
 import torch.distributed as dist
 
@@ -59,6 +61,11 @@ class SymmBuffer:
         self.mma_type = mma_type
         self.shared_w8a8 = shared_w8a8
         self.activation = activation
+        dual_quant_mode = os.environ.get("DG_W4_DUAL_QUANT", "m96")
+        self._dual_quant_m96_only = dual_quant_mode == "m96"
+        self._dual_quant = (dual_quant_mode in ("1", "m96") and group.size() == 8 and
+                            num_experts == 384 and num_topk == 6 and hidden == 5120 and intermediate_hidden == 2304
+                            and self.linear1_fp4 and self.linear2_fp4 and shared_w8a8 and num_shared_experts == 1)
 
         num_bytes, slice_input_buffers = _C.get_symm_buffer_size_for_mega_moe(
             group.size(), num_experts, num_max_tokens_per_rank, num_topk,
@@ -100,6 +107,10 @@ class SymmBuffer:
         m = x.size(0)
         if m:
             x = x.contiguous()
+            if (self._dual_quant and m <= 8192 and (not self._dual_quant_m96_only or m == 96) and
+                    (fp4_scale_alg, fp8_scale_alg) == (0, 1) and
+                    _C._dual_quant(x, self.x[:m], self.x_sf[:m], self.shared_l1_acts[:m], self.shared_l1_acts_sf[:m])):
+                return
             _C._dynamic_mx_quant_into(x, self.x[:m], self.x_sf[:m], fp4_scale_alg)
             _C._dynamic_mx_quant_into(x, self.shared_l1_acts[:m], self.shared_l1_acts_sf[:m], fp8_scale_alg)
 
@@ -122,7 +133,7 @@ class SymmBuffer:
             raise ValueError("expected integer indices and FP32 or BF16 probabilities [M, topk] on the input device")
         if not m:
             return
-        deepseek = (m <= 128 and self.linear1_fp4 and self.num_experts == 384 and self.num_topk == 6 and
+        deepseek = (m <= 8192 and self.linear1_fp4 and self.num_experts == 384 and self.num_topk == 6 and
                     self.hidden == 5120 and self.intermediate_hidden == 2304)
         if (deepseek and self.group.size() == 8 and
                 x.is_contiguous() and topk_idx.is_contiguous() and topk_weights.is_contiguous() and

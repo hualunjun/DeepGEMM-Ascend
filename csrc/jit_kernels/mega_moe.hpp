@@ -49,16 +49,19 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
     const uint64_t max_rows_for_short_k = config.linear2_fp4 ? 96 : 80;
     const bool short_routed_k = is_low_latency and config.num_shared_experts == 0 and
         config.linear1_fp4 and routed_assignments <= num_local_experts * max_rows_for_short_k;
-    // With up to two routed M tiles per expert, dispatch inputs during shared Linear1.
-    const bool overlap_shared_dispatch = not is_low_latency and fp4_routed_fp8_shared and config.num_shared_experts == 1 and
-        not direct_routed_fp4 and routed_assignments <= 2 * rows_per_local_expert_wave;
-    // Leave decode and short prefill on the original four-shard, row-striped schedule.
-    const bool native_pull = not is_low_latency and args.num_tokens >= 6144 and
+    const bool native_pull_4k = args.num_tokens == 4096 and deep_jit::get_env<int>("DG_PREFILL_NATIVE_4K", 1) == 1;
+    const bool native_pull = not is_low_latency and (args.num_tokens >= 6144 or native_pull_4k) and
         config.num_ranks == 8 and config.num_experts == 384 and config.num_topk == 6 and
         config.hidden == 5120 and config.intermediate_hidden == 2304 and
         config.num_shared_experts == 1 and config.linear1_fp4 and fp4_routed_fp8_shared and
         args.rms_weight == nullptr and args.y.scalar_type() == torch::kBFloat16;
+    const bool overlap_shared_dispatch = not native_pull and not is_low_latency and fp4_routed_fp8_shared and
+        config.num_shared_experts == 1 and not direct_routed_fp4 and routed_assignments <= 2 * rows_per_local_expert_wave;
+    const int lookahead = native_pull and args.num_tokens == 8192 ?
+        deep_jit::get_env<int>("DG_PREFILL_LOOKAHEAD_8K", 4) : 4;
+    DJ_HOST_ASSERT(lookahead == 2 or lookahead == 4 or lookahead == 6);
     const auto code = std::format(R"(
+#define DG_NATIVE_L1_LOOKAHEAD {}
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
@@ -66,7 +69,7 @@ static void __instantiate() {{
 }}
 
 )",
-        config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,
+        lookahead, config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,
         config.num_topk, config.hidden, config.intermediate_hidden,
         is_low_latency, workspace.num_max_progress_blocks,
         args.y.scalar_type() == torch::kFloat32 ? "float" : "bfloat16_t",

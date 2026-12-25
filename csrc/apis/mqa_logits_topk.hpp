@@ -36,6 +36,39 @@ static uint32_t check_candidate_output(const std::optional<torch::Tensor>& block
     return static_cast<uint32_t>(out.size(1));
 }
 
+// One E8M0 exponent per 32 channels. MX DMA addresses adjacent exponent pairs,
+// so the transport view has 16-bit lanes. This is a bit view, never a cast.
+static torch::Tensor dense_topk_scale_pairs(const torch::Tensor& scale, int64_t tokens,
+                                             int64_t heads, int64_t head_dim, bool is_query) {
+    const bool e8m0 = scale.scalar_type() == at::kFloat8_e8m0fnu;
+    DJ_HOST_ASSERT(e8m0 || scale.scalar_type() == at::kShort,
+                   "Dense MQA TopK scales must be float8_e8m0fnu or legacy packed int16");
+    const int64_t rows = tokens * heads;
+    const int64_t pairs = head_dim / 64;
+    // Explicit pairs preserve the zero-copy MN-major layout [rows, pairs, 2].
+    const bool paired = e8m0 && scale.dim() == 3 && scale.size(0) == rows &&
+                        scale.size(1) == pairs && scale.size(2) == 2;
+    if (!paired) {
+        const int64_t width = e8m0 ? head_dim / 32 : pairs;
+        const bool flat = scale.dim() == 2 && scale.size(0) == rows && scale.size(1) == width;
+        const bool per_head = is_query && scale.dim() == 3 && scale.size(0) == tokens &&
+                              scale.size(1) == heads && scale.size(2) == width;
+        DJ_HOST_ASSERT(flat || per_head, "Bad Dense MQA TopK scale shape. Use D/32 E8M0 values per head.");
+    }
+    auto view = scale;
+    if (e8m0) {
+        // The NPU transpose path uses integer DMA lanes. Reject misaligned byte
+        // slices before taking a dtype view, including odd offsets and strides.
+        DJ_HOST_ASSERT(scale.stride(-1) == 1 && scale.storage_offset() % 2 == 0,
+                       "E8M0 scales need consecutive pairs with an even byte offset");
+        for (int64_t i = 0; i + 1 < scale.dim(); ++i)
+            DJ_HOST_ASSERT(scale.stride(i) % 2 == 0, "E8M0 scale rows must be pair-aligned");
+        view = scale.view(at::kShort);
+        if (paired) return view.squeeze(-1);
+    }
+    return view.dim() == 3 ? view.reshape({rows, pairs}) : view;
+}
+
 static torch::Tensor fp8_fp4_mqa_logits_topk(
     const std::pair<torch::Tensor, std::optional<torch::Tensor>>& q,
     const std::pair<torch::Tensor, torch::Tensor>& kv,
@@ -105,21 +138,11 @@ static torch::Tensor fp8_fp4_mqa_logits_topk(
                    (q_data.scalar_type() == kPackedFP4 and kv_data.scalar_type() == kPackedFP4));
     DJ_HOST_ASSERT(sf_q.has_value(), "MQA logits requires Q scale factors");
 
-    auto sf_q_view = sf_q.value();
-    if (sf_q_view.dim() == 3) {
-        DJ_HOST_ASSERT(sf_q_view.size(0) == num_q_tokens and sf_q_view.size(1) == num_heads);
-        sf_q_view = sf_q_view.reshape({static_cast<int64_t>(num_q_tokens) * num_heads, sf_q_view.size(2)});
-    }
-    DJ_HOST_ASSERT(sf_q_view.scalar_type() == torch::kShort and sf_kv.scalar_type() == torch::kShort);
-    DJ_HOST_ASSERT(sf_q_view.dim() == 2 and sf_q_view.size(0) == num_q_tokens * num_heads and
-                   sf_q_view.size(1) == head_dim / 64);
-    DJ_HOST_ASSERT(sf_kv.dim() == 2 and sf_kv.size(0) == num_kv_tokens and sf_kv.size(1) == head_dim / 64);
-    auto sf_q_packed = sf_q_view;
-    auto sf_kv_packed = sf_kv;
-    // DeepInfer supplies contiguous [Q*H, 2] and [packed_K, 2] SF pairs.
-    // Use DN-to-NZ directly for these inputs, retaining the MN-major fallback.
+    auto sf_q_packed = dense_topk_scale_pairs(*sf_q, num_q_tokens, num_heads, head_dim, true);
+    auto sf_kv_packed = dense_topk_scale_pairs(sf_kv, num_kv_tokens, 1, head_dim, false);
+    // Row-major inputs use DN-to-NZ directly on the dual-output path.
     const bool row_major = (return_global_indices || block_topk != 0) &&
-                           sf_q_view.is_contiguous() && sf_kv.is_contiguous();
+                           sf_q_packed.is_contiguous() && sf_kv_packed.is_contiguous();
     if (!row_major && (sf_q_packed.stride(0) != 1 || sf_q_packed.stride(1) != static_cast<int64_t>(num_q_tokens) * num_heads))
         sf_q_packed = sf_q_packed.t().contiguous().t();
     if (!row_major && (sf_kv_packed.stride(0) != 1 || sf_kv_packed.stride(1) != static_cast<int64_t>(num_kv_tokens)))
@@ -149,11 +172,15 @@ static torch::Tensor fp8_fp4_mqa_logits_topk(
 
 static void register_mqa_logits_topk(pybind11::module_& m) {
     namespace py = pybind11;
+    m.attr("mqa_topk_supports_dense_e8m0_scales") = true;
     m.attr("mqa_topk_supports_candidates") = true;
     m.attr("mqa_topk_supports_dense_fp8_candidates") = true;
     m.attr("mqa_topk_supports_global_indices") = true;
     m.def("fp8_fp4_mqa_logits_topk", fp8_fp4_mqa_logits_topk, R"doc(
 Q and KV must both be packed MXFP4 E2M1 (two values per int8) or both MXFP8 E4M3FN.
+Use torch.float8_e8m0fnu scales [Q,H,D/32] or [Q*H,D/32] for Q and [K,D/32] for KV.
+Explicit [rows,D/64,2] E8M0 pairs also support MN-major layouts. Adjacent exponents
+must be contiguous and pair-aligned. Packed int16 [..,D/64] remains compatible.
 Both support dense candidate output. Global token indices require MXFP4.
 Select sequence-local token positions padded with INT_MAX by default. Optional candidate_blocks is a separate int32
 output for ascending block IDs, padded with -1. Each block uses its maximum BF16

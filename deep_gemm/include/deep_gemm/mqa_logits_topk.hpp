@@ -1196,7 +1196,7 @@ template <
 __global__ __mix__(1, 2) void mqa_logits_topk_impl(
     uint32_t num_q_tokens, uint32_t num_kv_tokens,
     gm_ptr<mqa_qk_t<kIsFP4>, Major::K> q, gm_ptr<mqa_qk_t<kIsFP4>, Major::K> kv,
-    __gm__ int16_t* sf_q, __gm__ int16_t* sf_kv,
+    __gm__ fp8_e8m0_t* sf_q, __gm__ fp8_e8m0_t* sf_kv,
     gm_ptr<bfloat16_t, Major::K> weights,
     gm_ptr<int32_t, Major::K> token_output,
     __gm__ uint32_t* cu_seq_len_k_start, __gm__ uint32_t* cu_seq_len_k_end, uint32_t topk
@@ -1204,7 +1204,9 @@ __global__ __mix__(1, 2) void mqa_logits_topk_impl(
     asc_init();
     run_dense_mqa_logits_topk<kIsFP4, kNumHeads, kHeadDim, SPLIT_KV, kMadM, kNumCDStages,
                          kNumQStages, kNumKVStages, kNumCores, kCompact>(
-        num_q_tokens, num_kv_tokens, q, kv, sf_q, sf_kv, weights, token_output, cu_seq_len_k_start, cu_seq_len_k_end, topk);
+        num_q_tokens, num_kv_tokens, q, kv,
+        reinterpret_cast<__gm__ int16_t*>(sf_q), reinterpret_cast<__gm__ int16_t*>(sf_kv),
+        weights, token_output, cu_seq_len_k_start, cu_seq_len_k_end, topk);
 }
 
 template <
@@ -1347,20 +1349,25 @@ __aicore__ inline void run_mqa_candidate_topk(
         make_scheduler, 512, blocks, block_topk);
 }
 
+// Paged cache ABI stays packed. The Dense entry receives typed E8M0 scales.
+template <uint32_t kPageSize>
+using mqa_topk_scale_t = std::conditional_t<kPageSize == 0, fp8_e8m0_t, int16_t>;
+
 template <uint32_t kNumCores, uint32_t kPageSize, uint32_t kCandidateBlock, uint32_t kCandidateKV = 0,
           bool kGlobalIndices = false, bool kRowMajor = false, bool kIsFP4 = true>
 __global__ __mix__(1, 2) void mqa_candidate_topk_impl(
     uint32_t num_q, uint32_t kv_length, uint32_t block_topk,
     uint32_t weight_stride, uint32_t table_stride, uint64_t page_stride,
     __gm__ mqa_candidate_data_t<kPageSize, kIsFP4>* q, __gm__ mqa_candidate_data_t<kPageSize, kIsFP4>* kv,
-    __gm__ int16_t* sf_q, __gm__ int16_t* sf_kv,
+    __gm__ mqa_topk_scale_t<kPageSize>* sf_q, __gm__ mqa_topk_scale_t<kPageSize>* sf_kv,
     __gm__ bfloat16_t* weights, __gm__ uint32_t* bounds, __gm__ uint32_t* ends_or_table,
     __gm__ uint32_t* requests, __gm__ int32_t* tokens, __gm__ int32_t* blocks
 ) {
     asc_init();
     run_mqa_candidate_topk<kNumCores, kPageSize, kCandidateBlock, kRowMajor, kRowMajor, kCandidateKV,
                            kGlobalIndices, kIsFP4>(
-        num_q, kv_length, block_topk, weight_stride, table_stride, page_stride, q, kv, sf_q, sf_kv,
+        num_q, kv_length, block_topk, weight_stride, table_stride, page_stride, q, kv,
+        reinterpret_cast<__gm__ int16_t*>(sf_q), reinterpret_cast<__gm__ int16_t*>(sf_kv),
         weights, bounds, ends_or_table, requests, tokens, blocks);
 }
 

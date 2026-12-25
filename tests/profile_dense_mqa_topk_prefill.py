@@ -74,7 +74,7 @@ def summarize(path, rounds):
             us = [Decimal(row["Duration(us)"].strip()) for row in batch]
             assert all(t.is_finite() and t > 0 for t in us)
             if arm:
-                assert all("mqa_logits_impl" in n for n in names[:CHUNKS])
+                assert all("mqa_logits_topk_impl" in n for n in names[:CHUNKS])
                 assert all(op in n for op, n in zip(("Concat", "Equal", "MaskedFill"), names[CHUNKS:]))
                 samples["kernel"].append(sum(us[:CHUNKS]))
                 samples["post"].append(sum(us[CHUNKS:]))

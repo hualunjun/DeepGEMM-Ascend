@@ -26,15 +26,18 @@ def check_outputs(tokens, blocks, scores, lengths, size):
         torch.testing.assert_close(maxima[idx].sort().values, maxima.topk(valid).values.flip(0), atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("fp4", [True, False], ids=["e2m1", "e4m3fn"])
 @pytest.mark.parametrize("rows,keys,size,width", [
     (17, 1031, 8, 8),
     (13, 4099, 16, 256),
+    (128, 16384, 8, 2048),
     (129, 100352, 8, 2048),
+    (19, 131088, 16, 1024),
     (9, 262144, 8, 4096),
 ])
-def test_dense_candidates(rows, keys, size, width):
+def test_dense_candidates(rows, keys, size, width, fp4):
     torch.manual_seed(1234)
-    args, lengths = make_case(rows, keys, 32, 128, 512, fp4=True, ragged=True)
+    args, lengths = make_case(rows, keys, 32, 128, 512, fp4=fp4, ragged=True)
     blocks = torch.full((rows, width), -7, dtype=torch.int32, device="npu")
     scores = deep_gemm.fp8_fp4_mqa_logits(*args)
     tokens = deep_gemm.fp8_fp4_mqa_logits_topk(*args, topk=512, candidate_blocks=blocks, candidate_block_size=size)
@@ -51,12 +54,60 @@ def test_paged_candidates(page, size):
     check_outputs(tokens, blocks, scores, lengths, size)
 
 
+@pytest.mark.parametrize("fp4", [True, False])
+def test_dense_qk_encoding(fp4):
+    args, lengths = make_case(17, 1031, 32, 128, 512, fp4=fp4, ragged=True)
+    q, kv = args[:2]
+    dtype = torch.int8 if fp4 else torch.float8_e4m3fn
+    assert q[0].dtype == kv[0].dtype == dtype
+    assert q[0].size(-1) == kv[0].size(-1) == (64 if fp4 else 128)
+    # The contiguous SF path must agree with the original MN-major logits.
+    ref = deep_gemm.fp8_fp4_mqa_logits(*args)
+    row_major = (q[0], q[1].contiguous()), (kv[0], kv[1].contiguous()), *args[2:]
+    assert ref.dtype == torch.bfloat16 and ref.shape == (17, args[-1])
+    single = deep_gemm.fp8_fp4_mqa_logits_topk(*row_major, 512)
+    check_indices(single, ref, lengths, 512)
+    blocks = torch.empty((17, 16), dtype=torch.int32, device="npu")
+    ids = deep_gemm.fp8_fp4_mqa_logits_topk(*row_major, 512, blocks, 8)
+    check_outputs(ids, blocks, ref, lengths, 8)
+    assert torch.equal(single.cpu(), ids.cpu())
+    # Re-enter the logits kernel after both selection paths. Padding is unspecified.
+    again = deep_gemm.fp8_fp4_mqa_logits(*row_major)
+    assert again.stride() == ref.stride()
+    valid = torch.arange(args[-1])[None, :] < lengths.cpu()[:, None]
+    assert torch.equal(again.cpu()[valid], ref.cpu()[valid])
+    # A byte view of K has identical strides but lacks its numeric encoding.
+    bad_kv = (kv[0].view(torch.uint8), kv[1])
+    with pytest.raises(RuntimeError):
+        deep_gemm.fp8_fp4_mqa_logits_topk(q, bad_kv, *args[2:], 512, blocks, 8)
+
+
 def test_invalid_candidate_output():
     args, _ = make_case(8, 1024, 32, 128, 512, fp4=True)
     for out in [torch.empty(8, 8, device="npu"), torch.empty(7, 8, device="npu", dtype=torch.int32),
                 torch.empty(8, 9, device="npu", dtype=torch.int32), torch.empty(8, 8, device="npu", dtype=torch.int32).T]:
         with pytest.raises(RuntimeError):
             deep_gemm.fp8_fp4_mqa_logits_topk(*args, topk=512, candidate_blocks=out, candidate_block_size=8)
+
+
+def check_local_ties(tokens, blocks, scores, lengths, size):
+    """Keep the first local positions at the cutoff and every better score."""
+    check_outputs(tokens, blocks, scores, lengths, size)
+
+    def first(values, width):
+        bits = values.contiguous().view(torch.int16).int() & 65535
+        keys = torch.where(bits >= 32768, bits, bits ^ 32767)
+        return keys.argsort(stable=True)[:width].sort().values.int()
+
+    for t, b, row, n in zip(tokens.cpu(), blocks.cpu(), scores.cpu(), lengths.cpu().tolist()):
+        if not n:
+            continue
+        row = row[:n]
+        assert torch.equal(t[:min(n, t.numel())], first(row, t.numel()))
+        maxima = torch.nn.functional.pad(row, (0, -n % size), value=-torch.inf).view(-1, size).amax(1)
+        maxima.clamp_max_(torch.finfo(row.dtype).max)
+        maxima[-1] = torch.inf
+        assert torch.equal(b[:min(maxima.numel(), b.numel())], first(maxima, b.numel()))
 
 
 def check_deepselect(tokens, blocks, scores, lengths, size):
@@ -95,8 +146,8 @@ def check_deepselect(tokens, blocks, scores, lengths, size):
     (131072, 16, 1024),
     (524288, 16, 512),
 ])
-def test_deepselect_ties(keys, size, width):
-    # Both random and constant rows, including a split after just the first seed element.
+def test_dense_leftmost_ties(keys, size, width):
+    # Random and constant rows with unaligned starts and cross-page ties.
     torch.manual_seed(71)
     rows = 24
     args, _ = make_case(rows, keys, 32, 128, 512, fp4=True)
@@ -109,7 +160,24 @@ def test_deepselect_ties(keys, size, width):
     blocks = torch.empty((rows, width), dtype=torch.int32, device="npu")
     scores = deep_gemm.fp8_fp4_mqa_logits(*args)
     tokens = deep_gemm.fp8_fp4_mqa_logits_topk(*args, topk=512, candidate_blocks=blocks, candidate_block_size=size)
-    check_deepselect(tokens, blocks, scores, lens.npu(), size)
+    check_local_ties(tokens, blocks, scores, lens.npu(), size)
+
+
+@pytest.mark.parametrize("fp4", [True, False])
+@pytest.mark.parametrize("keys", [16384, 131088])
+def test_dense_all_equal(keys, fp4):
+    args, _ = make_case(3, keys, 32, 128, 512, fp4=fp4)
+    q, kv, weights = args[:3]
+    weights.zero_()
+    starts = torch.tensor([0, 1, 17], device="npu", dtype=torch.int32)
+    ends = torch.full_like(starts, keys)
+    blocks = torch.empty(3, 2048, dtype=torch.int32, device="npu")
+    tokens = deep_gemm.fp8_fp4_mqa_logits_topk(q, kv, weights, starts, ends, keys, 512, blocks, 8)
+    assert (tokens.cpu() == torch.arange(512)).all()
+    for b, start in zip(blocks.cpu(), starts.cpu().tolist()):
+        count = (keys - start + 7) // 8
+        expected = list(range(min(count, 2048) - 1)) + [count - 1]
+        assert b.tolist() == expected + [-1] * (2048 - len(expected))
 
 
 @pytest.mark.parametrize("page,size", [(128, 8), (64, 16)])
@@ -123,7 +191,7 @@ def test_deepselect_paged_ties(page, size):
     check_deepselect(tokens, blocks, scores, lengths, size)
 
 
-def test_deepselect_late_winners():
+def test_dense_late_winners():
     # Late full tiles may tie everywhere except one strictly better score.
     # The pruning fast path must keep both the winning token and its block.
     from test_attention import quantize_mqa_tensor
@@ -144,7 +212,7 @@ def test_deepselect_late_winners():
     blocks = torch.empty(rows, 2048, dtype=torch.int32, device="npu")
     scores = deep_gemm.fp8_fp4_mqa_logits(*args)
     tokens = deep_gemm.fp8_fp4_mqa_logits_topk(*args, topk=512, candidate_blocks=blocks, candidate_block_size=8)
-    check_deepselect(tokens, blocks, scores, (ends - starts).npu(), 8)
+    check_local_ties(tokens, blocks, scores, (ends - starts).npu(), 8)
     for start, t, b in zip(starts, tokens.cpu(), blocks.cpu()):
         assert torch.isin(winners - start, t).all()
         assert torch.isin((winners - start) // 8, b).all()

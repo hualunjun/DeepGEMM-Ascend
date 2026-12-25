@@ -1,7 +1,7 @@
 #pragma once
 
 #include <deep_gemm/index_prolog_mqa.hpp>
-#include <deep_gemm/mqa_logits.hpp>
+#include <deep_gemm/mqa_logits_topk.hpp>
 
 namespace deep_gemm::index_prolog {
 
@@ -37,25 +37,26 @@ __global__ __mix__(1, 2) void dense_kernel(
             }
         }
     } else if constexpr (CandidateBlock) {
-        run_mqa_candidate_topk<Cores, 0, CandidateBlock, true, RowMajorKV>(
-            t, n, block_topk, 32, 0, 0, q, kv, sf, kv_sf, w, starts, ends, nullptr, tokens, candidates);
+        mqa_fused::run_mqa_candidate_topk<Cores, 0, CandidateBlock, true, RowMajorKV>(
+            t, n, block_topk, 32, 0, 0, reinterpret_cast<__gm__ float4_e2m1x2_t*>(q),
+            reinterpret_cast<__gm__ float4_e2m1x2_t*>(kv), sf, kv_sf, w, starts, ends, nullptr, tokens, candidates);
     } else {
         // The general online path groups 16 queries, leaving three quarters of the
         // cores idle for a four-row wave. Give each core four independent rows.
         if constexpr (Compact && MadM == 32) {
             if (t == 4u * Cores && topk == mqa_online::k) {
                 const auto scheduler = [&](uint32_t core) __aicore__ {
-                    return MQALogitsScheduler<4, 512, Cores, true>(core, t, n, starts, ends, 32);
+                    return MQALogitsTopKScheduler<4, 512, Cores, true>(core, t, n, starts, ends, 32);
                 };
-                mqa_logits_core_impl<true, 32, 128, 512, 32, 2, 2, 4, 0, false, decltype(scheduler),
-                                     true, true, true, true, 4, true, false, 0, true, RowMajorKV>(
+                mqa_fused::mqa_logits_topk_core_impl<true, 32, 128, 512, 32, 2, 2, 4, 0, false, decltype(scheduler),
+                                     true, true, true, 4, true, false, 0, true, RowMajorKV>(
                     {64, reinterpret_cast<uintptr_t>(q)}, {64, reinterpret_cast<uintptr_t>(kv)}, sf, kv_sf,
                     {32, reinterpret_cast<uintptr_t>(w)}, {stride, reinterpret_cast<uintptr_t>(tokens)},
                     scheduler, topk);
                 return;
             }
         }
-        run_dense_mqa_logits<true, 32, 128, 512, MadM, 2, 2, 4, Cores, true, Compact, true, RowMajorKV>(
+        mqa_fused::run_dense_mqa_logits_topk<true, 32, 128, 512, MadM, 2, 2, 4, Cores, Compact, true, RowMajorKV>(
             t, n, {64, reinterpret_cast<uintptr_t>(q)}, {64, reinterpret_cast<uintptr_t>(kv)}, sf, kv_sf,
             {32, reinterpret_cast<uintptr_t>(w)}, {stride, reinterpret_cast<uintptr_t>(tokens)}, starts, ends, topk);
     }

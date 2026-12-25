@@ -28,7 +28,7 @@ def timings(root, repeats):
                 name = row['Op Name']
                 if 'dense_kernel' in name:
                     op = 'fused'
-                elif 'mqa_logits_impl' in name:
+                elif 'mqa_logits_topk_impl' in name:
                     op = 'dense'
                 elif 'index_prolog6kernel' in name or 'index_prolog::kernel' in name:
                     op = 'prolog'

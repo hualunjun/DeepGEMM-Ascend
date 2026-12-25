@@ -16,7 +16,7 @@ def events(root, trace):
 
 def test_task_pairing(tmp_path):
     prolog = "index_prolog::kernel"
-    dense = "mqa_logits_impl"
+    dense = "mqa_logits_topk_impl"
     fused = "index_prolog::dense_kernel"
     cast = ("Cast", 1)
     transpose = ("Transpose", 2)

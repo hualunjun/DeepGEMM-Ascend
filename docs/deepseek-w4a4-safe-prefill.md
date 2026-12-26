@@ -15,11 +15,11 @@ buf = dg.SymmBuffer(
 
 # x 和 y 均为 BF16 [M, 5120]。路由 ID 和权重均为 [M, 6]。
 # routed 和 shared 分别是沿用基线的两层变换后权重。
-def forward(x, topk_idx, topk_weights, y, routed, shared, *, low_latency):
+def forward(x, topk_idx, topk_weights, y, routed, shared, *, ep_max_tokens):
     buf.prepare_w4_inputs(x, topk_idx, topk_weights)
     dg.fp8_fp4_mega_moe(
         y, *routed, buf, *shared, activation="swiglu", activation_clamp=7.0,
-        low_latency=low_latency,
+        ep_max_tokens=ep_max_tokens,
     )
     return y
 ```
@@ -30,14 +30,20 @@ def forward(x, topk_idx, topk_weights, y, routed, shared, *, low_latency):
 
 ## 调度
 
-同一次调用的所有 rank 传相同的 low_latency。沿用基线设置即可。指定 True 时每卡最多 4096 行，每个 token 的有效专家不得重复。None 按注册配置选择，当前每卡 48 个专家默认走高吞吐。
+### D1 + P3 双模板
 
-| 条件 | 主核行为 |
-|---|---|
-| 低延迟 | 沿用基线按行回传、四分片进度计数及计算顺序 |
-| 高吞吐，M < 6144 且 M ≠ 4096 | 沿用基线，包括 1025～4095 的共享 Linear1 与 Dispatch 重叠 |
-| 高吞吐，M = 4096 或 M ≥ 6144，符合上述 DeepSeek 规格，BF16 输出且未融合 RMSNorm | AIV0 预取首轮输入并与权重搬运交错，Linear1 前瞻 4 块，AIV1 加深 BF16 回传队列，按实际接收块数决定回传轮转。每 4 块释放本地槽位，每 16 块更新远端完成前缀。全部路由有效时按顺序批量读取 Top-6 和共享结果 |
-| 其他规格 | 保持原调度 |
+使用上面的 `ep_max_tokens` 接入。它是**本次调用中 EP 组内最大的输入行数**，所有 rank 必须传入相同的 Python 整数，不能超过注册容量。输入等长时直接传 `x.size(0)`。不等长时由调度器提供最大值，不能让每张卡独立选择低延迟模式。接口不执行额外的跨卡同步。使用图捕获时，选择和当前调度一致的图。
+
+| EP 组最大 M | 主核 | 行为 |
+|---|---|---|
+| ≤ 1864 | D1 低延迟 | AIC 直读路由 FP4 权重，按行回传。每个 token 的有效专家 ID 必须互不重复 |
+| > 1864 | P3 高吞吐 | AIV0 预取输入并与权重搬运交错，Linear1 默认前瞻 4 块，AIV1 加深 BF16 回传队列 |
+
+此选项限 EP8、384 专家、Top-6、H=5120、I=2304、两层 W4A4、一个 W8A8 共享专家、BF16 输出且不融合 RMSNorm。保持注册容量与环境变量不变，启动时可用 96 和 2048 各预热一次主核。输入准备单独计数。若服务还使用 8192 以上的 CANN 输入量化路径，也应预热对应调用。
+
+### 兼容原调用
+
+`ep_max_tokens` 与显式 `low_latency=True/False` 互斥。不传 `ep_max_tokens` 时，所有 rank 仍须传相同的 `low_latency`。默认按注册配置选择，该规格每卡 48 个专家默认走高吞吐。显式低延迟最多支持 4096 行，每个 token 的有效专家不得重复。上述规格低延迟本地 M ≤ 1864 走直读，高吞吐本地 M > 1864 使用预取。其他组合保留备用调度，不能保证只编译两个主核。其他模型规格不切换到双模板。
 
 ## 回归
 
@@ -51,7 +57,7 @@ def forward(x, topk_idx, topk_weights, y, routed, shared, *, low_latency):
 |---|---|---|
 | `DG_W4_DUAL_QUANT=1` | DeepSeek EP8 的 `prepare_fp4_fp8_inputs(x)`，1～8192 行，默认两个 scale 算法，普通连续存储 | 一个 kernel 写两种量化值和 scale，Gate 持有的路由缓冲区不参与调用 |
 | `DG_W4_DUAL_QUANT=m96` | 同上，仅每卡恰好 96 行 | 供 Graph96 与 Prefill 共用进程时按行数选择双量化 |
-| `DG_PREFILL_NATIVE_4K=1` | 每卡恰好 4096 行且满足大 Prefill 的主核条件 | 使用 native pull，并关闭原 shared Linear1 与 dispatch 的重叠策略 |
-| `DG_PREFILL_LOOKAHEAD_8K=2/4/6` | 每卡恰好 8192 行且启用 native pull | 设置 Linear1 前瞻的 M 块数，默认 4 |
+| `DG_PREFILL_NATIVE_4K=1` | 调度 M 恰好为 4096 且满足预取条件 | 使用 native pull，并关闭原 shared Linear1 与 dispatch 的重叠策略 |
+| `DG_PREFILL_LOOKAHEAD_8K=2/4/6` | 调度 M 恰好为 8192 且启用 native pull | 设置 Linear1 前瞻的 M 块数，默认 4 |
 
 在已编译的设备环境执行 `torchrun --standalone --nproc-per-node=8 tests/bench_deepseek_ep8_ab.py safe`。脚本使用 4096/8192 注册容量，对每种候选逐位检查输出，Safe 同时对拍两种量化数据及 scale。计时为 8 卡图重放的最慢 rank，包含输入准备和主核。单算子脚本不包含 Gate、排队或其他模型层，整模型性能需使用 DeepInfer 正式窗口复核。

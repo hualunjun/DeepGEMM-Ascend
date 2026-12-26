@@ -257,9 +257,14 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      fast_math: bool = True,
                      rms_weight: torch.Tensor | None = None,
                      *, rms_eps: float | None = None,
-                     low_latency: bool | None = None) -> None:
+                     low_latency: bool | None = None,
+                     ep_max_tokens: int | None = None) -> None:
     """Combine into BF16/FP32 y, optionally applying FP32 RMSNorm with matching rms_weight.
 
+    DeepSeek EP8 W4A4 with one W8A8 shared expert, BF16 output and no RMSNorm
+    can pass the current maximum token count across ranks as `ep_max_tokens`
+    instead of `low_latency`. Use the same value on all ranks. Up to 1864
+    rows this uses low latency, with the same unique-expert requirement.
     If `low_latency` is specified, all ranks in the group must pass the same value;
     `low_latency=True` requires `y.size(0) <= 4096` with unique experts per token.
     """
@@ -277,5 +282,5 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         recipe,
         activation, activation_clamp,
         fast_math,
-        rms_weight, rms_eps, low_latency, sym_buffer.mma_type, sym_buffer.shared_w8a8
+        rms_weight, rms_eps, low_latency, sym_buffer.mma_type, sym_buffer.shared_w8a8, ep_max_tokens
     )

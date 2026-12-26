@@ -172,7 +172,7 @@ static void fp8_fp4_mega_moe(
     const std::optional<torch::Tensor>& rms_weight,
     const std::optional<float>& rms_eps,
     const std::optional<bool>& low_latency,
-    const std::string& mma_type, bool shared_w8a8
+    const std::string& mma_type, bool shared_w8a8, const std::optional<uint32_t>& ep_max_tokens
 ) {
     // Config checks
     const auto [rm, rn, rk] = recipe;
@@ -242,6 +242,7 @@ static void fp8_fp4_mega_moe(
         .rms_weight = rms_weight.has_value() ? rms_weight->data_ptr() : nullptr,
         .rms_eps = rms_eps.value_or(0.0f),
         .low_latency = low_latency,
+        .ep_max_tokens = ep_max_tokens,
     });
 }
 
@@ -356,7 +357,8 @@ static void register_apis(py::module_& m) {
           py::arg("intermediate_hidden"), py::arg("num_shared_experts"), py::arg("recipe"),
           py::arg("activation"), py::arg("activation_clamp_opt"), py::arg("fast_math"),
           py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none(),
-          py::arg("mma_type") = "fp8xfp4", py::arg("shared_w8a8") = false);
+          py::arg("mma_type") = "fp8xfp4", py::arg("shared_w8a8") = false,
+          py::arg("ep_max_tokens") = py::none());
 }
 
 } // namespace deep_gemm::mega_moe

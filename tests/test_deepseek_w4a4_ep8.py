@@ -68,7 +68,9 @@ def check_schedules(buf, rank):
     local = dg.transform_weights_for_mega_moe(*shared, mma_type=buf.mma_type)
     gen.manual_seed(541 + rank)
     for size in (1, 2, 3, 4, 5, 16, 32, 63, 64, 65, 127, 128, 129,
-                 (1, 4, 5, 32, 64, 65, 128, 129), 1025, 2048, 3072, 4096,
+                 (1, 4, 5, 32, 64, 65, 128, 129), 1025, 1863, 1864, 1865, 2048, 3072, 4096,
+                 (1, 4, 32, 128, 1024, 1025, 1863, 1864),
+                 (1, 4, 32, 128, 1024, 1025, 1864, 1865),
                  (4, 128, 1024, 1025, 1536, 2048, 3072, 4096)):
         m = size[rank] if isinstance(size, tuple) else size
         x = torch.randn((m, 5120), device='npu', dtype=torch.bfloat16, generator=gen)
@@ -84,6 +86,12 @@ def check_schedules(buf, rank):
             dg.fp8_fp4_mega_moe(out, *routed, buf, *local, activation='swiglu', activation_clamp=7.,
                                 low_latency=ll)
         assert torch.isfinite(actual).all() and torch.equal(expected, actual), (rank, size)
+        # All ranks use the same global maximum, including across the D1/P3 boundary.
+        ep_max = max(size) if isinstance(size, tuple) else size
+        actual.fill_(float('nan'))
+        dg.fp8_fp4_mega_moe(actual, *routed, buf, *local, activation='swiglu', activation_clamp=7.,
+                            ep_max_tokens=ep_max)
+        assert torch.equal(expected, actual), (rank, size, ep_max)
 
     # Compare wide prefill with the same rows scheduled in small batches.
     # Chunk all ranks the same number of times, including across the cutover.
@@ -115,18 +123,18 @@ def check_schedules(buf, rank):
             ids[::8] = torch.arange(6, device='npu')
             ids[::16, ::2] = -1
 
-        def prefill(rows):
+        def prefill(rows, **policy):
             buf.prepare_w4_inputs(x[rows], ids[rows], prob[rows])
             out = torch.full_like(x[rows], float('nan'))
             dg.fp8_fp4_mega_moe(out, *routed, buf, *local, activation='swiglu', activation_clamp=7.,
-                                low_latency=False)
+                                **policy)
             return out
 
-        actual = prefill(slice(None))
+        actual = prefill(slice(None), ep_max_tokens=max(size) if isinstance(size, tuple) else size)
         assert torch.isfinite(actual).all()
         for i in range(8):
             rows = slice(m * i // 8, m * (i + 1) // 8)
-            assert torch.equal(actual[rows], prefill(rows)), (rank, size, i)
+            assert torch.equal(actual[rows], prefill(rows, low_latency=False)), (rank, size, i)
 
 
 if __name__ == '__main__':

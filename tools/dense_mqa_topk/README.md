@@ -24,37 +24,46 @@ k_scale = packed_k_scale.view(torch.float8_e8m0fnu)
 paired_scale = packed_mn_scale.unsqueeze(-1).view(torch.float8_e8m0fnu)
 ```
 
-## 2. 用未融合小算子构造 Golden
+## 2. 在一个文件里构造未融合 NPU Golden 并对比融合算子
 
-[npu_golden.py](npu_golden.py) 不调用融合接口。`npu_golden` 接收与 Dense 相同的 `(数据, Scale)`、BF16 头权重、INT32 行起止偏移和有效长度上界。支持单输出或额外的候选块输出。所有分数、挑选和归约均在 NPU 上计算。[check_npu_golden.py](check_npu_golden.py) 独立运行被测融合接口并验证，最终集合统计和分数比较使用 CPU。
+[npu_golden.py](npu_golden.py) 包含输入量化、未融合参考计算、两种融合调用和精度比较。运行时只需要这一个脚本以及已安装的 PyTorch、torch_npu、DeepGEMM 和 Ascend 版 DeepSelect，无需导入仓库的测试脚本。
+
+在仓库根目录执行以下命令。第一条 Python 命令用 FP4 和 FP8 各测一次 S1=135、S2=19968，结果写入 `accuracy.csv`。后两条分别对两种 Scale 布局跑完整矩阵，每种布局覆盖 45 个形状、两种输入类型和两种融合输出模式。
+
+```bash
+source /usr/local/Ascend/cann/set_env.sh
+python3 tools/dense_mqa_topk/npu_golden.py --device 0
+python3 tools/dense_mqa_topk/npu_golden.py --device 0 --grid --layout row --output row.csv
+python3 tools/dense_mqa_topk/npu_golden.py --device 0 --grid --layout mn --output mn.csv
+```
+
+**参考路径**由 `npu_golden()` 实现。它接收与 Dense 相同的 `(数据, Scale)`、BF16 头权重、INT32 行起止偏移和有效长度上界，在 NPU 上独立计算分数、Token 和候选块，全程不调用融合接口。
 
 1. 以位视图还原未融合 logits 所需的 INT16 Scale。调用 `fp8_fp4_mqa_logits` 得到 BF16 矩阵，每行有效区为前 `ke-ks` 列。原始 KV 的访问区间为 `[ks,ke)`。
 2. 在分数矩阵上独立调用 `deep_select.topk` 选 Token，按索引升序写出。参考路径沿用 DeepSelect 自带的同分选择规则，不计算列优先级。
 3. 候选块另从**全部有效分数**计算。用 `masked_fill` 排除未定义尾部，末块补齐后 `reshape → amax`。在临时排序矩阵上强制保留末个非空块，再调用 DeepSelect 选块。保留原始块分数用于精度比较。宽度不足或步幅未按 32 字节对齐时，补齐后继续用每行的有效范围屏蔽额外位置。
-4. 比较两边的有效长度、补位、越界、升序、唯一性、末块，以及按索引取回并排序后的 BF16 分数。相同分数的重复次数也必须相同。允许不同的同分索引。集合差按融合选中但 Golden 未选中的有效 ID 个数计算。
+
+**对比路径**由 `compare()` 实现。同一组输入先生成一次 Golden，再分别调用普通版和带候选块版 `fp8_fp4_mqa_logits_topk`。两组 Top512 各自对照 Golden 的 Token，带候选块版额外对照 Top2048 块。按各自的索引从未融合分数矩阵取值，在 CPU 上逐行排序比较，要求 BF16 分数及其重复次数完全一致，允许同分索引不同。同时检查有效长度、补位、越界、升序、唯一性和末块保留。
+
+每个 `PASS` 表示该输入的三份结果均通过。CSV 的 `different_tokens` 和 `different_blocks` 分别统计普通版 Token 和双输出版候选块中融合选中、Golden 未选中的有效 ID 数。若两个融合版本的 Token 索引不同，终端还会打印双输出版本的 Token 集合统计。不要使用 `python -O`，它会关闭断言。
+
+如果要用模型已有的输入，在 `npu_golden.py` 所在目录导入以下函数。
 
 ```python
-from npu_golden import npu_golden
+from npu_golden import compare, npu_golden
 
-single = npu_golden(q, kv, weights, ks, ke, max_seqlen_k, topk=512)
-dual = npu_golden(q, kv, weights, ks, ke, max_seqlen_k,
-                  topk=512, candidate_topk=2048, block_size=8)
+args = (q, kv, weights, ks, ke, max_seqlen_k)
+# 单独获取未融合 Golden 时，按需要选择以下任一形式。
+single = npu_golden(*args, topk=512)
+dual = npu_golden(*args, topk=512, candidate_topk=2048, block_size=8)
 token_ids, block_ids = dual.tokens, dual.blocks
-```
-
-在仓库根目录执行。先加载 CANN，并确保当前 Python 能导入本次编译的 DeepGEMM 和 Ascend 版本的 DeepSelect。
-
-```bash
-source /usr/local/Ascend/cann/set_env.sh
-export PYTHONPATH="$PWD/tests:$PWD/tools/dense_mqa_topk:${PYTHONPATH:-}"
-python3 -c 'import deep_gemm as d, deep_select, torch_npu; assert d._C.mqa_topk_supports_dense_e8m0_scales'
-python3 tools/dense_mqa_topk/check_npu_golden.py --device 0
-python3 tools/dense_mqa_topk/check_npu_golden.py --device 0 --grid --layout row --output row.csv
-python3 tools/dense_mqa_topk/check_npu_golden.py --device 0 --grid --layout mn --output mn.csv
-python3 -m pytest -q tests/test_dense_mqa_e8m0.py
+# 一次完成 Golden 和两种融合模式的精度对比时，只需要调用这一行。
+stats = compare(args)
 ```
 
 ## 3. 241 单算子实测
+
+以下数据来自 [8562348](https://github.com/hualunjun/DeepGEMM-Ascend/commit/8562348) 归档的测试，采集于脚本合并之前。单文件版保留原有未融合 Golden 计算，改为分别校验两路融合输出的 Token 分数。
 
 Ascend 950DT，CANN 9.2.1，PyTorch 2.10。用两个隔离的相关 API 扩展在同一进程加载 `fa55dd4` 和 `1efe32b`，未构建整仓 wheel。固定 H=32、D=128、Token Top512、块长 8、块 Top2048。S1 取 512、1K、2K、4K、8K，S2 取 512、1K、2K、4K、8K、16K、32K、64K、128K。按约定的 RightDownCausal 口径，零基第 i 行可见 `max(0,S2-S1+i)`，末行单独设为 S2。小于 TopK 时只比较有效位置。
 

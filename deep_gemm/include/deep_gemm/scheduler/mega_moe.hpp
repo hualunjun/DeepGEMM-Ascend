@@ -96,7 +96,16 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
                     num_local_n_blocks[1]) * num_local_n_blocks[0];
                 constexpr uint32_t lookahead = kNativePull ? DG_NATIVE_L1_LOOKAHEAD * num_local_n_blocks[0] :
                     kLowLatency or kOverlapSharedDispatch ? 2 * num_local_n_blocks[0] : kNumAICoresPerDomain;
-                is_linear1 = l1_base < required_linear1_task_end + lookahead;
+                // DeepSeek EP8 decode, 48 to 96 expected routed rows per local expert.
+                // Keep the decision rank-local and identical across AIC and AIV task replay.
+                constexpr bool deepseek_decode = kLowLatency and not kNativePull and
+                    kConfig.num_ranks == 8 and kConfig.num_experts == 384 and kConfig.num_topk == 6 and
+                    kConfig.hidden == 5120 and kConfig.intermediate_hidden == 2304 and
+                    kConfig.num_shared_experts == 1 and kConfig.shared_w8a8 and
+                    kConfig.linear1_fp4 and kConfig.linear2_fp4;
+                const bool medium_decode = deepseek_decode and num_shared_tokens >= 384 and num_shared_tokens <= 768;
+                const uint32_t lead = medium_decode ? kNumAICoresPerDomain * 3 / 2 : lookahead;
+                is_linear1 = l1_base < required_linear1_task_end + lead;
             }
             phase = is_linear1 ? BlockPhase::kLinear1 : BlockPhase::kLinear2;
         }

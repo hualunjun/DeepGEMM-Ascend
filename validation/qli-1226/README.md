@@ -54,8 +54,11 @@ excluded from performance conclusions. Only this task's two containers were
 stopped; they and all logs were retained. No other process/container was stopped.
 
 Raw precision records are under `209-final/card3-qli-1226` and
-`209-final/card4-qli-1226-comment`. A fresh isolated performance rerun is queued
-on those same two cards and waits for process-free, healthy, zero-utilization
-status. Its monitor stops only its own container if another process appears.
-The Dec 26 timings above are the completed no-conflict baseline, not the results
-of these queued reruns.
+`209-final/card4-qli-1226-comment`. The subsequent isolated performance reruns
+completed on both cards without conflict; their records are under
+`209-s1-4k/card3-global-perf` and `209-s1-4k/card4-global-perf`.
+
+Additional S1=4096 comparisons against unfused MQA + DeepSelect completed for
+causal inputs on both cards and full-length inputs on card 4, without conflict.
+See [performance report](209-s1-4k/REPORT.md), raw logs and summary_us.csv.
+No production kernel implementation was changed for these measurements.

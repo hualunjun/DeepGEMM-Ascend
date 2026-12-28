@@ -144,7 +144,7 @@ static torch::Tensor fp8_fp4_mqa_logits_topk(
     auto sf_q_packed = dense_topk_scale_pairs(*sf_q, num_q_tokens, num_heads, head_dim, true);
     auto sf_kv_packed = dense_topk_scale_pairs(sf_kv, num_kv_tokens, 1, head_dim, false);
     // Row-major inputs use DN-to-NZ directly on the dual-output path.
-    const bool row_major = (return_global_indices || block_topk != 0) &&
+    const bool row_major = (block_topk != 0) &&
                            sf_q_packed.is_contiguous() && sf_kv_packed.is_contiguous();
     if (!row_major && (sf_q_packed.stride(0) != 1 || sf_q_packed.stride(1) != static_cast<int64_t>(num_q_tokens) * num_heads))
         sf_q_packed = sf_q_packed.t().contiguous().t();
@@ -157,7 +157,7 @@ static torch::Tensor fp8_fp4_mqa_logits_topk(
     if (num_q_tokens == 0)
         return tokens;
 
-    if (block_topk || return_global_indices) {
+    if (block_topk) {
         launch_mqa_candidate_topk(config.launch_options, is_fp4, num_q_tokens, num_kv_tokens, 0, candidate_block_size, block_topk,
                                   weights.stride(0), 0, 0, q_data.data_ptr(), kv_data.data_ptr(),
                                   sf_q_packed.data_ptr(), sf_kv_packed.data_ptr(), weights.data_ptr(),
@@ -169,7 +169,7 @@ static torch::Tensor fp8_fp4_mqa_logits_topk(
     launch_mqa_logits_topk(desc, config, static_cast<uint32_t>(weights.stride(0)), output_stride,
                            q_data.data_ptr(), kv_data.data_ptr(), sf_q_packed.data_ptr(), sf_kv_packed.data_ptr(),
                            weights.data_ptr(), tokens.data_ptr(), cu_seq_len_k_start.data_ptr(),
-                           cu_seq_len_k_end.data_ptr(), topk, compact);
+                           cu_seq_len_k_end.data_ptr(), topk, compact, return_global_indices);
     return tokens;
 }
 
@@ -179,6 +179,7 @@ static void register_mqa_logits_topk(pybind11::module_& m) {
     m.attr("mqa_topk_supports_candidates") = true;
     m.attr("mqa_topk_supports_dense_fp8_candidates") = true;
     m.attr("mqa_topk_supports_global_indices") = true;
+    m.attr("mqa_topk_global_indices_preserves_selection") = true;
     m.attr("mqa_topk_global_indices_max_seqlen_k") = kMQATopKGlobalMaxSeqLen;
     m.def("fp8_fp4_mqa_logits_topk", fp8_fp4_mqa_logits_topk, R"doc(
 Q and KV must both be packed MXFP4 E2M1 (two values per int8) or both MXFP8 E4M3FN.
@@ -191,7 +192,8 @@ output for ascending block IDs, padded with -1. Each block uses its maximum BF16
 score and the last nonempty block always wins. Blocks start at the query's KV start.
 For local outputs, ties favor earlier token and block positions within the row.
 For MXFP4 H32 D128 K512, return_global_indices=True adds each row's start to
-valid token IDs and pads with -1. Ties follow DeepSelect. Block IDs stay local.
+valid token IDs and pads with -1. Selection matches local mode; only writeback
+changes. Block IDs stay local and unchanged. No DeepSelect tie alignment is used.
 The caller must provide 0 <= start <= end <= packed_K and end-start <= max_seqlen_k.
 Dense candidate selection accepts a per-row bound of 131088 even for larger packed K.
 Global output requires max_seqlen_k <= 131088, including scheduling padding.

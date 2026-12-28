@@ -1,6 +1,20 @@
 # qli-1226 device validation
 
-## Accepted implementation
+## Current revision: writeback-only postprocessing (2026-12-28)
+
+At the user's subsequent request, `return_global_indices=True` now preserves
+hualunjun's original relative-mode kernel dispatch and selection. Only token
+writeback converts valid positions to global IDs and INT_MAX padding to -1.
+The capability `mqa_topk_global_indices_preserves_selection` distinguishes this
+revision from the inherited DeepSelect-aligned global path. Unfused files remain
+unchanged. Candidate block outputs remain unchanged.
+
+The sections below record the previous revision and its measurements; they are
+not performance evidence for the new writeback-only revision. Fresh precision
+and paired performance reruns are scheduled on 209 cards 3/4, waiting for idle
+cards. New results will be archived separately.
+
+## Previously accepted implementation (historical)
 
 Base: hualunjun/qli-qqy-fused `1efe32b`; liuaimu/main `efcaecf` is already an ancestor. Only the independent fused host API limit/capability/docs change. Fused JIT, device scoring, selection and writeback algorithms remain unchanged. Accuracy means exact equality of selected Top512 BF16 score multisets; tied indices need not equal DeepSelect or the relative-mode baseline.
 

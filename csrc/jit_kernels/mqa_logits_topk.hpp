@@ -39,9 +39,9 @@ static void launch_mqa_candidate_topk(
     // only one sequence per row. Output offsets do not affect that capacity.
     uint32_t kv_capacity = 0;
     if (!page_size) {
-        const uint32_t limit = (global_indices || (row_bound && row_bound < num_kv_tokens))
+        const uint32_t limit = (row_bound && row_bound < num_kv_tokens)
             ? row_bound : num_kv_tokens;
-        if (!global_indices && num_kv_tokens <= 16384 && num_kv_tokens <= block_size * block_topk)
+        if (num_kv_tokens <= 16384 && num_kv_tokens <= block_size * block_topk)
             kv_capacity = 16384;
         else if (limit <= 65536)
             kv_capacity = 65536;
@@ -55,10 +55,10 @@ static void launch_mqa_candidate_topk(
 #include <deep_gemm/mqa_logits_topk.hpp>
 using namespace deep_gemm;
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&mqa_fused::mqa_candidate_topk_impl<{}, {}, {}, {}, {}, {}, {}>);
+    auto p = reinterpret_cast<void*>(&mqa_fused::mqa_candidate_topk_impl<{}, {}, {}, {}, false, {}, {}, {}>);
 }}
 )", options.num_blocks.value(), page_size, block_size, kv_capacity,
-        global_indices ? "true" : "false", row_major ? "true" : "false", is_fp4 ? "true" : "false");
+        row_major ? "true" : "false", is_fp4 ? "true" : "false", global_indices ? "true" : "false");
     constexpr auto name = "mqa_candidate_topk";
     if (runtime->get_dry_run()) {
         jit->compile_without_load(name, code);
@@ -84,7 +84,7 @@ static void launch_mqa_logits_topk(
     void* q, void* kv,
     void* sf_q, void* sf_kv,
     void* weights, void* tokens,
-    void* cu_seq_len_k_start, void* cu_seq_len_k_end, uint32_t topk, bool compact
+    void* cu_seq_len_k_start, void* cu_seq_len_k_end, uint32_t topk, bool compact, bool output_global = false
 ) {
     const auto code = std::format(R"(
 #include <deep_gemm/mqa_logits_topk.hpp>
@@ -96,7 +96,7 @@ static void __instantiate() {{
         {}, {},
         {}, {}, {},
         {}, {},
-        {}, {}>);
+        {}, {}, {}>);
 }}
 )",
         desc.is_fp4 ? "true" : "false",
@@ -107,7 +107,7 @@ static void __instantiate() {{
         config.num_cd_stages,
         config.num_q_stages,
         config.num_kv_stages,
-        config.launch_options.num_blocks.value(), compact ? "true" : "false");
+        config.launch_options.num_blocks.value(), compact ? "true" : "false", output_global ? "true" : "false");
     constexpr auto name = "mqa_logits_topk";
     if (runtime->get_dry_run()) {
         jit->compile_without_load(name, code);

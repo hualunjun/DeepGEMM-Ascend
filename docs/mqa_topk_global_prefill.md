@@ -19,10 +19,14 @@ The independent fused API now accepts `return_global_indices=True` for a per-row
 bound up to 131088 and advertises
 `deep_gemm._C.mqa_topk_global_indices_max_seqlen_k = 131088`.
 MXFP4, H32, D128, Top512 and packed-K INT32 restrictions remain in place.
-The existing JIT already has capacities 65536, 131072 and 131088. Thus 65544
-uses capacity 131072, while 131088 uses capacity 131088.
+The writeback-only mode advertises
+`deep_gemm._C.mqa_topk_global_indices_preserves_selection = True`.
+Token-only calls use the original dense kernel, with the same scale layout,
+scheduling, selection and tie handling as relative output. Candidate calls retain
+their original candidate kernel and capacity selection. The output flag changes
+neither dispatch nor capacity; it only changes token writeback.
 
-For valid selected positions, the existing final writeback adds the row's `ks`.
+For valid selected positions, the final writeback adds the row's `ks`.
 Padding is written as -1. Candidate blocks remain sequence-local and use -1
 padding. The bound is per row, not the total packed KV allocation.
 
@@ -38,9 +42,11 @@ replace the global-mode capability/shape decision with:
 ```python
 ext = getattr(deep_gemm, "_C", None)
 supports_global_ids = getattr(ext, "mqa_topk_supports_global_indices", False)
+preserves_selection = getattr(ext, "mqa_topk_global_indices_preserves_selection", False)
 global_limit = getattr(ext, "mqa_topk_global_indices_max_seqlen_k", 131072)
 global_ids = (
     supports_global_ids
+    and preserves_selection
     and envs.DEEPINFER_FUSE_MQA_GLOBAL_INDICES
     and q_fp8or4.dtype == torch.int8
     and (self.n_head, self.head_dim, self.topk_tokens) == (32, 128, 512)
@@ -91,23 +97,23 @@ Run its row/MN scale-layout grid for the unchanged relative modes. Add
 flat ties, both candidate block sizes, and compact query counts 135/268/269.
 `tests/test_dense_qli_bounds.py` also checks rejection of 131089.
 
-The inherited kernel uses different tie priorities in dense relative and global
-modes: relative favors earlier positions, global follows DeepSelect page order.
-Do not interpret score equality as token/block index equality or end-to-end
-model equivalence. `check_mqa_global_golden.py` records set differences against
-both Golden and the relative baseline. Per the requested acceptance criterion, equal selected Top512 BF16 score
-multisets pass even when tied token IDs differ. No selection logic was changed.
+The writeback-only implementation preserves the original relative-mode token
+selection exactly after applying the offset/padding conversion. Candidate block
+indices are unchanged. This is a regression property of the change, not a
+requirement to reproduce DeepSelect tied indices. Acceptance against DeepSelect
+continues to require exact selected Top512 BF16 score multisets, not tied indices.
+The global Golden checks both properties, including empty/short and flat rows.
 
-`tests/bench_mqa_global_indices.py` measures the existing relative fused call
-plus all three postprocessing operations against global output on the same
-inputs, alternating order across rounds. It reports exact-index differences
-separately. Global mode may select a different kernel, so removed launch time
-alone is not the net performance benefit. Never reuse historical archive
-timings as measurements of this patch.
+`tests/bench_mqa_global_indices.py` compares relative fused plus all three
+postprocessing operations against writeback-only output on the same inputs.
+`tests/bench_mqa_s1_4k.py` additionally measures unfused MQA + DeepSelect at
+S1=4096, with causal/full lengths, and asserts output equality with relative
+fusion plus postprocessing before timing.
 
 ## Recorded device results
 
-See [validation/qli-1226/README.md](../validation/qli-1226/README.md) for actual
-209 measurements. Global mode passed score accuracy but was slower on the three
-measured shapes. The selection-preserving experiment was not adopted: the final
-fused JIT and device headers are byte-identical to hualunjun/qli-qqy-fused.
+Historical results under `validation/qli-1226/209-s1-4k` measured the inherited
+DeepSelect-aligned global path; they do not measure this writeback-only revision.
+This revision follows the user's subsequent instruction to fuse only output
+postprocessing into the original kernel. See the latest validation README for
+new device results; do not mix old global-path timings with this implementation.

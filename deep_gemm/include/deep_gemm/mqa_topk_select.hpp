@@ -407,11 +407,36 @@ __aicore__ inline void prepare_row(__ubuf__ uint16_t* row_keys, __ubuf__ uint16_
     }
 }
 
-template <bool NegativePad = false, bool MatchPages = false>
+// Convert the already-selected token IDs in UB, immediately before their
+// existing DMA store. Selection, candidate blocks and tie order are untouched.
+__simd_vf__ inline void globalize(__ubuf__ int32_t* packed, uint32_t k, uint32_t start) {
+    asc_mem_bar(VST_VLD);
+    const auto all = asc_create_mask_b32(PAT_ALL);
+    vector_int32_t pad;
+    asc_duplicate_scalar(pad, int32_t(-1), all);
+    uint32_t remaining = k;
+    for (uint32_t off = 0; off < k; off += 64) {
+        vector_int32_t local, result;
+        vector_bool invalid;
+        asc_loadalign(local, packed + off);
+        asc_eq_scalar(invalid, local, int32_t(0x7fffffff), all);
+        // Unsigned addition makes the padding lane's intermediate wrap defined.
+        asc_add_scalar(reinterpret_cast<vector_uint32_t&>(result),
+                       reinterpret_cast<vector_uint32_t&>(local), start, all);
+        asc_select(result, pad, result, invalid);
+        asc_storealign(packed + off, result, asc_update_mask_b32(remaining));
+    }
+    asc_mem_bar(VST_VLD);
+}
+
+template <bool NegativePad = false, bool MatchPages = false, bool OutputGlobal = false>
 __aicore__ inline void finish_row(__ubuf__ uint16_t* row_keys, __ubuf__ uint16_t* positions,
                                   __ubuf__ int32_t* packed, __gm__ int32_t* dst,
-                                  uint32_t count, uint32_t k, __ubuf__ PageOrder* order = nullptr) {
+                                  uint32_t count, uint32_t k, __ubuf__ PageOrder* order = nullptr,
+                                  uint32_t start = 0) {
     prepare_row<NegativePad, MatchPages>(row_keys, positions, packed, count, k, order);
+    if constexpr (OutputGlobal)
+        globalize(packed, k, start);
     asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID7);
     asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID7);
     const uint32_t bytes = k * sizeof(int32_t);
@@ -457,11 +482,14 @@ struct MQATopKState {
         }
     }
 
-    __aicore__ inline void finish(__gm__ int32_t* dst) {
+    template <bool OutputGlobal = false>
+    __aicore__ inline void finish(__gm__ int32_t* dst, uint32_t start = 0) {
         if (count > k)
             reduce();
         auto* out = reinterpret_cast<__ubuf__ int32_t*>(storage + 2 * kBankWords);
         mqa_topk::pack_result(storage + bank * kBankWords, out, count, k);
+        if constexpr (OutputGlobal)
+            mqa_topk::globalize(out, k, start);
         asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID7);
         asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID7);
         const uint32_t bytes = k * sizeof(int32_t);

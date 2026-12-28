@@ -48,6 +48,8 @@ def one(bound, mode, rounds, iterations):
     def global_model():
         return dg.fp8_fp4_mqa_logits_topk(*args, 512, return_global_indices=True)
 
+    assert dg._C.mqa_topk_global_indices_preserves_selection
+    torch.testing.assert_close(global_model(), relative_model(), rtol=0, atol=0)
     scores = logits()
     expected_ids = select(scores)
     sample = torch.linspace(0, rows - 1, 17, device='npu').long()

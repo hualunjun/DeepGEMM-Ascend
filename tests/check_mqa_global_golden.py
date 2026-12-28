@@ -40,6 +40,12 @@ def check(rows, bound, layout, flat=False, offset=70003):
             # Report baseline index-set differences separately from score accuracy.
             baseline_blocks = torch.empty_like(ref.blocks) if dual else None
             baseline = dg.fp8_fp4_mqa_logits_topk(*args, 512, baseline_blocks, block if dual else 0)
+            # Writeback-only contract: preserve this kernel's own selection;
+            # DeepSelect tied indices may still differ (scores must match).
+            expected = torch.where(baseline == TOKEN_PAD, -1, baseline + starts[:, None])
+            assert torch.equal(ids, expected), 'global mode changed local selection'
+            if dual:
+                assert torch.equal(blocks, baseline_blocks), 'candidate blocks changed'
             old_stats = check_selection(local, baseline, ref.scores, ref.lengths, TOKEN_PAD)
             old_block_stats = None
             if dual:
@@ -55,6 +61,7 @@ if __name__ == '__main__':
     torch.set_num_threads(4)
     torch.npu.set_device(0)
     assert dg._C.mqa_topk_global_indices_max_seqlen_k == 131088
+    assert dg._C.mqa_topk_global_indices_preserves_selection
     for layout in ('row', 'mn'):
         for bound in (65536, 65544, 131072, 131073, 131088):
             check(7, bound, layout)

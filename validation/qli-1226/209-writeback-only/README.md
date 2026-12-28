@@ -1,0 +1,28 @@
+# Writeback-only revision: pending device validation
+
+Source commits: qli-1226 c849ede, qli-1226-comment 5e8a0bf.
+Both branches have identical modified production files.
+
+The host Attention binding compiled successfully in a separate CPU-only container
+using the existing test image. This does not establish device JIT compilation,
+accuracy, performance, or full-package build success. source.sha256 has been
+checked against the local source files, including unchanged unfused files.
+
+Device jobs submitted on 209 on 2026-12-28 at approximately 11:18 CST:
+
+- Card 3: launcher PID 1081023; /tmp/qli-writeback-card3-launcher.log;
+  output /tmp/qli-grid.NWHqOnsH.
+- Card 4: launcher PID 1081025; /tmp/qli-writeback-card4-launcher.log;
+  output /tmp/qli-grid.gGSalzaU.
+- Isolated kit: /tmp/q00957501-qli-writeback-1228-kit.
+
+Each job waits for an idle, healthy card, then builds fresh bindings and a fresh
+JIT cache. It runs the original row/MN Golden grid, global score and writeback
+identity checks, boundary checks, candidate paired timings, and S1=4096 causal
+and full-length comparisons with unfused MQA + DeepSelect. If another device
+process appears it marks conflict and stops only its own container. Conflicted
+timings must not be used. Containers and logs are retained.
+
+As of 11:32 CST both cards were occupied and both device jobs were waiting.
+No new device accuracy or timing result is claimed. Earlier global-path timings
+in ../209-s1-4k are historical and do not measure this writeback-only revision.

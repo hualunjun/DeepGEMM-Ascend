@@ -1,0 +1,15 @@
+OUTPUT /job
+dg/csrc/apis/mqa_logits_topk.hpp: OK
+dg/csrc/jit_kernels/mqa_logits_topk.hpp: OK
+dg/deep_gemm/include/deep_gemm/mqa_logits_topk.hpp: OK
+dg/deep_gemm/include/deep_gemm/mqa_candidates.hpp: OK
+dg/deep_gemm/include/deep_gemm/mqa_topk_select.hpp: OK
+dg/deep_gemm/include/deep_gemm/mqa_page_order.hpp: OK
+dg/deep_gemm/include/deep_gemm/online_select.hpp: OK
+dg/deep_gemm/include/deep_gemm/scheduler/mqa_logits_topk.hpp: OK
+dg/deep_gemm/include/deep_gemm/scheduler/paged_mqa_logits.hpp: OK
+dg/deep_gemm/include/deep_gemm/mqa_logits.hpp: OK
+dg/csrc/apis/mqa_logits.hpp: OK
+dg/csrc/jit_kernels/mqa_logits.hpp: OK
+npu_golden.py: OK
+0efd7b1897b2988a7945d8c607c7d1577bd334144512050c8f408e5abc76af2b  lab/deep_gemm/_C.so

@@ -34,3 +34,28 @@ Golden SHA-256: `1bf5bc4923f9c70a999cade9eb3c07120971909342644dd0df5543c580de03b
 In the temporary harness copy only, rename the copied `profile.py` to `qli_profile.py` to avoid shadowing Python’s standard-library `profile`, and update its invocation. Keep the container after completion (no `--rm`). No global Python/CANN installation, system configuration, other users’ processes or containers was changed.
 
 A later selection-preserving kernel experiment was abandoned at the user’s instruction. Its results are not acceptance evidence for this branch. All numbers above come from the original-selection implementation.
+
+## Final-source rerun / 209 cards 3 and 4 / 2026-12-28
+
+| Device | Source commit tested | Relative mode checks | Global mode checks | Boundary cases |
+|---|---|---:|---:|---:|
+| 3 | qli-1226 `4523893` | 360 | 54 | 8 + rejection of 131089 |
+| 4 | qli-1226-comment `d5b4511` | 360 | 54 | 8 + rejection of 131089 |
+
+Both runs passed. The expanded global suite also covers all-flat 512/8192/16384
+bounds at 4 × core-count queries. Each archived source manifest has been checked
+against the final checkout; all tracked source hashes match. No fused device
+or JIT implementation changes were adopted.
+
+The cards were idle at launch, but other model processes started on both cards
+while the tests were running. The occupancy monitor marked `conflict`; those
+runs are valid observations of passed numeric assertions but their timings are
+excluded from performance conclusions. Only this task's two containers were
+stopped; they and all logs were retained. No other process/container was stopped.
+
+Raw precision records are under `209-final/card3-qli-1226` and
+`209-final/card4-qli-1226-comment`. A fresh isolated performance rerun is queued
+on those same two cards and waits for process-free, healthy, zero-utilization
+status. Its monitor stops only its own container if another process appears.
+The Dec 26 timings above are the completed no-conflict baseline, not the results
+of these queued reruns.

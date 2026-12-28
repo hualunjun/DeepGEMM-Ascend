@@ -11,8 +11,9 @@ unchanged. Candidate block outputs remain unchanged.
 
 The sections below record the previous revision and its measurements; they are
 not performance evidence for the new writeback-only revision. Fresh precision
-and paired performance reruns are scheduled on 209 cards 3/4, waiting for idle
-cards. New results will be archived separately.
+and paired performance results are archived separately under
+[209-writeback-only](209-writeback-only/REPORT.md). Both cards completed without
+conflict, with passing accuracy checks and consistent performance results.
 
 ## Previously accepted implementation (historical)
 

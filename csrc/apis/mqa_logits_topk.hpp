@@ -14,6 +14,9 @@
 
 namespace deep_gemm::attention_api {
 
+// Per-row 128K context plus NextN/zero-overhead scheduling padding.
+inline constexpr uint32_t kMQATopKGlobalMaxSeqLen = 131088;
+
 static uint32_t check_candidate_output(const std::optional<torch::Tensor>& blocks,
                                        const torch::Tensor& q, uint32_t heads, uint32_t dim,
                                        uint32_t max_length, uint32_t topk, uint32_t block_size,
@@ -109,8 +112,8 @@ static torch::Tensor fp8_fp4_mqa_logits_topk(
                                                    max_seqlen_k, topk, candidate_block_size, /*allow_fp8=*/true);
     if (return_global_indices) {
         DJ_HOST_ASSERT(is_fp4 && num_heads == 32 && head_dim == 128 && topk == 512 &&
-                       max_seqlen_k <= 131072 && kv_data.size(0) <= INT32_MAX,
-                       "Global MQA indices require MXFP4 H32 D128 K512 and per-request KV length <= 131072");
+                       max_seqlen_k <= kMQATopKGlobalMaxSeqLen && kv_data.size(0) <= INT32_MAX,
+                       "Global MQA indices require MXFP4 H32 D128 K512 and per-request KV length <= 131088");
     }
     const MQALogitsTopKDesc desc = {
         .is_fp4 = is_fp4,
@@ -176,6 +179,7 @@ static void register_mqa_logits_topk(pybind11::module_& m) {
     m.attr("mqa_topk_supports_candidates") = true;
     m.attr("mqa_topk_supports_dense_fp8_candidates") = true;
     m.attr("mqa_topk_supports_global_indices") = true;
+    m.attr("mqa_topk_global_indices_max_seqlen_k") = kMQATopKGlobalMaxSeqLen;
     m.def("fp8_fp4_mqa_logits_topk", fp8_fp4_mqa_logits_topk, R"doc(
 Q and KV must both be packed MXFP4 E2M1 (two values per int8) or both MXFP8 E4M3FN.
 Use torch.float8_e8m0fnu scales [Q,H,D/32] or [Q*H,D/32] for Q and [K,D/32] for KV.
@@ -190,7 +194,8 @@ For MXFP4 H32 D128 K512, return_global_indices=True adds each row's start to
 valid token IDs and pads with -1. Ties follow DeepSelect. Block IDs stay local.
 The caller must provide 0 <= start <= end <= packed_K and end-start <= max_seqlen_k.
 Dense candidate selection accepts a per-row bound of 131088 even for larger packed K.
-Global output requires max_seqlen_k <= 131072.
+Global output requires max_seqlen_k <= 131088, including scheduling padding.
+Consume global token IDs directly; do not add the start or replace INT_MAX again.
 )doc",
           py::arg("q"), py::arg("kv"), py::arg("weights"),
           py::arg("cu_seq_len_k_start"), py::arg("cu_seq_len_k_end"),

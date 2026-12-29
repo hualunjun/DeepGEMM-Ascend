@@ -74,10 +74,13 @@ from ._C import (
     mega_mhc,
     # Attention kernels
     fp8_fp4_mqa_logits,
+    fp8_fp4_mqa_logits_topk,
     get_paged_mqa_logits_metadata,
     fp8_fp4_paged_mqa_logits,
+    fp8_fp4_paged_mqa_logits_topk,
     get_sparse_mqa_logits_metadata,
     fp8_fp4_sparse_mqa_logits,
+    fp8_fp4_sparse_mqa_logits_topk,
     # Mega kernels
     bf16_mega_gate,
     # Layout kernels
@@ -117,6 +120,21 @@ def get_paged_sparse_mqa_logits_metadata(context_lens, block_table, indices, pag
     return metadata
 
 
+def _run_paged_sparse_mqa(op, inputs, rows, dtype, kv_cache, metadata, num_max_sparse_blocks, sparse_block_kv, *args):
+    state = getattr(metadata, '_paged_sparse_mqa_state', None)
+    if state is None:
+        raise TypeError('metadata must come from get_paged_sparse_mqa_logits_metadata')
+    config, is_first = state
+    expected = (rows, num_max_sparse_blocks, sparse_block_kv, kv_cache.shape[1], get_num_sms(), dtype)
+    if config != expected:
+        raise RuntimeError('metadata does not match the current paged sparse MQA configuration')
+    dry_run = _C.get_dry_run()
+    result = op(*inputs, metadata, is_first, num_max_sparse_blocks, sparse_block_kv, *args)
+    if is_first and not dry_run:
+        metadata._paged_sparse_mqa_state = (config, False)
+    return result
+
+
 def fp8_fp4_paged_sparse_mqa_logits(q, kv_cache, weights, metadata,
                                     num_max_sparse_blocks, sparse_block_kv):
     """Compute logits using the selected KV snapshot stored in metadata.
@@ -124,25 +142,31 @@ def fp8_fp4_paged_sparse_mqa_logits(q, kv_cache, weights, metadata,
     The first call caches KV; later calls reuse that snapshot with the current Q and
     weights. Regenerate metadata after changing KV contents, even if indices are unchanged.
     """
-    state = getattr(metadata, '_paged_sparse_mqa_state', None)
-    if state is None:
-        raise TypeError('metadata must come from get_paged_sparse_mqa_logits_metadata')
-    config, is_first = state
-    expected = (q[0].shape[0], num_max_sparse_blocks, sparse_block_kv,
-                kv_cache.shape[1], get_num_sms(), q[0].dtype)
-    if config != expected:
-        raise RuntimeError('metadata does not match the current paged sparse MQA configuration')
-    dry_run = _C.get_dry_run()
-    logits = _C._fp8_fp4_paged_sparse_mqa_logits(
-        q, kv_cache, weights, metadata, is_first, num_max_sparse_blocks, sparse_block_kv)
-    if is_first and not dry_run:
-        metadata._paged_sparse_mqa_state = (config, False)
-    return logits
+    return _run_paged_sparse_mqa(_C._fp8_fp4_paged_sparse_mqa_logits, (q, kv_cache, weights),
+                                 q[0].shape[0], q[0].dtype, kv_cache, metadata, num_max_sparse_blocks, sparse_block_kv)
+
+
+def fp8_fp4_paged_sparse_mqa_logits_topk(q, kv_cache, weights, metadata,
+                                         num_max_sparse_blocks, sparse_block_kv, topk, sorted_index=True):
+    """Return the top-k compressed column indices for each paged sparse MQA query.
+
+    The returned int32 tensor has shape [Q, topk]. Valid columns are sorted in
+    ascending order. Equal BF16 scores at the cutoff favor the smaller column.
+    Positions beyond a row's valid length contain 2147483647. Valid scores must
+    be non-NaN, 1 <= topk <= 4096, and sorted_index must be True.
+
+    Both paged sparse logits operations share the same KV snapshot: whichever is
+    called first populates it. Prepare new metadata to use updated KV contents.
+    """
+    return _run_paged_sparse_mqa(_C._fp8_fp4_paged_sparse_mqa_logits_topk, (q, kv_cache, weights),
+                                 q[0].shape[0], q[0].dtype, kv_cache, metadata,
+                                 num_max_sparse_blocks, sparse_block_kv, topk, sorted_index)
 
 from .mega import (
     SymmBuffer,
     transform_weights_for_mega_moe,
     fp8_fp4_mega_moe,
+    m2_mega_moe,
 )
 
 # Experimental kernels

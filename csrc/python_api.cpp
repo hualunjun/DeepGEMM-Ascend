@@ -8,6 +8,8 @@
 #include "apis/gemm.hpp"
 #include "apis/epilogue_class.hpp"
 #include "apis/attention.hpp"
+#include "apis/index_prolog_mqa_logits_topk.hpp"
+#include "apis/index_qw_sparse_mqa_topk.hpp"
 #include "apis/einsum.hpp"
 #include "apis/layout.hpp"
 #include "apis/aclnn.hpp"
@@ -37,6 +39,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     deep_gemm::epilogue_class::register_apis(m);
     deep_gemm::gemm_api::register_apis(m);
     deep_gemm::attention_api::register_apis(m);
+    deep_gemm::index_prolog::register_dense_topk(m);
+    deep_gemm::qw_sparse::register_apis(m);
     deep_gemm::einsum::register_apis(m);
     deep_gemm::layout::register_apis(m);
     deep_gemm::aclnn_api::register_apis(m);

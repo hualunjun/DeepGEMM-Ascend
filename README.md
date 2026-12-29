@@ -12,6 +12,8 @@ DeepGEMM Ascend 对昇腾平台的矩阵乘加原语（MAD）提供了一个轻�
 
 DeepGEMM Ascend 代码轻量，并且在多种矩阵形状上能达到硬件极限性能。
 
+本分支的 [MegaMoE 模型接入指南（W4A4 路由专家 + W8A8 共享专家）](docs/mega-moe-w4a4-fp8-shared.md) 介绍了 DeepInfer 配置、权重重排、Decode 和 Prefill 的量化流程以及 EP8 验证方法。
+
 ## News
 
 - 2026.11.26: New release with latest features, optimizations, and fixes. Please see [#35](https://github.com/deepseek-ai/DeepGEMM-Ascend/pull/35) for more details.

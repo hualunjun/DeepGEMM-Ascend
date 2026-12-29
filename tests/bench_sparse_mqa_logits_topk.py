@@ -90,7 +90,7 @@ def run_case(q_len, kv_len, capacity, heads, block, k, fp4, opts, edge=False):
         return topk(logits())
 
     def fused():
-        return deep_gemm.fp8_fp4_sparse_mqa_logits_topk(*args, k, sorted_index=True)
+        return deep_gemm.sparse_mqa_logits_topk(*args, k, sorted_index=True)
 
     scores = logits()
     ref = topk(scores)

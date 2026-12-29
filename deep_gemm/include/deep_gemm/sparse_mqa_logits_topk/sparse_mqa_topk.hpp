@@ -1,8 +1,8 @@
 #pragma once
 
-#include <deep_gemm/ylx/simd/sparse_mqa_topk.hpp>
+#include <deep_gemm/sparse_mqa_logits_topk/simd/sparse_mqa_topk.hpp>
 #include <deep_gemm/utils/simt.hpp>
-#include <deep_gemm/ylx/scheduler/sparse_mqa_logits.hpp>
+#include <deep_gemm/sparse_mqa_logits_topk/scheduler/sparse_mqa_logits.hpp>
 
 namespace deep_gemm::sparse_topk {
 

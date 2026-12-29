@@ -73,7 +73,7 @@ def analyze(root):
                     op = "fused"
                 elif "indexer_prologue_qw_impl" in name:
                     op = "qw"
-                elif "sparse_mqa_logits_impl" in name:
+                elif "sparse_mqa_logits_topk" in name or "sparse_mqa_logits_impl" in name:
                     op = "sparse"
                 elif "cast" in name or "cast" in row.get("OP Type", "").lower():
                     op = "cast"

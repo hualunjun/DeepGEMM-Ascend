@@ -7,7 +7,7 @@
 #include <random>
 #include <tuple>
 
-#include <deep_gemm/ylx/layout/sparse_mqa_topk.hpp>
+#include <deep_gemm/sparse_mqa_logits_topk/layout/sparse_mqa_topk.hpp>
 
 using namespace deep_gemm::sparse_topk;
 

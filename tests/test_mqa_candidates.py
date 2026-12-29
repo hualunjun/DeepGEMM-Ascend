@@ -49,6 +49,17 @@ def test_paged_candidates(page, size):
     scores = deep_gemm.fp8_fp4_paged_mqa_logits(*args)
     tokens = deep_gemm.fp8_fp4_paged_mqa_logits_topk(*args, topk=512, candidate_blocks=blocks, candidate_block_size=size)
     check_outputs(tokens, blocks, scores, lengths, size)
+    fused_blocks = torch.empty_like(blocks)
+    compact = torch.full((96,), -1, device="npu", dtype=torch.int32)
+    fused_tokens = deep_gemm.fp8_fp4_paged_mqa_logits_topk(
+        *args, topk=512, candidate_blocks=fused_blocks, candidate_block_size=size, candidate_lens=compact)
+    torch.testing.assert_close(fused_tokens.cpu(), tokens.cpu())
+    torch.testing.assert_close(fused_blocks.cpu(), blocks.cpu())
+    ids = blocks.cpu()
+    counts = (lengths.cpu().reshape(-1, 1) - ids * size).clamp(0, size)
+    expected = counts.masked_fill(ids < 0, 0).sum(1, dtype=torch.int32)
+    torch.testing.assert_close(compact.cpu(), expected)
+
 
 
 def test_invalid_candidate_output():

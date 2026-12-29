@@ -111,10 +111,9 @@ __simd_vf__ inline void vf_sparse_mqa_all_indices(__ubuf__ int32_t* dst, uint32_
 
 // All valid indices fit. Recover the final nonempty compressed range for each row.
 template <uint32_t kSparseBlockKV>
-__global__ __vector__ void sparse_mqa_all_indices(
+__aicore__ inline void run_sparse_mqa_all_indices(
     __gm__ uint32_t* metadata, uint32_t num_q_tokens, uint32_t topk, uint32_t stride, __gm__ int32_t* indices
 ) {
-    asc_init();
     constexpr uint32_t blocks_per_split = kSplitKV / kSparseBlockKV;
     auto* header = reinterpret_cast<__gm__ MetadataHeader*>(metadata);
     auto* base = reinterpret_cast<__gm__ uint8_t*>(metadata);
@@ -144,6 +143,22 @@ __global__ __vector__ void sparse_mqa_all_indices(
             asc_sync_wait(PIPE_MTE3, PIPE_V, EVENT_ID0);
         }
     }
+}
+
+template <uint32_t kSparseBlockKV>
+__global__ __vector__ void sparse_mqa_all_indices(
+    __gm__ uint32_t* metadata, uint32_t num_q_tokens, uint32_t topk, uint32_t stride, __gm__ int32_t* indices
+) {
+    asc_init();
+    run_sparse_mqa_all_indices<kSparseBlockKV>(metadata, num_q_tokens, topk, stride, indices);
+}
+
+template <uint32_t kSparseBlockKV>
+__global__ __vector__ void sparse_mqa_logits_topk_all_indices(
+    __gm__ uint32_t* metadata, uint32_t num_q_tokens, uint32_t topk, uint32_t stride, __gm__ int32_t* indices
+) {
+    asc_init();
+    run_sparse_mqa_all_indices<kSparseBlockKV>(metadata, num_q_tokens, topk, stride, indices);
 }
 
 template <bool kIsFP4, uint32_t kNumHeads, uint32_t kSparseBlockKV, uint32_t kTopKRowCapacity = 0>
@@ -539,6 +554,21 @@ __global__ __mix__(1, 2) void sparse_mqa_logits_impl(
     __gm__ uint32_t* metadata, uint32_t num_kv_tokens, uint32_t num_q_tokens, uint32_t topk,
     __gm__ bfloat16_t* workspace
 ) {
+    AscendC::InitSocState();
+    run_sparse_mqa_logits<kIsFP4, kNumHeads, kSparseBlockKV, kTopKRowCapacity>(
+        q, kv, kv_sf, sf_q, weights, logits, metadata, num_kv_tokens, num_q_tokens, topk, workspace);
+}
+
+// The padded-output variant reuses the row implementation with a dedicated profiler symbol.
+template <bool kIsFP4, uint32_t kNumHeads, uint32_t kSparseBlockKV, uint32_t kTopKRowCapacity>
+__global__ __mix__(1, 2) void sparse_mqa_logits_topk_unaligned(
+    gm_ptr<uint8_t, Major::K> q, gm_ptr<uint8_t, Major::K> kv, __gm__ int16_t* kv_sf,
+    __gm__ int16_t* sf_q,
+    gm_ptr<bfloat16_t, Major::K> weights, gm_ptr<bfloat16_t, Major::K> logits,
+    __gm__ uint32_t* metadata, uint32_t num_kv_tokens, uint32_t num_q_tokens, uint32_t topk,
+    __gm__ bfloat16_t* workspace
+) {
+    static_assert(kTopKRowCapacity > 0);
     AscendC::InitSocState();
     run_sparse_mqa_logits<kIsFP4, kNumHeads, kSparseBlockKV, kTopKRowCapacity>(
         q, kv, kv_sf, sf_q, weights, logits, metadata, num_kv_tokens, num_q_tokens, topk, workspace);

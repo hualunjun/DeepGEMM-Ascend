@@ -4,9 +4,9 @@
 
 #include <deep_gemm/ascend.hpp>
 #include <deep_gemm/layout/sparse_mqa_logits.hpp>
-#include <deep_gemm/ylx/scheduler/sparse_mqa_logits.hpp>
-#include <deep_gemm/ylx/simd/sparse_mqa_logits.hpp>
-#include <deep_gemm/ylx/sparse_mqa_topk.hpp>
+#include <deep_gemm/sparse_mqa_logits_topk/scheduler/sparse_mqa_logits.hpp>
+#include <deep_gemm/sparse_mqa_logits_topk/simd/sparse_mqa_logits.hpp>
+#include <deep_gemm/sparse_mqa_logits_topk/sparse_mqa_topk.hpp>
 
 using namespace __cce_simd;
 
@@ -98,7 +98,7 @@ __aicore__ __attribute__((noinline)) void sparse_mqa_logits_gather_kv_aiv(
 
 template <bool kIsFP4, uint32_t kNumHeads, uint32_t kSparseBlockKV, uint32_t kPool = 0,
           bool kCompactOnly = false, bool kWholeRows = false, bool kFilter = true>
-__global__ __mix__(1, 2) void ylx_sparse_mqa_logits_impl(
+__global__ __mix__(1, 2) void sparse_mqa_logits_topk(
     gm_ptr<uint8_t, Major::K> q, gm_ptr<uint8_t, Major::K> kv, __gm__ int16_t* kv_sf,
     __gm__ int16_t* sf_q,
     gm_ptr<bfloat16_t, Major::K> weights, gm_ptr<bfloat16_t, Major::K> logits,

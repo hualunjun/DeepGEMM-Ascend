@@ -13,7 +13,7 @@
 <div class="table"><table><thead><tr><th>版本</th><th>修订内容</th><th>日期</th></tr></thead><tbody><tr><td>v1.0</td><td>非分页 Sparse MQA Logits 与按索引升序输出的 TopK 融合实现</td><td>2026-12-09</td></tr></tbody></table></div>
 <p>本文沿用仓库的 Ascend C 算子详细设计模板。<a href="../实现方案.md">仓库同模板方案</a></p>
 <h2 id="section-1">1. 概述</h2>
-<p><code>deep_gemm.fp8_fp4_sparse_mqa_logits_topk</code> 接受非分页、按 token 排列的 KV。它复用原 Sparse MQA 的稀疏块元数据，对每个查询返回得分最高的至多 k 个候选位置。目标是在相同输入和输出语义下，相对原 Sparse MQA Logits 串联 DeepSelect 达到 <strong>1.5×</strong> 加速。</p>
+<p><code>deep_gemm.sparse_mqa_logits_topk</code> 接受非分页、按 token 排列的 KV。它复用原 Sparse MQA 的稀疏块元数据，对每个查询返回得分最高的至多 k 个候选位置。目标是在相同输入和输出语义下，相对原 Sparse MQA Logits 串联 DeepSelect 达到 <strong>1.5×</strong> 加速。</p>
 <div class="table"><table><thead><tr><th>输入或输出</th><th>规格</th></tr></thead><tbody><tr><td>Q、KV</td><td>MXFP4 或 MXFP8，头维 128，查询头数为 4 至 32 范围内的 4 的倍数。Q、KV 各带一组 int16 比例因子。</td></tr>
 <tr><td>weights</td><td>BF16，形状 <code>[Q,H]</code>，每个查询头对应一个权重。</td></tr>
 <tr><td>metadata</td><td>用相同配置调用 <code>get_sparse_mqa_logits_metadata</code> 得到，可重复用于相同稀疏映射的计算。</td></tr>
@@ -21,17 +21,17 @@
 <tr><td>输出</td><td>int32 张量 <code>[Q,k]</code>，有效索引按升序排列，短行尾部填充 <code>2147483647</code>。当前入口使用 <code>sorted_index=True</code>。</td></tr></tbody></table></div>
 <p>每个候选的数学得分为各头权重乘以 <code>max(0, dequant(Q) · dequant(KV))</code> 后求和。选择时比较原稀疏内核的 BF16 得分。有效得分须满足非 NaN 条件。</p>
 <h2 id="section-2">2. 架构设计</h2>
-<p>Host 校验输入、选择 JIT 模板并分配索引输出。需要筛选时，设备复用稀疏 QK 计算与按头归约，在同一次 kernel launch 中完成 TopK。调用方可以在多个执行步骤间复用元数据，前提是稀疏块表、查询区间、KV 长度和准备配置均匹配。<a href="../../csrc/apis/attention.hpp">Host 入口</a> · <a href="../../csrc/jit_kernels/sparse_mqa_logits.hpp">JIT 启动</a> · <a href="../../deep_gemm/include/deep_gemm/sparse_mqa_logits.hpp">设备内核</a></p>
+<p>Host 校验输入、选择 JIT 模板并分配索引输出。需要筛选时，设备复用稀疏 QK 计算与按头归约，在同一次 kernel launch 中完成 TopK。调用方可以在多个执行步骤间复用元数据，前提是稀疏块表、查询区间、KV 长度和准备配置均匹配。<a href="../../csrc/apis/attention.hpp">Host 入口</a> · <a href="../../csrc/jit_kernels/sparse_mqa_logits.hpp">JIT 启动</a> · <a href="../../deep_gemm/include/deep_gemm/sparse_mqa_logits_topk/kernel.hpp">融合主核</a> · <a href="../../deep_gemm/include/deep_gemm/sparse_mqa_logits.hpp">其他分支</a></p>
 <pre><code>metadata = deep_gemm.get_sparse_mqa_logits_metadata(
     starts, ends, kv_data.size(0), block_ids, q_data.dtype, block_kv)
-indices = deep_gemm.fp8_fp4_sparse_mqa_logits_topk(
+indices = deep_gemm.sparse_mqa_logits_topk(
     (q_data, q_scales), (kv_data, kv_scales), weights, metadata,
     block_ids.size(1), block_kv, k, sorted_index=True)</code></pre>
 <h2 id="section-3">3. 实现方案</h2>
 <p>稀疏元数据记录每个查询块所需的物理块，以及各 KV 分片在每行压缩输出中的位置和有效长度。设稀疏块长为 B，单行的物理区间为 <code>[ks, ke)</code>，选中块号为 b。该块的第 t 个 token 对应物理位置 <code>b × B + (ks mod B) + t</code>，末块按有效上界裁剪。有效 token 按选中块顺序连续编号，第一列为 0。<a href="../../deep_gemm/include/deep_gemm/sparse_mqa_logits_metadata.hpp">元数据生成</a></p>
 <p>对于有效长度 L 大于 k 的行，选择得分最高的 k 个压缩列。同分跨越截断点时，融合实现优先选较小列号，再按列号升序输出。当 L 小于或等于 k 时，直接结果是 <code>0 … L−1</code>，剩余位置填充 int32 最大值。下游需要物理 KV 位置时，可据原始选块表还原有效索引。</p>
 <p>若物理 KV 长度和压缩容量的较小值不超过 k，Host 选择 AIV 专核。每行从元数据的最后一个非空分片恢复有效长度，直接写连续索引和填充值。Q=128 的 1K、2K 两组命中这条路径。</p>
-<p>其余场景由非分页 SparseMQALogits 的 Cube 与 Vector 混合内核完成。每个核持有完整的四查询块，在 BF16 按头归约后做 TopK。压缩宽度不超过 1024 或 4096 时，得分的排序键在片上保留。MXFP4、H=32、块长 8、k=512 时，这条路径扩展到 8192 个候选。更宽的行使用每个活跃核独占的四行 BF16 临时空间，核内完成筛选，调用方只接收索引。一次调用只发射一个设备任务。</p>
+<p>独立调用 <code>sparse_mqa_logits_topk</code> 时，候选全部入选的 AIV 专核名为 <code>sparse_mqa_logits_topk_all_indices</code>。其余场景中，k 为 8 的倍数时使用 <code>sparse_mqa_logits_topk</code>，按形状选择整行片上处理或跨核分片。k 未对齐时使用 <code>sparse_mqa_logits_topk_unaligned</code>，保留原有的输出行间距。每次调用只发射一个设备任务。普通打分接口 <code>fp8_fp4_sparse_mqa_logits</code> 的内核名仍为 <code>sparse_mqa_logits_impl</code>。旧融合接口 <code>fp8_fp4_sparse_mqa_logits_topk</code> 保留为兼容别名。</p>
 <p>宽行方案对比覆盖了滚动保留 512 个候选、将整行排序键放入 UB、FP4 数据从 GM 直接转入 L1，以及合并 DATA 和比例因子的块索引读取。以物理 KV=64K、128K、256K 为例，图回放中强制整行驻留 UB 的耗时依次是 52.10、96.42、95.18 μs，按核暂存的首版依次是 48.71、89.38、89.35 μs。最终在这三组采用按核暂存。KV=32K 时，8192 个候选驻留 UB 将图回放耗时从 28.23 降至 26.49 μs。</p>
 <p>另在 KV=256K 做了 15 轮 Level1 流水利用率采集。原 SparseMQALogits 的 <code>aic_fixpipe_ratio</code> 中位数为 0.975，融合宽行路径为 0.842，后者的 <code>aiv_mte2_ratio</code> 为 0.654。流水可以重叠，这些比例不能直接相加。大 KV 若需进一步逼近 1.5×，值得验证按查询成员掩码重排稀疏块能否减少无效的矩阵乘和 FIX 得分搬运，以及这项收益能否覆盖元数据重排成本。</p>
 <h2 id="section-4">4. 性能优化</h2>
@@ -65,7 +65,7 @@ indices = deep_gemm.fp8_fp4_sparse_mqa_logits_topk(
 <h2 id="section-6">6. 交付件清单</h2>
 <p>6 号卡额外通过了 FP4、FP8 的短行和不对齐区间校验（k=17、513），以及物理 KV=32769、k=512 的混合行长用例。通用宽行路径另验证了 Q=257、FP8、块长 16、65520 个候选和 k=4096，覆盖同一核复用临时空间的情况。</p>
 <div class="table"><table><thead><tr><th>交付件</th><th>用途</th></tr></thead><tbody><tr><td><a href="../../deep_gemm/__init__.py">Python 入口</a> · <a href="../../csrc/apis/attention.hpp">Host 绑定</a></td><td>提供非分页融合算子的调用接口。</td></tr>
-<tr><td><a href="../../csrc/jit_kernels/sparse_mqa_logits.hpp">JIT 启动</a> · <a href="../../deep_gemm/include/deep_gemm/sparse_mqa_logits.hpp">设备内核</a></td><td>实现单次发射的稀疏打分与 TopK。</td></tr>
+<tr><td><a href="../../csrc/jit_kernels/sparse_mqa_logits.hpp">JIT 启动</a> · <a href="../../deep_gemm/include/deep_gemm/sparse_mqa_logits_topk/kernel.hpp">融合主核</a> · <a href="../../deep_gemm/include/deep_gemm/sparse_mqa_logits.hpp">其他分支</a></td><td>实现单次发射的稀疏打分与 TopK。</td></tr>
 <tr><td><a href="../../tests/bench_sparse_mqa_logits_topk.py">配对基准</a></td><td>用一致的输入执行正确性校验、eager 和图回放测量。</td></tr>
 <tr><td><a href="../../tests/profile_sparse_mqa_logits_topk.py">设备任务分析</a></td><td>采集新 trace 或离线解析已有 <code>kernel_details.csv</code>，逐形状导出原始耗时与中位数。</td></tr></tbody></table></div>
 <p>在已安装本仓扩展及 DeepSelect 的环境中从仓库根目录执行。下例假设容器仅暴露物理卡 6，进程内使用默认逻辑设备 0。各条命令写入独立 CSV 文件。</p>

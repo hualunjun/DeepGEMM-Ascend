@@ -43,7 +43,7 @@ def collect(opts):
     def launch(kv, path):
         args, lengths = inputs[kv]
         if path == 'fused':
-            return deep_gemm.fp8_fp4_sparse_mqa_logits_topk(*args, TOPK, sorted_index=True)
+            return deep_gemm.sparse_mqa_logits_topk(*args, TOPK, sorted_index=True)
         logits = deep_gemm.fp8_fp4_sparse_mqa_logits(*args)
         return deep_select.topk(logits, TOPK, end=lengths, sorted_index=True,
                                 indices_type=torch.int32, return_value=False)[1]
@@ -95,10 +95,14 @@ def analyze(path, opts):
         for expected_kind in (('sparse', 'select') if path_name == 'chain' else ('fused',)):
             start, duration, name = tasks[idx]
             lower_name = name.lower()
-            if 'sparse_mqa_all_indices' in lower_name:
+            # Classify the fused symbol before the generic DeepSelect TopK match.
+            if 'paged_sparse_mqa' in lower_name:
+                raise ValueError(f'unexpected paged task {idx + 1}: {name!r}')
+            if 'sparse_mqa_logits_topk' in lower_name or 'sparse_mqa_all_indices' in lower_name:
                 kind = 'fused'
             elif 'sparse_mqa_logits_impl' in lower_name:
-                kind = 'sparse' if 'ELj0EE' in name else 'fused'
+                # Historical padded TopK kernels shared the logits entry with a nonzero capacity.
+                kind = 'sparse' if 'ELj0EE' in name or name == 'sparse_mqa_logits_impl' else 'fused'
             elif 'select' in lower_name or 'topk' in lower_name:
                 kind = 'select'
             else:

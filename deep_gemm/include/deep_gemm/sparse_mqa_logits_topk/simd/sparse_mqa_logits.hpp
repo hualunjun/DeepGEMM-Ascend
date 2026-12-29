@@ -2,7 +2,7 @@
 
 #include <deep_gemm/ascend.hpp>
 #include <deep_gemm/layout/sparse_mqa_logits.hpp>
-#include <deep_gemm/ylx/simd/sparse_mqa_topk.hpp>
+#include <deep_gemm/sparse_mqa_logits_topk/simd/sparse_mqa_topk.hpp>
 
 namespace deep_gemm {
 

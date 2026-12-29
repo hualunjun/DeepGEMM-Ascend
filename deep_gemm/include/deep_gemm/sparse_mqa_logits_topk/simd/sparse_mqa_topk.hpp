@@ -1,7 +1,7 @@
 #pragma once
 
 #include <deep_gemm/ascend.hpp>
-#include <deep_gemm/ylx/layout/sparse_mqa_topk.hpp>
+#include <deep_gemm/sparse_mqa_logits_topk/layout/sparse_mqa_topk.hpp>
 
 namespace deep_gemm::sparse_topk {
 using namespace __cce_simd;

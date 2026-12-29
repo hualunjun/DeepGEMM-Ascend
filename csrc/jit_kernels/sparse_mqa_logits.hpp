@@ -4,7 +4,7 @@
 #include <limits>
 
 #include <deep_gemm/layout/sparse_mqa_logits.hpp>
-#include <deep_gemm/ylx/layout/sparse_mqa_topk.hpp>
+#include <deep_gemm/sparse_mqa_logits_topk/layout/sparse_mqa_topk.hpp>
 
 #include "../jit/jit.hpp"
 #include "../utils/math.hpp"
@@ -69,16 +69,18 @@ static void __instantiate() {{
                 num_q_tokens, num_kv_tokens, layout.header, metadata);
 }
 
+template <bool kStandalone>
 static void launch_sparse_mqa_all_indices(uint32_t num_q_tokens, uint32_t sparse_block_kv,
                                           uint32_t topk, uint32_t stride, void* metadata, void* indices) {
+    // The projection path also uses this fast path. Preserve its original trace name.
+    constexpr auto name = kStandalone ? "sparse_mqa_logits_topk_all_indices" : "sparse_mqa_all_indices";
     const auto code = std::format(R"(
 #include <deep_gemm/sparse_mqa_logits.hpp>
 using namespace deep_gemm;
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&sparse_mqa_all_indices<{}>);
+    auto p = reinterpret_cast<void*>(&{}<{}>);
 }}
-)", sparse_block_kv);
-    constexpr char name[] = "sparse_mqa_all_indices";
+)", name, sparse_block_kv);
     if (runtime->get_dry_run()) {
         jit->compile_without_load(name, code);
         return;
@@ -96,15 +98,16 @@ static void launch_sparse_mqa_logits(
     uint32_t row_capacity, uint32_t topk, void* workspace
 ) {
     DJ_HOST_ASSERT(num_ai_cores > 0);
+    const auto name = topk ? "sparse_mqa_logits_topk_unaligned" : "sparse_mqa_logits";
+    const auto entry = topk ? name : "sparse_mqa_logits_impl";
     const auto code = std::format(R"(
 #include <deep_gemm/sparse_mqa_logits.hpp>
 using namespace deep_gemm;
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&sparse_mqa_logits_impl<{}, {}, {}, {}>);
+    auto p = reinterpret_cast<void*>(&{}<{}, {}, {}, {}>);
 }}
 )",
-        is_fp4 ? "true" : "false", num_heads, sparse_block_kv, row_capacity);
-    const auto name = topk ? "sparse_mqa_logits_topk" : "sparse_mqa_logits";
+        entry, is_fp4 ? "true" : "false", num_heads, sparse_block_kv, row_capacity);
     if (runtime->get_dry_run()) {
         jit->compile_without_load(name, code);
         return;
@@ -131,15 +134,15 @@ static void launch_streaming_sparse_mqa_topk(
     const uint32_t num_ai_cores = std::min<uint32_t>(runtime->get_num_sms(), tasks);
     DJ_HOST_ASSERT(num_ai_cores > 0);
     const auto code = std::format(R"(
-#include <deep_gemm/ylx/sparse_mqa_logits.hpp>
+#include <deep_gemm/sparse_mqa_logits_topk/kernel.hpp>
 using namespace deep_gemm;
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&ylx_sparse_mqa_logits_impl<{}, {}, {}, {}, {}, {}>);
+    auto p = reinterpret_cast<void*>(&sparse_mqa_logits_topk<{}, {}, {}, {}, {}, {}>);
 }}
 )",
         is_fp4 ? "true" : "false", num_heads, sparse_block_kv, !ub_rows ? sparse_topk::pool_capacity(topk) : 0,
         "true", ub_rows ? "true" : "false");
-    const auto name = "ylx_sparse_mqa_logits_topk";
+    const auto name = "sparse_mqa_logits_topk";
     if (runtime->get_dry_run()) {
         jit->compile_without_load(name, code);
         return;

@@ -1,0 +1,2 @@
+db498be3694157579a4c264a00cfd3aeaf5521e1	refs/heads/perf/deepseek-w4a4-safe-prefill
+a9e010e7486bbfd0d20b7fe4c182b5d7dfa75464	refs/heads/perf/w4a4-fp8-shared

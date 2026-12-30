@@ -546,7 +546,7 @@ prepared by get_sparse_mqa_logits_metadata with the matching configuration.
 )doc",
           py::arg("q"), py::arg("kv"), py::arg("weights"), py::arg("metadata"), py::arg("num_max_sparse_blocks"),
           py::arg("sparse_block_kv"), py::arg("topk"), py::arg("sorted_index") = true);
-    register_mqa_logits(m);
+    mqa_logits_api::register_mqa_logits(m);
     register_mqa_logits_topk(m);
     m.def("get_paged_mqa_logits_metadata", get_paged_mqa_logits_metadata,
           py::arg("context_lens"), py::arg("num_heads"), py::arg("indices"));

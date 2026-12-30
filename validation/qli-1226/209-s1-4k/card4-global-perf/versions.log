@@ -1,5 +1,0 @@
-2.13.0+cpu 2.13.0 /job/lab/deep_gemm/__init__.py /usr/local/python3.12.13/lib/python3.12/site-packages/deep_select/__init__.py 1
-Failed to obtain the console log level. The possible causes are as follows:
- 1. Different containers share the same device;
- 2. Failed to open the character device when interacting with the OS kernel;
- 3. Failed to obtain the number of devices.

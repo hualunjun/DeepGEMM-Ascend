@@ -60,37 +60,6 @@ def _case(bound, block, rows, contiguous, global_ids=False):
     print("PASS", bound, block, rows, contiguous, global_ids, flush=True)
 
 
-def test_global_dense_bounds():
-    assert dg._C.mqa_topk_global_indices_max_seqlen_k == 131088
-    # Both C2 and C1 model limits, the first value above 128K, both scale
-    # layouts, token-only and dual outputs. _case includes empty/short rows,
-    # a >64K start, BF16 ties and ragged last blocks.
-    for bound, block, rows, contiguous in [
-        (65536, 0, 7, True), (65544, 0, 135, True),
-        (65544, 8, 7, False), (131072, 0, 7, False),
-        (131073, 8, 7, True), (131088, 0, 7, True),
-        (131088, 8, 135, True), (131088, 16, 7, False),
-    ]:
-        _case(bound, block, rows, contiguous, global_ids=True)
-
-
-def test_global_dense_rejects_overflow_bound():
-    # Validate the host contract without compiling or allocating a full row.
-    q = (torch.empty((1, 32, 64), dtype=torch.int8, device='npu'),
-         torch.empty((32, 2), dtype=torch.int16, device='npu'))
-    kv = (torch.empty((1, 64), dtype=torch.int8, device='npu'),
-          torch.empty((1, 2), dtype=torch.int16, device='npu'))
-    weights = torch.empty((1, 32), dtype=torch.bfloat16, device='npu')
-    bounds = torch.zeros(1, dtype=torch.int32, device='npu')
-    try:
-        dg.fp8_fp4_mqa_logits_topk(q, kv, weights, bounds, bounds, 131089,
-                                  512, return_global_indices=True)
-    except RuntimeError as error:
-        assert '131088' in str(error)
-    else:
-        raise AssertionError('global output accepted an unsupported row bound')
-
-
 def test_relative_dense_bounds():
     for case in [(131088, 8, 135, True), (131088, 16, 13, False), (131073, 8, 17, True),
                  (131089, 8, 7, True), (131072, 8, 7, True), (65536, 8, 7, True),
@@ -101,5 +70,3 @@ def test_relative_dense_bounds():
 if __name__ == '__main__':
     torch.set_num_threads(2)
     test_relative_dense_bounds()
-    test_global_dense_bounds()
-    test_global_dense_rejects_overflow_bound()

@@ -4,7 +4,7 @@
 #include <deep_gemm/mqa_candidates.hpp>
 #include <deep_gemm/online_select.hpp>
 #include <deep_gemm/scheduler/mqa_logits_topk.hpp>
-#include <deep_gemm/scheduler/paged_mqa_logits.hpp>
+#include <deep_gemm/scheduler/paged_mqa_logits_topk.hpp>
 
 namespace deep_gemm::mqa_fused {
 using namespace __cce_simd;

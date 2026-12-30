@@ -12,7 +12,13 @@
 #include "../utils/dtype.hpp"
 #include "../utils/math.hpp"
 
-namespace deep_gemm::attention_api {
+namespace deep_gemm::mqa_logits_api {
+
+static uint32_t get_logits_stride(uint32_t num_logits) {
+    constexpr uint32_t kStrideAlignBytes = 512;
+    const uint32_t align_elems = kStrideAlignBytes / c10::elementSize(torch::kBFloat16);
+    return ceil_div(num_logits, align_elems) * align_elems;
+}
 
 static torch::Tensor fp8_fp4_mqa_logits(
     const std::pair<torch::Tensor, std::optional<torch::Tensor>>& q,
@@ -36,15 +42,14 @@ static torch::Tensor fp8_fp4_mqa_logits(
 
     const auto num_q_tokens = static_cast<uint32_t>(q_data.size(0));
     const auto num_heads = static_cast<uint32_t>(q_data.size(1));
+    const uint32_t head_dim = q_data.scalar_type() == kPackedFP4 ? static_cast<uint32_t>(q_data.size(2)) * 2u : static_cast<uint32_t>(q_data.size(2));
     const auto num_kv_tokens = static_cast<uint32_t>(kv_data.size(0));
     const bool is_fp4 = q_data.scalar_type() == kPackedFP4;
-    const auto head_dim_storage = static_cast<uint32_t>(q_data.size(2));
-    const uint32_t head_dim = is_fp4 ? head_dim_storage * 2u : head_dim_storage;
+    const uint32_t head_dim_storage = is_fp4 ? head_dim / 2u : head_dim;
     DJ_HOST_ASSERT(num_heads >= 4 and num_heads <= 64 and num_heads % 4 == 0);
     DJ_HOST_ASSERT(head_dim == 64 or head_dim == 128,
                    "Initial Ascend MQA logits kernel supports head_dim=64/128 only");
     DJ_HOST_ASSERT(max_seqlen_k > 0);
-    const c10::OptionalDeviceGuard device_guard(runtime->get_dry_run() ? std::nullopt : std::make_optional(q_data.device()));
     const MQALogitsDesc desc = {
         .is_fp4 = is_fp4,
         .num_q_tokens = num_q_tokens,
@@ -69,6 +74,7 @@ static torch::Tensor fp8_fp4_mqa_logits(
                    (q_data.scalar_type() == kPackedFP4 and kv_data.scalar_type() == kPackedFP4));
     DJ_HOST_ASSERT(sf_q.has_value(), "MQA logits requires Q scale factors");
 
+    // TODO (important): refactor SF
     auto sf_q_view = sf_q.value();
     if (sf_q_view.dim() == 3) {
         DJ_HOST_ASSERT(sf_q_view.size(0) == num_q_tokens and sf_q_view.size(1) == num_heads);
@@ -80,17 +86,13 @@ static torch::Tensor fp8_fp4_mqa_logits(
     DJ_HOST_ASSERT(sf_kv.dim() == 2 and sf_kv.size(0) == num_kv_tokens and sf_kv.size(1) == head_dim / 64);
     auto sf_q_packed = sf_q_view;
     auto sf_kv_packed = sf_kv;
-    if (sf_q_packed.stride(0) != 1 || sf_q_packed.stride(1) != static_cast<int64_t>(num_q_tokens) * num_heads)
+    if (sf_q_packed.stride(0) != 1 or sf_q_packed.stride(1) != static_cast<int64_t>(num_q_tokens) * num_heads)
         sf_q_packed = sf_q_packed.t().contiguous().t();
-    if (sf_kv_packed.stride(0) != 1 || sf_kv_packed.stride(1) != static_cast<int64_t>(num_kv_tokens))
+    if (sf_kv_packed.stride(0) != 1 or sf_kv_packed.stride(1) != static_cast<int64_t>(num_kv_tokens))
         sf_kv_packed = sf_kv_packed.t().contiguous().t();
 
-    constexpr uint32_t align_elems = 512u / sizeof(c10::BFloat16);
-    const auto logits_stride = align(max_seqlen_k, align_elems);
-    auto logits = torch::empty_strided({num_q_tokens, max_seqlen_k}, {logits_stride, 1},
-                                        q_data.options().dtype(torch::kBFloat16));
-    if (num_q_tokens == 0)
-        return logits;
+    const uint32_t logits_stride = get_logits_stride(max_seqlen_k);
+    auto logits = torch::empty_strided({num_q_tokens, max_seqlen_k}, {logits_stride, 1}, q_data.options().dtype(torch::kBFloat16));
 
     deep_gemm::launch_mqa_logits(desc, config, static_cast<uint32_t>(weights.stride(0)), logits_stride,
                                  q_data.data_ptr(), kv_data.data_ptr(), sf_q_packed.data_ptr(), sf_kv_packed.data_ptr(),
@@ -107,4 +109,4 @@ static void register_mqa_logits(pybind11::module_& m) {
           py::arg("max_seqlen_k"));
 }
 
-} // namespace deep_gemm::attention_api
+} // namespace deep_gemm::mqa_logits_api

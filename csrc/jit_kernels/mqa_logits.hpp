@@ -55,28 +55,21 @@ static void __instantiate() {{
         config.num_q_stages,
         config.num_kv_stages,
         config.launch_options.num_blocks.value());
-    constexpr auto name = "mqa_logits";
     if (runtime->get_dry_run()) {
-        jit->compile_without_load(name, code);
+        jit->compile_without_load("mqa_logits", code);
         return;
     }
-    const auto kernel = jit->compile(name, code);
+    const auto kernel = jit->compile("mqa_logits", code);
 
-    // The stride counts storage elements, including pairs of packed FP4 values.
-    const auto launch = [&]<typename QK>(uint32_t stride) {
-        jit->launch(kernel, config.launch_options,
-                    desc.num_q_tokens, desc.num_kv_tokens,
-                    gm_ptr<QK>{stride, reinterpret_cast<uintptr_t>(q)},
-                    gm_ptr<QK>{stride, reinterpret_cast<uintptr_t>(kv)},
-                    sf_q, sf_kv,
-                    gm_ptr<c10::BFloat16>{static_cast<uint64_t>(weights_stride), reinterpret_cast<uintptr_t>(weights)},
-                    gm_ptr<c10::BFloat16>{static_cast<uint64_t>(logits_stride), reinterpret_cast<uintptr_t>(logits)},
-                    cu_seq_len_k_start, cu_seq_len_k_end);
-    };
-    if (desc.is_fp4)
-        launch.operator()<c10::Float4_e2m1fn_x2>(desc.head_dim / 2u);
-    else
-        launch.operator()<c10::Float8_e4m3fn>(desc.head_dim);
+    const uint32_t qk_stride = desc.is_fp4 ? desc.head_dim / 2u : desc.head_dim;
+    jit->launch(kernel, config.launch_options,
+                desc.num_q_tokens, desc.num_kv_tokens,
+                gm_ptr<uint8_t>{static_cast<uint64_t>(qk_stride), reinterpret_cast<uintptr_t>(q)},
+                gm_ptr<uint8_t>{static_cast<uint64_t>(qk_stride), reinterpret_cast<uintptr_t>(kv)},
+                sf_q, sf_kv,
+                gm_ptr<uint8_t>{static_cast<uint64_t>(weights_stride), reinterpret_cast<uintptr_t>(weights)},
+                gm_ptr<uint8_t>{static_cast<uint64_t>(logits_stride), reinterpret_cast<uintptr_t>(logits)},
+                cu_seq_len_k_start, cu_seq_len_k_end);
 }
 
 } // namespace deep_gemm

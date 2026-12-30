@@ -7,9 +7,6 @@
 namespace deep_gemm {
 using namespace __cce_simd;
 
-template <bool kIsFP4>
-using mqa_qk_t = std::conditional_t<kIsFP4, float4_e2m1x2_t, float8_e4m3_t>;
-
 // Pack SF into 16-token L0B_MX fragments.
 __simd_vf__ inline void vf_mqa_logits_pack_scales(__ubuf__ int16_t* scales, uint32_t num_elems) {
     vector_bool mask = asc_create_mask_b16(PAT_ALL);
@@ -178,8 +175,8 @@ template <
     typename MakeScheduler
 >
 __aicore__ inline void mqa_logits_core_impl(
-    gm_ptr<mqa_qk_t<kIsFP4>, Major::K> q_t,
-    gm_ptr<mqa_qk_t<kIsFP4>, Major::K> kv_t,
+    gm_ptr<uint8_t, Major::K> q,
+    gm_ptr<uint8_t, Major::K> kv,
     __gm__ int16_t* sf_q,
     __gm__ int16_t* sf_kv,
     gm_ptr<bfloat16_t, Major::K> weights,
@@ -192,7 +189,7 @@ __aicore__ inline void mqa_logits_core_impl(
     static_assert(kNumHeads >= 4 and kNumHeads <= 64 and kNumHeads % 4 == 0,
                   "Number of heads must be a multiple of 4 in [4, 64]");
     static_assert(kHeadDim == 64 or kHeadDim == 128, "Unsupported head dimension");
-    using qk_dtype_t = mqa_qk_t<kIsFP4>;
+    using qk_dtype_t = std::conditional_t<kIsFP4, float4_e2m1x2_t, float8_e4m3_t>;
 
     constexpr uint32_t kNumVecElems = asc_get_vf_len() / sizeof(bfloat16_t);
     constexpr uint32_t MAD_M_PADDED = aligned(MAD_M, FRAC_MN);
@@ -261,6 +258,8 @@ __aicore__ inline void mqa_logits_core_impl(
 
     auto scheduler = make_scheduler(block_idx);
     const gm_ptr<int16_t, Major::MN> sf_q_t(scheduler.get_q_sf_stride(), reinterpret_cast<uintptr_t>(sf_q));
+    const gm_ptr<qk_dtype_t, Major::K> q_t(q.stride_outer, q.addr, q.stride_batch);
+    const gm_ptr<qk_dtype_t, Major::K> kv_t(kv.stride_outer, kv.addr, kv.stride_batch);
     uint32_t q_block_idx, kv_token_base, num_kv_splits;
     if ASCEND_IS_AIC {
         asc_set_mmad_direction_n();
@@ -779,7 +778,7 @@ template <
 >
 __global__ __mix__(1, 2) void mqa_logits_impl(
     uint32_t num_q_tokens, uint32_t num_kv_tokens,
-    gm_ptr<mqa_qk_t<kIsFP4>, Major::K> q, gm_ptr<mqa_qk_t<kIsFP4>, Major::K> kv,
+    gm_ptr<uint8_t, Major::K> q, gm_ptr<uint8_t, Major::K> kv,
     __gm__ int16_t* sf_q, __gm__ int16_t* sf_kv,
     gm_ptr<bfloat16_t, Major::K> weights,
     gm_ptr<bfloat16_t, Major::K> logits,
@@ -833,8 +832,7 @@ __global__ __mix__(1, 2) void paged_mqa_logits_impl(
     mqa_logits_core_impl<kIsFP4, kNumHeads, kHeadDim, SPLIT_KV, kMadM, kNumCDStages,
                          kNumQStages, kNumKVStages,
                          kPageSize, kUseAscendKVLayout, decltype(make_scheduler)>(
-        {q.stride_outer, q.addr, q.stride_batch}, {kv.stride_outer, kv.addr, kv.stride_batch},
-        sf_q, sf_kv, weights, logits, make_scheduler);
+        q, kv, sf_q, sf_kv, weights, logits, make_scheduler);
 }
 
 } // namespace deep_gemm

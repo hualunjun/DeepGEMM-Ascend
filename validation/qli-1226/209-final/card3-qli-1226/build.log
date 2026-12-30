@@ -1,6 +1,0 @@
-In file included from third-party/deep-jit/include/deep_jit/runtime/runtime.hpp:12,
-                 from third-party/deep-jit/include/deep_jit/python_api.hpp:7,
-                 from /job/index_binding.cpp:3:
-third-party/deep-jit/include/deep_jit/utils/gil.hpp:13:7: warning: 'deep_jit::GilScopedRelease' declared with greater visibility than the type of its field 'deep_jit::GilScopedRelease::release' [-Wattributes]
-   13 | class GilScopedRelease {
-      |       ^~~~~~~~~~~~~~~~

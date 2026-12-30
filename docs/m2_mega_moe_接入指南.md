@@ -27,6 +27,16 @@ y = dg.m2_mega_moe(x, ids, gates, down, up_nt, *rw, *sw, buf,
 
 `fused_input_prepare=True` 让 DeepGEMM 将降维结果直接写入分发缓冲区，默认的 `False` 使用 `torch.mm`。共享专家读取原始输入。两个专家分支的 Linear1 和 Linear2 均用 BF16 乘法输入，沿 K 维使用 FP32 累加，结果写成 BF16。激活以 FP32 计算，转 BF16 后送入 Linear2。
 
+可在 `m2_mega_moe` 调用中用 `bf16_situglu` 选择路由和共享专家的 SiTUGLU 实现。各 rank 选择相同版本，可复用已重排的权重和同一个 `SymmBuffer`。首次调用各版本时会分别 JIT 编译。
+
+| 参数值 | 实现 |
+| --- | --- |
+| `"baseline"`（默认） | 原版，FP32 除法后做余数修正 |
+| `"direct"`（A） | 仍使用 FP32 除法，省略余数修正，舍入可能变化 |
+| `"lookup"`（B） | 在 UB 中按 BF16 编码预计算 gate 和 up 的 FP32 因子，保留除法修正，乘完两个因子才转 BF16 |
+
+A、B 仅适用于 BF16 权重和 SiTUGLU。`situglu_betas` 中任一值不为 10 时自动回退到原版。SwiGLU 和量化路径请省略该参数。
+
 路由专家将未加权的 BF16 输出发回源卡。源卡按原始槽位跳过 ID 为 `-1` 的路由，用 FP32 逐项乘以 `gates[:, :12]` 并累加。归并完成后转 BF16，再做升维。将 BF16 升维输出与共享专家输出按下式合并。
 
 ```python
@@ -38,6 +48,10 @@ y = (routed_up.float() + gates[:, 12:13].float() * shared.float()).bfloat16()
 ```bash
 torchrun --standalone --nproc-per-node=8 tests/test_m2_bf16_ep8.py --check-rounding
 torchrun --standalone --nproc-per-node=8 tests/test_m2_bf16_ep8.py --cann --direct-down --cases 17 129 257 512 1024 4096
+for mode in direct lookup; do
+    torchrun --standalone --nproc-per-node=8 tests/test_m2_bf16_ep8.py --cann --direct-down --check-rounding \
+        --bf16-situglu "$mode" --output-dir "m2-bf16-$mode" --cases 17 129 257 512 uneven
+done
 ```
 
 ## 1. 怎么开关低延迟模板

@@ -1400,7 +1400,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
 // In split mode AIV0 pulls tokens, AIV1 returns results, and both process Linear1.
 template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, bool kOverlapSharedDispatch, bool kSiTUGLU,
           bool kBalanceDecodeRows, bool kPeerReturn, bool kAiv0AllRoutedL1, bool kPairDecodeRows,
-          bool kShortW4A4Decode, bool kAiv0 = false, typename rmsnorm_type>
+          bool kShortW4A4Decode, bool kAiv0 = false, uint32_t kBF16SiTUGLU = 0, typename rmsnorm_type>
 __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
                                           uint32_t num_tokens, uint32_t rank_idx,
                                           CombineReduceState<kWorkspace>& reduce,
@@ -1470,7 +1470,10 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
     // Reuse AIV1 pull space for BF16 sends while AIV0 owns dispatch.
     constexpr uint32_t kPushDepth = kWeightPull ? 16u : kNumPushStagesWithEarlyReduce;
     static_assert(ub_push_token.offset(kPushDepth) <= ub_ready_sentinel.addr, "AIV1 push UB overflow");
-    constexpr bool kSingleLookup = kWeightPull and kSiTUGLU;
+    // BF16 lookup keeps both FP32 tables live across early reductions. Cap
+    // each reduction stage at a whole number of vectors below the tables.
+    constexpr bool kBF16Lookup = kBF16SiTUGLU == 2;
+    constexpr bool kSingleLookup = (kWeightPull and kSiTUGLU) or kBF16Lookup;
     constexpr uint32_t kReduceEnd = UBSizeBytes - (kSingleLookup ? 2 * kActSize * sizeof(float) : 0);
     constexpr auto ub_reduce_inputs = make_reduce_buffer<kWorkspace, kRMSNorm, rmsnorm_type>(
         ub_push_token.offset(kPushDepth), kReduceEnd);
@@ -1505,7 +1508,7 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
     static_assert(not kAiv0 or kSplitEpilogue or kAssist);
     const bool custom_betas = kSiTUGLU and (gate_beta != 10.0f or up_beta != 10.0f);
     if (kCanLookup and not custom_betas)
-        vf_init_situglu(ub_table.ptr(), gate_beta, up_beta);
+        vf_init_situglu<kBF16Lookup>(ub_table.ptr(), gate_beta, up_beta);
     if constexpr (kAiv0) {
         notify_intra_block<PIPE_MTE3, 0, kNumEpilogueStages>(kLinear1Empty0);
     } else {
@@ -1675,8 +1678,10 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
                     gate_beta, up_beta, kCanLookup ? ub_table.ptr() : nullptr);
             };
             if constexpr (kConfig.m2_bf16) {
-                vf_swiglu_quant<false, STORE_BLOCK_M, false, kSiTUGLU, false, kSiTUGLU, false, true>(
-                    ub_input, ub_output, nullptr, nullptr, stage_valid_m, activation_clamp, gate_beta, up_beta, nullptr);
+                constexpr bool kCorrectDivision = kSiTUGLU and kBF16SiTUGLU == 0;
+                vf_swiglu_quant<false, STORE_BLOCK_M, false, kSiTUGLU, kBF16Lookup, kCorrectDivision, false, true>(
+                    ub_input, ub_output, nullptr, nullptr, stage_valid_m, activation_clamp, gate_beta, up_beta,
+                    kBF16Lookup ? ub_table.ptr() : nullptr);
             } else if (is_shared)
                 activate.template operator()<true>();
             else
@@ -2031,13 +2036,14 @@ template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
           bool kLinear1FP4 = false, bool kLinear2FP4 = false, bool kSharedW8A8 = false, bool kDirectRoutedFP4 = false,
           bool kOverlapSharedDispatch = false, bool kShortRoutedK = false, bool kRoutedW8A8 = false, bool kSiTUGLU = false, bool kM2Projected = false,
           bool kBalanceDecodeRows = false, bool kPeerReturn = false, bool kAiv0AllRoutedL1 = false, bool kPairDecodeRows = false,
-          bool kShortW4A4Decode = false, bool kM2BF16 = false>
+          bool kShortW4A4Decode = false, bool kM2BF16 = false, uint32_t kBF16SiTUGLU = 0>
 __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ int32_t* cumulative_local_expert_recv_stats,
                                             const layout::Weights weights, uint32_t num_tokens, float activation_clamp, float gate_beta, float up_beta,
                                             layout::SymBuffer sym_buffer,
                                             __gm__ rmsnorm_type* rms_weight, float rms_eps) {
     static constexpr layout::Workspace kWorkspace{
         {kNumRanks, kNumExperts, kNumSharedExperts, kNumMaxTokensPerRank, kNumTopk, kHidden, kIntermediateHidden, kLinear1FP4, kLinear2FP4, kSharedW8A8, kRoutedW8A8, kM2Projected, kM2BF16}, kNumMaxProgressBlocks};
+    static_assert(kBF16SiTUGLU == 0 or (kBF16SiTUGLU <= 2 and kM2BF16 and kSiTUGLU));
     static_assert(not kM2BF16 or (kM2Projected and kNumRanks == 8 and not kLowLatency and not kRMSNorm and
         not kLinear1FP4 and not kLinear2FP4 and not kRoutedW8A8 and not kSharedW8A8 and
         std::is_same_v<rmsnorm_type, bfloat16_t>));
@@ -2162,7 +2168,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     } else {
         // AIV1: epilogue, communication, and early reduction
         aiv_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, kOverlapSharedDispatch, kSiTUGLU, kBalanceDecodeRows,
-                              kPeerReturn, kAiv0AllRoutedL1, kPairDecodeRows, kShortW4A4Decode>(
+                              kPeerReturn, kAiv0AllRoutedL1, kPairDecodeRows, kShortW4A4Decode, false, kBF16SiTUGLU>(
             buffer, output, num_tokens, rank_idx, reduce, activation_clamp, gate_beta, up_beta, core_idx, sym_buffer, rms_weight, rms_eps);
     }
     // Handoff read retirement without waiting for the final output stores.

@@ -97,6 +97,7 @@ constexpr uint32_t kActLanes = sizeof(vector_float) / sizeof(float);
 constexpr uint32_t kActSpan = kActLimit - kActFirst + kActLanes;
 static_assert(kActSpan % kActLanes == 0);
 constexpr uint32_t kActSize = 2 * kActSpan;
+template <bool kBF16Lookup>
 __simd_vf__ inline void vf_init_situglu(__ubuf__ float* table, float gate_beta, float up_beta) {
     const auto mask = asc_create_mask_b32(PAT_ALL);
     vector_int32_t lane;
@@ -115,8 +116,11 @@ __simd_vf__ inline void vf_init_situglu(__ubuf__ float* table, float gate_beta, 
         x = reinterpret_cast<vector_float&>(index);
         y = x;
         asc_exp_sub(sigmoid, zero, x, mask);
-        scaled_tanh(x, gate_beta, mask);
-        scaled_tanh(y, up_beta, mask);
+        scaled_tanh<kBF16Lookup>(x, gate_beta, mask);
+        if constexpr (kBF16Lookup)
+            y = x;  // Both betas are 10. Reuse the corrected FP32 factor.
+        else
+            scaled_tanh(y, up_beta, mask);
         asc_add_scalar(sigmoid, sigmoid, 1.0f, mask);
         asc_div(sigmoid, one, sigmoid, mask);
         asc_mul(x, x, sigmoid, mask);
@@ -127,7 +131,7 @@ __simd_vf__ inline void vf_init_situglu(__ubuf__ float* table, float gate_beta, 
 }
 
 // Compute both sets of 64 gather indices together in the original BF16 encoding.
-template <bool kGate>
+template <bool kGate, bool kBF16Lookup>
 __simd_callee__ inline void lookup_situglu_pair(vector_bfloat16_t bits, vector_float& a, vector_float& b,
                                                 __ubuf__ float* table) {
     const auto mask = asc_create_mask_b16(PAT_ALL);
@@ -163,6 +167,15 @@ __simd_callee__ inline void lookup_situglu_pair(vector_bfloat16_t bits, vector_f
         vector_float ten;
         asc_duplicate_scalar(ten, 10.0f);
         asc_div(small, x[i], ten, all);
+        if constexpr (kBF16Lookup) {
+            // Below 2^-27 the polynomial rounds to its linear term. Match
+            // the baseline division correction here as well as in the table.
+            vector_float minus_ten, remainder = x[i];
+            asc_duplicate_scalar(minus_ten, -10.0f);
+            asc_mula(remainder, small, minus_ten, all);
+            asc_div(remainder, remainder, ten, all);
+            asc_add(small, small, remainder, all);
+        }
         asc_mul_scalar(small, small, 10.0f, all);
         if constexpr (kGate)
             asc_mul_scalar(small, small, 0.5f, all);
@@ -232,8 +245,8 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
             asc_loadalign_postupdate(gate_bf16, gate_ptr, layout::BLOCK_N);
             asc_loadalign_postupdate(up_bf16, up_ptr, layout::BLOCK_N);
             if constexpr (kLookup) {
-                lookup_situglu_pair<true>(gate_bf16, gate[pair_idx], gate[pair_idx + 1], table);
-                lookup_situglu_pair<false>(up_bf16, up[pair_idx], up[pair_idx + 1], table);
+                lookup_situglu_pair<true, kOutputBF16>(gate_bf16, gate[pair_idx], gate[pair_idx + 1], table);
+                lookup_situglu_pair<false, kOutputBF16>(up_bf16, up[pair_idx], up[pair_idx + 1], table);
             } else {
                 asc_intlv(reinterpret_cast<vector_bfloat16_t&>(gate[pair_idx]),
                           reinterpret_cast<vector_bfloat16_t&>(gate[pair_idx + 1]), zero_bf16, gate_bf16);

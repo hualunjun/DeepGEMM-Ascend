@@ -95,7 +95,7 @@ def analyze(path, opts):
         for expected_kind in (('sparse', 'select') if path_name == 'chain' else ('fused',)):
             start, duration, name = tasks[idx]
             lower_name = name.lower()
-            if 'sparse_mqa_all_indices' in lower_name:
+            if 'sparse_mqa_logits_topk' in lower_name or 'sparse_mqa_all_indices' in lower_name:
                 kind = 'fused'
             elif 'sparse_mqa_logits_impl' in lower_name:
                 kind = 'sparse' if 'ELj0EE' in name else 'fused'

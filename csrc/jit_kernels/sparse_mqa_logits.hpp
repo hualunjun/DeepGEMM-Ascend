@@ -134,12 +134,12 @@ static void launch_streaming_sparse_mqa_topk(
 #include <deep_gemm/ylx/sparse_mqa_logits.hpp>
 using namespace deep_gemm;
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&ylx_sparse_mqa_logits_impl<{}, {}, {}, {}, {}, {}>);
+    auto p = reinterpret_cast<void*>(&sparse_mqa_logits_topk<{}, {}, {}, {}, {}, {}>);
 }}
 )",
         is_fp4 ? "true" : "false", num_heads, sparse_block_kv, !ub_rows ? sparse_topk::pool_capacity(topk) : 0,
         "true", ub_rows ? "true" : "false");
-    const auto name = "ylx_sparse_mqa_logits_topk";
+    const auto name = "sparse_mqa_logits_topk";
     if (runtime->get_dry_run()) {
         jit->compile_without_load(name, code);
         return;

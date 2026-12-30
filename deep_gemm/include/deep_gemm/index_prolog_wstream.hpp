@@ -45,7 +45,7 @@ __aicore__ inline void project_kwq_stream(__gm__ bfloat16_t* latent, __gm__ bflo
     const auto load = [&](uint32_t p, uint32_t slot) __aicore__ {
         copy_gm_to_l1(a1.offset_bytes(w_offset(slot)), input.index(row, p * window), m, window,
                       asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
-        ipqw::load_nz_weight(b1.offset_bytes(w_offset(slot)), ww, n, 0, p * window);
+        ipqw::load_weight<false, k>(b1.offset_bytes(w_offset(slot)), ww, n, 0, p * window);
     };
 
     // Rows64 exchanges one Q slot for a wider W continuation and a shorter prefix.
@@ -87,7 +87,7 @@ __aicore__ inline void project_kwq_stream(__gm__ bfloat16_t* latent, __gm__ bflo
         if (j < first_single) {
             const uint32_t pair = j / chunks, u = j % chunks;
             const uint32_t column = pair * q_n, inner = u * chunk;
-            ipqw::load_nz_weight(qb1[h], wqb, 4096, column, inner);
+            ipqw::load_weight<false, q_k>(qb1[h], wqb, 4096, column, inner);
             if (Rows == 64 ? u == 0 : (u & 1) == 0) {
                 const auto bs = pair_bs(pair, u);
                 copy_gm_to_l1_mx(bs, ws.index(column, inner / 64), q_n, bs.shape_k);
@@ -96,7 +96,7 @@ __aicore__ inline void project_kwq_stream(__gm__ bfloat16_t* latent, __gm__ bflo
             const uint32_t tail = j - first_single, u = tail % 3, column = (first_head + tail / 3) * head_n;
             const uint32_t width = u == 2 ? chunk : window;
             const l1_ptr<float8_e4m3_t> b(head_n, width, qb1.offset(h));
-            ipqw::load_nz_weight(b, wqb, 4096, column, u * window);
+            ipqw::load_weight<false, q_k>(b, wqb, 4096, column, u * window);
             if constexpr (Rows == 64) {
                 if (tail % 6 == 0)
                     copy_gm_to_l1_mx(pair_bs(column / q_n, 0), ws.index(column, 0), q_n, q_k / 64);
@@ -110,7 +110,7 @@ __aicore__ inline void project_kwq_stream(__gm__ bfloat16_t* latent, __gm__ bflo
     const auto load_tail = [&](uint32_t i) __aicore__ {
         const uint32_t col = prefix * window + i * w_chunk;
         copy_gm_to_l1(tail_a, input.index(row, col), m, w_chunk, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
-        ipqw::load_nz_weight(tail_b, ww, n, 0, col);
+        ipqw::load_weight<false, k>(tail_b, ww, n, 0, col);
         notify(l1_ready, 7);
     };
 

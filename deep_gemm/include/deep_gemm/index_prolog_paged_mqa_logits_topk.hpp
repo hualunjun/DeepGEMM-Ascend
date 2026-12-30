@@ -1,7 +1,7 @@
 #pragma once
 
 #include <deep_gemm/index_prolog_mqa.hpp>
-#include <deep_gemm/mqa_logits.hpp>
+#include <deep_gemm/mqa_logits_topk.hpp>
 
 namespace deep_gemm::index_prolog {
 
@@ -27,12 +27,12 @@ __global__ __mix__(1, 2) void paged_kernel(
         eps_hi, eps_lo, Page);
     auto* sf = reinterpret_cast<__gm__ int16_t*>(q_sf);
     if constexpr (CandidateBlock) {
-        run_mqa_candidate_topk<Cores, Page, CandidateBlock, true>(
+        mqa_fused::run_mqa_candidate_topk<Cores, Page, CandidateBlock, true>(
             t, max_len, block_topk, 32, table_stride, page_stride, q, cache, sf, nullptr,
             w, lengths, table, requests, tokens, candidates);
     } else {
         // Whole-row scheduler does not read split-KV metadata.
-        run_paged_mqa_logits<true, 32, 128, Page, 512, 32, 2, 2, 4, false, true, Mode, true>(
+        mqa_fused::run_paged_mqa_logits_topk<true, 32, 128, Page, 512, 32, 2, 2, 4, false, Mode, true>(
             t, table_stride, page_stride, {64, reinterpret_cast<uintptr_t>(q)}, sf,
             {64, reinterpret_cast<uintptr_t>(cache)}, {32, reinterpret_cast<uintptr_t>(w)},
             {stride, reinterpret_cast<uintptr_t>(tokens)}, lengths, table, requests, nullptr, topk, max_len);

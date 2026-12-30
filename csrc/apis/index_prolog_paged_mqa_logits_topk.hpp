@@ -1,7 +1,8 @@
 #pragma once
 
 #include "index_prolog.hpp"
-#include "attention.hpp"
+#include "mqa_logits_topk.hpp"
+#include "../jit_kernels/paged_mqa_logits.hpp"
 
 namespace deep_gemm::index_prolog {
 

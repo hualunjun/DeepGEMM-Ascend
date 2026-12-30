@@ -1,7 +1,7 @@
 #pragma once
 
 #include "index_prolog.hpp"
-#include "attention.hpp"
+#include "mqa_logits_topk.hpp"
 
 namespace deep_gemm::index_prolog {
 
@@ -76,7 +76,7 @@ static std::pair<torch::Tensor, torch::Tensor> dense_topk(
     }
     const uint32_t stride = align(topk, 8u);
     auto tokens = torch::empty_strided({t, topk}, {stride, 1}, qr.options().dtype(torch::kInt));
-    const auto [compact, mad_m] = dense_mqa_tile(32, t, max_seqlen_k, topk, blocks);
+    const auto [compact, mad_m] = dense_mqa_topk_tile(32, t, max_seqlen_k, topk, blocks);
     const auto code = std::format(R"(
 #include <deep_gemm/index_prolog_mqa_logits_topk.hpp>
 static void __instantiate() {{

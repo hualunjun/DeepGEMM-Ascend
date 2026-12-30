@@ -33,7 +33,8 @@ static void launch_mqa_candidate_topk(
     uint32_t weight_stride, uint32_t table_stride, uint64_t page_stride,
     void* q, void* kv, void* sf_q, void* sf_kv, void* weights,
     void* ranges, void* ends_or_table, void* indices, void* tokens, void* blocks,
-    uint32_t row_bound = 0, bool row_major = false, bool global_indices = false
+    uint32_t row_bound = 0, bool row_major = false, bool global_indices = false,
+    void* candidate_lens = nullptr
 ) {
     // Packed requests share a KV allocation, but the selection buffers hold
     // only one sequence per row. Output offsets do not affect that capacity.
@@ -55,6 +56,7 @@ static void launch_mqa_candidate_topk(
 #include <deep_gemm/mqa_logits_topk.hpp>
 using namespace deep_gemm;
 static void __instantiate() {{
+    // v2: optional compact lengths output
     auto p = reinterpret_cast<void*>(&mqa_fused::mqa_candidate_topk_impl<{}, {}, {}, {}, false, {}, {}, {}>);
 }}
 )", options.num_blocks.value(), page_size, block_size, kv_capacity,
@@ -67,7 +69,7 @@ static void __instantiate() {{
     const auto kernel = jit->compile(name, code);
     jit->launch(kernel, options, rows, num_kv_tokens, block_topk,
                 weight_stride, table_stride, page_stride,
-                q, kv, sf_q, sf_kv, weights, ranges, ends_or_table, indices, tokens, blocks);
+                q, kv, sf_q, sf_kv, weights, ranges, ends_or_table, indices, tokens, blocks, candidate_lens);
 }
 
 // The dense standalone and Index_prolog kernels must select the same row capacity.

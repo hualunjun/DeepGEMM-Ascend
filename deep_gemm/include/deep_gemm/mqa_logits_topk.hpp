@@ -1312,7 +1312,8 @@ __aicore__ inline void run_mqa_candidate_topk(
     __gm__ mqa_candidate_data_t<kPageSize, kIsFP4>* q, __gm__ mqa_candidate_data_t<kPageSize, kIsFP4>* kv,
     __gm__ int16_t* sf_q, __gm__ int16_t* sf_kv,
     __gm__ bfloat16_t* weights, __gm__ uint32_t* bounds, __gm__ uint32_t* ends_or_table,
-    __gm__ uint32_t* requests, __gm__ int32_t* tokens, __gm__ int32_t* blocks
+    __gm__ uint32_t* requests, __gm__ int32_t* tokens, __gm__ int32_t* blocks,
+    __gm__ int32_t* candidate_lens = nullptr
 ) {
     static_assert(!kPageSize || kIsFP4, "Paged candidate cache stores FP4 data and scales");
     constexpr uint32_t qk_stride = kIsFP4 ? 64u : 128u;
@@ -1320,6 +1321,31 @@ __aicore__ inline void run_mqa_candidate_topk(
         // The whole-row scheduler skips requests with no valid KV.
         if ASCEND_IS_AIV {
             auto* packed = reinterpret_cast<__ubuf__ int32_t*>(0);
+            if (candidate_lens) {
+                // The final block is mandatory. All other selected blocks are full.
+                // Each vector core owns complete 32-byte lines except the last tail.
+                const uint32_t lane = 2 * block_idx + asc_get_sub_block_id();
+                for (uint32_t base = lane * 8; base < num_q; base += 16 * kNumCores) {
+                    const uint32_t n = min(8u, num_q - base);
+                    for (uint32_t j = 0; j < n; ++j) {
+                        const uint32_t len = min(bounds[base + j], kv_length);
+                        const uint32_t tail = len % kCandidateBlock;
+                        const uint32_t capacity = block_topk * kCandidateBlock;
+                        packed[j] = min(len, capacity - (tail ? kCandidateBlock - tail : 0u));
+                    }
+                    asc_sync_notify(PIPE_S, PIPE_MTE3, EVENT_ID0);
+                    asc_sync_wait(PIPE_S, PIPE_MTE3, EVENT_ID0);
+                    const uint32_t bytes = n * sizeof(int32_t);
+                    asc_copy_ub2gm_align(candidate_lens + base, packed, 1, bytes,
+                                          asc_store_l2_cache_mode::NOTALLOC_CLEAN, bytes, bytes);
+                    asc_sync_notify(PIPE_MTE3, PIPE_S, EVENT_ID0);
+                    asc_sync_wait(PIPE_MTE3, PIPE_S, EVENT_ID0);
+                    asc_sync_notify(PIPE_MTE3, PIPE_V, EVENT_ID0);
+                    asc_sync_wait(PIPE_MTE3, PIPE_V, EVENT_ID0);
+                    asc_sync_notify(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+                    asc_sync_wait(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+                }
+            }
             for (uint32_t i = 2 * block_idx + asc_get_sub_block_id(); i < num_q; i += 2 * kNumCores) {
                 if (!min(bounds[i], kv_length)) {
                     mqa_topk::finish_row(nullptr, nullptr, packed, tokens + static_cast<uint64_t>(i) * 512, 0, 512);
@@ -1367,14 +1393,14 @@ __global__ __mix__(1, 2) void mqa_candidate_topk_impl(
     __gm__ mqa_candidate_data_t<kPageSize, kIsFP4>* q, __gm__ mqa_candidate_data_t<kPageSize, kIsFP4>* kv,
     __gm__ mqa_topk_scale_t<kPageSize>* sf_q, __gm__ mqa_topk_scale_t<kPageSize>* sf_kv,
     __gm__ bfloat16_t* weights, __gm__ uint32_t* bounds, __gm__ uint32_t* ends_or_table,
-    __gm__ uint32_t* requests, __gm__ int32_t* tokens, __gm__ int32_t* blocks
+    __gm__ uint32_t* requests, __gm__ int32_t* tokens, __gm__ int32_t* blocks, __gm__ int32_t* candidate_lens
 ) {
     asc_init();
     run_mqa_candidate_topk<kNumCores, kPageSize, kCandidateBlock, kRowMajor, kRowMajor, kCandidateKV,
                            kGlobalIndices, kIsFP4, kOutputGlobal>(
         num_q, kv_length, block_topk, weight_stride, table_stride, page_stride, q, kv,
         reinterpret_cast<__gm__ int16_t*>(sf_q), reinterpret_cast<__gm__ int16_t*>(sf_kv),
-        weights, bounds, ends_or_table, requests, tokens, blocks);
+        weights, bounds, ends_or_table, requests, tokens, blocks, candidate_lens);
 }
 
 } // namespace deep_gemm::mqa_fused

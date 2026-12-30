@@ -357,7 +357,8 @@ static torch::Tensor paged_mqa_logits_forward(
     uint32_t max_context_len,
     const torch::Tensor& indices,
     bool use_ascend_kv_layout, uint32_t topk,
-    const std::optional<torch::Tensor>& candidate_blocks = std::nullopt, uint32_t candidate_block_size = 0
+    const std::optional<torch::Tensor>& candidate_blocks = std::nullopt, uint32_t candidate_block_size = 0,
+    const std::optional<torch::Tensor>& candidate_lens = std::nullopt
 ) {
     const auto& q_data = q.first;
     const auto& sf_q = q.second;
@@ -400,6 +401,15 @@ static torch::Tensor paged_mqa_logits_forward(
     const auto block_topk = check_candidate_output(candidate_blocks, q_data, num_heads, head_dim,
                                                    max_context_len, topk, candidate_block_size);
     DJ_HOST_ASSERT(!block_topk || !use_ascend_kv_layout, "candidate MQA requires the logical page layout");
+    if (candidate_lens) {
+        const auto& out = *candidate_lens;
+        DJ_HOST_ASSERT(block_topk && out.scalar_type() == torch::kInt && out.device() == q_data.device() &&
+                       out.dim() == 1 && out.size(0) == num_q_tokens && out.is_contiguous(),
+                       "candidate_lens requires candidate_blocks and contiguous int32[Q]");
+        for (const auto* input : {&q_data, &sf_q.value(), &fused_kv_cache, &weights, &context_lens,
+                                  &block_table, &schedule_meta, &indices, &candidate_blocks.value()})
+            DJ_HOST_ASSERT(!out.is_alias_of(*input), "candidate_lens must have distinct storage");
+    }
     const PagedMQALogitsDesc desc = {
         .is_fp4 = is_fp4,
         .num_q_tokens = num_q_tokens,
@@ -445,7 +455,8 @@ static torch::Tensor paged_mqa_logits_forward(
                                   weights.stride(0), block_table.stride(0), fused_kv_cache.stride(0), q_data.data_ptr(),
                                   fused_kv_cache.data_ptr(), sf_q_view.data_ptr(), nullptr, weights.data_ptr(),
                                   context_lens.data_ptr(), block_table.data_ptr(), indices.data_ptr(),
-                                  logits.data_ptr(), candidate_blocks->data_ptr());
+                                  logits.data_ptr(), candidate_blocks->data_ptr(), 0, false, false,
+                                  candidate_lens ? candidate_lens->data_ptr() : nullptr);
         return logits;
     }
     if constexpr (kSelect) {
@@ -494,12 +505,13 @@ static torch::Tensor fp8_fp4_paged_mqa_logits_topk(
     const torch::Tensor& weights, const torch::Tensor& context_lens, const torch::Tensor& block_table,
     const torch::Tensor& schedule_meta, uint32_t max_context_len, const torch::Tensor& indices,
     uint32_t topk, bool use_ascend_kv_layout, bool sorted_index,
-    const std::optional<torch::Tensor>& candidate_blocks, uint32_t candidate_block_size
+    const std::optional<torch::Tensor>& candidate_blocks, uint32_t candidate_block_size,
+    const std::optional<torch::Tensor>& candidate_lens
 ) {
     DJ_HOST_ASSERT(sorted_index, "paged MQA TopK currently requires sorted_index=True");
     return paged_mqa_logits_forward<true>(q, kv_cache, weights, context_lens, block_table, schedule_meta,
                                           max_context_len, indices, use_ascend_kv_layout, topk,
-                                          candidate_blocks, candidate_block_size);
+                                          candidate_blocks, candidate_block_size, candidate_lens);
 }
 
 static void register_apis(pybind11::module_& m) {
@@ -548,6 +560,7 @@ prepared by get_sparse_mqa_logits_metadata with the matching configuration.
           py::arg("sparse_block_kv"), py::arg("topk"), py::arg("sorted_index") = true);
     mqa_logits_api::register_mqa_logits(m);
     register_mqa_logits_topk(m);
+    m.attr("paged_mqa_topk_supports_candidate_lens") = true;
     m.def("get_paged_mqa_logits_metadata", get_paged_mqa_logits_metadata,
           py::arg("context_lens"), py::arg("num_heads"), py::arg("indices"));
     m.def("fp8_fp4_paged_mqa_logits", fp8_fp4_paged_mqa_logits,
@@ -564,11 +577,13 @@ The int32 result has shape [Q, topk] with indices in ascending order. For candid
 For token-only output, ties favor earlier logical positions. Positions beyond the valid count contain
 2147483647. Supports 1 <= topk <= 4096, non-NaN scores and sorted_index=True.
 Optional candidate_blocks uses block maxima and always includes the last nonempty block.
+With candidate_blocks, candidate_lens may receive the compact token counts (int32[Q]).
 )doc",    py::arg("q"), py::arg("kv_cache"), py::arg("weights"),
           py::arg("context_lens"), py::arg("block_table"), py::arg("schedule_meta"),
           py::arg("max_context_len"), py::arg("indices"), py::arg("topk"),
           py::arg("use_ascend_kv_layout") = false, py::arg("sorted_index") = true,
-          py::arg("candidate_blocks") = py::none(), py::arg("candidate_block_size") = 0);
+          py::arg("candidate_blocks") = py::none(), py::arg("candidate_block_size") = 0,
+          py::arg("candidate_lens") = py::none());
 }
 
 } // namespace deep_gemm::attention_api

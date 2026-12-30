@@ -174,7 +174,7 @@ __simd_callee__ inline void lookup_situglu_pair(vector_bfloat16_t bits, vector_f
 
 // Linear1 epilogue: gated activation, route weighting and MX quantization
 template <bool kApplyRouteWeight, uint32_t STORE_BLOCK_M, bool kNativeFP4 = false, bool kSiTUGLU = false,
-          bool kLookup = false, bool kCustomBetas = false, bool kGroupedFP4 = false>
+          bool kLookup = false, bool kCustomBetas = false, bool kGroupedFP4 = false, bool kOutputBF16 = false>
 __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ float8_e4m3_t* output,
                                         __ubuf__ int16_t* output_sf, __ubuf__ float* route_weights,
                                         uint32_t valid_m, float activation_clamp, float gate_beta, float up_beta, __ubuf__ float* table) {
@@ -182,7 +182,7 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
     static_assert(not kLookup or kSiTUGLU);
     static_assert(not kCustomBetas or (kSiTUGLU and not kLookup));
     // The division correction needs extra registers. Keep two rows on the default path.
-    constexpr uint32_t kNumRowsPerIteration = kCustomBetas ? 1 : 2;
+    constexpr uint32_t kNumRowsPerIteration = kCustomBetas or kOutputBF16 ? 1 : 2;
     constexpr uint32_t kNumPairsPerRow = (layout::BLOCK_N / 2) / MX_SF_DIVISOR;
     constexpr uint32_t kNumPairs = kNumRowsPerIteration * kNumPairsPerRow;
     static_assert(layout::BLOCK_N == 256);
@@ -289,6 +289,21 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
                 if constexpr (kApplyRouteWeight)
                     asc_mul(value[pair_idx], value[pair_idx], route_weight[pair_idx / kNumPairsPerRow], pair_mask_b32);
             }
+        }
+
+        if constexpr (kOutputBF16) {
+            // Compact in place after loading both halves of this row. A route's
+            // probability is applied once, at its source after the BF16 return.
+            static_assert(not kApplyRouteWeight and not kNativeFP4 and not kGroupedFP4);
+            #pragma unroll
+            for (uint32_t i = 0; i < kNumPairs; ++i) {
+                vector_bfloat16_t rounded;
+                asc_float2bfloat16_rn_sat(rounded, value[i], pair_mask_b32, ASC_POSITION_EVEN);
+                asc_storealign_pack(reinterpret_cast<__ubuf__ uint32_t*>(output_ptr),
+                                    reinterpret_cast<vector_uint32_t&>(rounded), pair_mask_b32);
+                output_ptr += MX_SF_DIVISOR * sizeof(bfloat16_t);
+            }
+            continue;
         }
 
         // Four 64-element vectors span two consecutive rows. Gather every fourth
@@ -414,6 +429,32 @@ __simd_callee__ inline void load_as_float(vector_float& value, __ubuf__ rmsnorm_
     else {
         asc_loadalign_unpack(reinterpret_cast<vector_bfloat16_t&>(value), ptr);
         asc_bfloat162float(value, reinterpret_cast<vector_bfloat16_t&>(value), asc_create_mask_b16(PAT_ALL), ASC_POSITION_EVEN);
+    }
+}
+
+// Input rows are compacted in valid-slot order. Gates stay indexed by the
+// original slot, including holes. A completely masked row writes zero.
+__simd_vf__ inline void vf_m2_bf16_reduce(__ubuf__ bfloat16_t* rows, __ubuf__ float* gates,
+                                         uint32_t valid, uint32_t channels) {
+    const auto mask = asc_create_mask_b32(PAT_ALL);
+    for (uint32_t c = 0; c < channels; c += sizeof(vector_float) / sizeof(float)) {
+        vector_float sum;
+        asc_duplicate_scalar(sum, 0.0f);
+        auto src = rows + c;
+        for (uint32_t slot = 0; slot < 12; ++slot) {
+            if (valid & (1u << slot)) {
+                vector_float x, weight;
+                load_as_float(x, src);
+                asc_loadalign_brc_elem(weight, gates + slot);
+                asc_mul(x, x, weight, mask);
+                asc_add(sum, sum, x, mask);
+                src += channels;
+            }
+        }
+        vector_bfloat16_t rounded;
+        asc_float2bfloat16_rn_sat(rounded, sum, mask, ASC_POSITION_EVEN);
+        asc_storealign_pack(reinterpret_cast<__ubuf__ uint32_t*>(rows + c),
+                            reinterpret_cast<vector_uint32_t&>(rounded), mask);
     }
 }
 

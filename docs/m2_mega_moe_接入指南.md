@@ -1,6 +1,44 @@
 # M2 MegaMoE 接入指南（EP8）
 
-模型侧调用 `deep_gemm.m2_mega_moe`，传入 BF16 隐状态、Top-12 专家 ID 和 13 列权重，得到 BF16 整层输出。算子内部完成路由降维、输入量化、专家分发与计算、归并、升维和共享专家加权。路由专家两层可选 W8A8、W4A8 或 W4A4。共享专家固定使用 W8A8，以下示例采用 SiTUGLU 和 BF16 升降维。
+模型侧调用 `deep_gemm.m2_mega_moe`，传入 BF16 隐状态、Top-12 专家 ID 和 13 列权重，得到 BF16 整层输出。算子内部完成路由降维、专家分发与计算、归并、升维和共享专家加权。BF16 模式下，路由和共享专家均使用 BF16。量化模式下，路由专家可选 W8A8、W4A8 或 W4A4，共享专家使用 W8A8。
+
+## BF16 专家与 FP32 累加
+
+本通路支持 M2 投影版 EP8 高吞吐模板。所有 rank 使用相同的 `mma_type`，设置 `m2_projected=True`、`low_latency=False`，升降维权重均为 BF16。默认激活为 SiTUGLU，两个 beta 均为 10。下方第 1～6 节的低延迟切换建议、量化步骤和性能数据仅适用于量化模式。
+
+加载时准备连续 BF16 权重，无需量化因子。每卡路由 W1 和 W2 的形状为 `[64,3072,1536]` 和 `[64,1536,1536]`，共享 W1 和 W2 为 `[6144,3072]` 和 `[3072,3072]`。W1 沿输出通道依次存放 gate 和 up。降维矩阵为 `[3072,1536]`。若升维矩阵按 CANN 的 `[1536,3072]` 存放，加载时转置一次。
+
+```python
+import deep_gemm as dg
+
+# 已在每卡绑定设备并初始化 HCCL，ep_group 包含 8 个 rank。
+mma = "bf16xbf16+bf16xbf16"
+buf = dg.SymmBuffer(ep_group, 512, 4096, 12, 1536, 1536, num_shared_experts=1,
+                    mma_type=mma, m2_projected=True)
+rw = dg.transform_weights_for_mega_moe(routed_w1, routed_w2, activation="situglu", mma_type=mma)
+sw = dg.transform_weights_for_mega_moe(shared_w1, shared_w2, activation="situglu", mma_type=mma)
+up_nt = up.t().contiguous()
+
+# 每次推理，x 为 BF16 [M,3072]，ids 为整数 [M,12]，gates 为 FP32 或 BF16 [M,13]。
+y = dg.m2_mega_moe(x, ids, gates, down, up_nt, *rw, *sw, buf,
+                   low_latency=False, fused_input_prepare=True)
+# 全部推理结束后，各 rank 同步并调用 buf.destroy()。
+```
+
+`fused_input_prepare=True` 让 DeepGEMM 将降维结果直接写入分发缓冲区，默认的 `False` 使用 `torch.mm`。共享专家读取原始输入。两个专家分支的 Linear1 和 Linear2 均用 BF16 乘法输入，沿 K 维使用 FP32 累加，结果写成 BF16。激活以 FP32 计算，转 BF16 后送入 Linear2。
+
+路由专家将未加权的 BF16 输出发回源卡。源卡按原始槽位跳过 ID 为 `-1` 的路由，用 FP32 逐项乘以 `gates[:, :12]` 并累加。归并完成后转 BF16，再做升维。将 BF16 升维输出与共享专家输出按下式合并。
+
+```python
+y = (routed_up.float() + gates[:, 12:13].float() * shared.float()).bfloat16()
+```
+
+使用独立的 PyTorch 参考逐专家核验。加上 `--check-rounding` 可用构造值检查两次矩阵乘和归并的累加精度、路由门控的位置及全屏蔽行。已加载 CANN 投影版算子和 OPP 时，加上 `--cann` 可对同一组输入和原始权重做三方对比。
+
+```bash
+torchrun --standalone --nproc-per-node=8 tests/test_m2_bf16_ep8.py --check-rounding
+torchrun --standalone --nproc-per-node=8 tests/test_m2_bf16_ep8.py --cann --direct-down --cases 17 129 257 512 1024 4096
+```
 
 ## 1. 怎么开关低延迟模板
 

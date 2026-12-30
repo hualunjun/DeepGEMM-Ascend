@@ -57,7 +57,7 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
         not direct_routed_fp4 and routed_assignments <= 2 * rows_per_local_expert_wave;
     // M2 validates Top-12, 512 experts and a single shared expert when building the workspace.
     const bool projected_ep8 = config.m2_projected and config.num_ranks == 8;
-    const bool w4_ep8 = projected_ep8 and not config.routed_w8a8;
+    const bool w4_ep8 = projected_ep8 and not config.routed_w8a8 and not config.m2_bf16;
     const bool projected_w4a4_decode = projected_ep8 and is_low_latency and args.situglu and
         config.linear1_fp4 and fp4_routed_fp8_shared;
     // Keep row balancing for sparse decode. AIV1 can start per-peer BF16
@@ -77,7 +77,7 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
 }}
 
 )",
@@ -86,7 +86,7 @@ static void __instantiate() {{
         is_low_latency, workspace.num_max_progress_blocks,
         args.y.scalar_type() == torch::kFloat32 ? "float" : "bfloat16_t",
         args.rms_weight != nullptr, config.linear1_fp4, config.linear2_fp4, config.shared_w8a8, direct_routed_fp4, overlap_shared_dispatch, short_routed_k, config.routed_w8a8, args.situglu, config.m2_projected,
-        balance_decode_rows, peer_return, aiv0_all_routed_l1, pair_decode_rows, short_w4a4_decode);
+        balance_decode_rows, peer_return, aiv0_all_routed_l1, pair_decode_rows, short_w4a4_decode, config.m2_bf16);
     if (runtime->get_dry_run()) {
         jit->compile_without_load("mega_moe", code);
         return;

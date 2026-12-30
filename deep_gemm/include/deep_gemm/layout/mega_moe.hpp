@@ -32,7 +32,7 @@ constexpr uint32_t kRecordArrivalBit = 1u << 31, kNumFastSrcSlotsPerExpert = kNu
 // Routed progress counts cores or GEMM N blocks
 enum ProgressStage : uint32_t {
     kDispatched,    // Linear1 inputs ready
-    kLinear1Ready,  // Quantized Linear2 inputs ready
+    kLinear1Ready,  // Linear2 inputs ready
     kLinear2Ready,  // BF16 expert outputs ready
     kCombineSent,   // AIV1 MTE3 stores have completed a producer prefix
     kNumProgressStages
@@ -59,6 +59,7 @@ struct Config {
     bool shared_w8a8 = false;  // Separate FP8 shared input alongside routed FP4
     bool routed_w8a8 = false;
     bool m2_projected = false;
+    bool m2_bf16 = false;
     const bool combine_shared = num_shared_experts > 0 and not m2_projected;
     const uint32_t shared_hidden = m2_projected ? 3072 : hidden;
     constexpr bool shared_l1_fp4() const { return linear1_fp4 and not shared_w8a8; }
@@ -66,7 +67,7 @@ struct Config {
     constexpr bool shared_l2_needs_dequant() const { return shared_l1_fp4() and not linear2_fp4; }
 
     const uint32_t shared_intermediate_hidden = num_shared_experts * (m2_projected ? shared_hidden : intermediate_hidden);
-    const uint32_t num_input_sf_pairs = hidden / MX_SF_DIVISOR;
+    const uint32_t num_input_sf_pairs = m2_bf16 ? 0 : hidden / MX_SF_DIVISOR;
 
     // Reserve complete sectors of packed index/weight entries
     const uint32_t num_src_slots_per_expert = aligned(num_max_tokens_per_rank * num_topk, uint32_t{kL2SectorBytes / sizeof(uint64_t)});
@@ -198,12 +199,14 @@ private:
 
 public:
     struct ActivationBuffer {
+        // Byte-addressed even for BF16. Offsets in callers are always in bytes.
         Buffer<fp8_t> data;
         Buffer<int16_t> sf;
 
-        constexpr __aicore__ ActivationBuffer(uint64_t& offset, uint64_t num_rows, uint32_t num_cols, bool packed_fp4):
-            data{offset, num_rows * (num_cols / (packed_fp4 ? 2 : 1)), kNumBufferAlignmentBytes},
-            sf{offset, num_rows * ceil_div(num_cols, MX_SF_DIVISOR), kNumBufferAlignmentBytes} {}
+        constexpr __aicore__ ActivationBuffer(uint64_t& offset, uint64_t num_rows, uint32_t num_cols,
+                                             bool packed_fp4, bool bf16):
+            data{offset, num_rows * (bf16 ? num_cols * sizeof(bf16_t) : num_cols / (packed_fp4 ? 2 : 1)), kNumBufferAlignmentBytes},
+            sf{offset, bf16 ? 0 : num_rows * ceil_div(num_cols, MX_SF_DIVISOR), kNumBufferAlignmentBytes} {}
     };
 
     Config config;
@@ -242,7 +245,7 @@ public:
         Buffer<int64_t> topk_idx;
         Buffer<float> topk_weights;
     } input{
-        .acts = {next_offset, config.num_max_tokens_per_rank, config.hidden, config.linear1_fp4},
+        .acts = {next_offset, config.num_max_tokens_per_rank, config.hidden, config.linear1_fp4, config.m2_bf16},
         .topk_idx = {next_offset, static_cast<uint64_t>(config.num_max_tokens_per_rank) * config.num_topk, kNumBufferAlignmentBytes},
         .topk_weights = {next_offset, static_cast<uint64_t>(config.num_max_tokens_per_rank) * config.num_topk, kNumBufferAlignmentBytes},
     };
@@ -258,10 +261,10 @@ public:
         ActivationBuffer l2_acts;
         Buffer<bf16_t> output;
     } routed{
-        .l1_acts = {next_offset, config.num_ring_rows, config.hidden, config.linear1_fp4},
+        .l1_acts = {next_offset, config.num_ring_rows, config.hidden, config.linear1_fp4, config.m2_bf16},
         .topk_weights = {next_offset, config.num_full_pool_rows, kNumBufferAlignmentBytes},
         .src_metadata = {next_offset, config.num_full_pool_rows, kNumBufferAlignmentBytes},
-        .l2_acts = {next_offset, config.num_ring_rows, config.intermediate_hidden, config.linear2_fp4},
+        .l2_acts = {next_offset, config.num_ring_rows, config.intermediate_hidden, config.linear2_fp4, config.m2_bf16},
         .output = {next_offset, config.num_ring_rows * config.hidden, kNumBufferAlignmentBytes},
     };
 
@@ -271,10 +274,10 @@ public:
             (config.num_topk * config.hidden + (config.num_shared_experts > 0 ? config.shared_hidden : 0)),
         kNumBufferAlignmentBytes};
 
-    // Shared Linear1 aliases routed input unless it needs its own FP8 tokens.
+    // Shared Linear1 aliases routed input unless it needs its own input.
     ActivationBuffer shared_l1_acts = config.shared_w8a8 or config.m2_projected ?
-        ActivationBuffer{next_offset, config.num_max_tokens_per_rank, config.shared_hidden, false} : input.acts;
-    ActivationBuffer shared_l2_acts{next_offset, config.num_shared_experts > 0 ? config.num_padded_shared_rows : 0, config.shared_intermediate_hidden, config.shared_l2_fp4()};
+        ActivationBuffer{next_offset, config.num_max_tokens_per_rank, config.shared_hidden, false, config.m2_bf16} : input.acts;
+    ActivationBuffer shared_l2_acts{next_offset, config.num_shared_experts > 0 ? config.num_padded_shared_rows : 0, config.shared_intermediate_hidden, config.shared_l2_fp4(), config.m2_bf16};
 
     // Per token/topk: rank [31:24], block [23:0]; block 0xffffff waits for the rank, UINT32_MAX masks the route
     Buffer<uint32_t> token_dst_metadata{

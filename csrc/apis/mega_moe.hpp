@@ -28,6 +28,8 @@ namespace deep_gemm::mega_moe {
 
 namespace py = pybind11;
 
+static constexpr const char* kM2Bf16 = "bf16xbf16+bf16xbf16";
+
 static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
                                        uint32_t num_max_tokens_per_rank, uint32_t num_topk,
                                        uint32_t hidden, uint32_t intermediate_hidden, uint32_t num_shared_experts,
@@ -46,17 +48,20 @@ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
     const bool linear2_fp4 = mma_type == "fp4xfp4+fp4xfp4";
     const bool linear1_fp4 = linear2_fp4 or mma_type == "fp4xfp4+fp8xfp4";
     const bool routed_w8a8 = mma_type == "fp8xfp8+fp8xfp8";
-    DJ_HOST_ASSERT(linear1_fp4 or routed_w8a8 or mma_type == "fp8xfp4" or mma_type == "fp8xfp4+fp8xfp4",
+    const bool m2_bf16 = mma_type == kM2Bf16;
+    DJ_HOST_ASSERT(not m2_bf16 or (m2_projected and num_ranks == 8 and not shared_w8a8),
+                   "BF16 experts require M2 EP8 with a BF16 shared expert");
+    DJ_HOST_ASSERT(m2_bf16 or linear1_fp4 or routed_w8a8 or mma_type == "fp8xfp4" or mma_type == "fp8xfp4+fp8xfp4",
                    "Unsupported MegaMoE mma_type: {}", mma_type);
     if (m2_projected) {
-        // M2 projects only the routed branch. The shared expert always uses the original FP8 input.
+        // M2 projects only the routed branch. The shared expert always uses the original input width.
         DJ_HOST_ASSERT(num_shared_experts == 1 and hidden == 1536 and intermediate_hidden == 1536 and
                        num_topk == 12 and num_experts == 512);
         DJ_HOST_ASSERT(not linear1_fp4 or linear2_fp4, "Projected M2 requires the same MMA in both routed layers");
         shared_w8a8 = linear1_fp4;
     }
     return layout::Workspace{{num_ranks, num_experts, num_shared_experts, num_max_tokens_per_rank,
-                              num_topk, hidden, intermediate_hidden, linear1_fp4, linear2_fp4, shared_w8a8 and linear1_fp4 and num_shared_experts > 0, routed_w8a8, m2_projected}};
+                              num_topk, hidden, intermediate_hidden, linear1_fp4, linear2_fp4, shared_w8a8 and linear1_fp4 and num_shared_experts > 0, routed_w8a8, m2_projected, m2_bf16}};
 }
 
 // The root Tensor owns the HCCL lease and peer offsets; data views borrow its memory
@@ -116,28 +121,30 @@ static auto get_symm_buffer_size_for_mega_moe(
         const int64_t num_ring_tokens = config.num_ring_rows;
         const int64_t shared_intermediate_hidden = config.shared_intermediate_hidden;
         auto slice_acts = [&](uint64_t offset, int64_t rows, int64_t cols, bool packed) {
+            if (config.m2_bf16)
+                return slice_buffer(buffer, offset, {rows, cols}, torch::kBFloat16);
             return slice_buffer(buffer, offset, {rows, cols / (packed ? 2 : 1)},
                                 packed ? torch::kInt8 : torch::kFloat8_e4m3fn);
         };
         auto x = slice_acts(workspace.input.acts.data.offset, num_tokens, hidden, config.linear1_fp4);
-        auto x_sf = slice_buffer(buffer, workspace.input.acts.sf.offset, {num_tokens, config.num_input_sf_pairs}, torch::kInt16);
+        auto x_sf = config.m2_bf16 ? torch::Tensor() : slice_buffer(buffer, workspace.input.acts.sf.offset, {num_tokens, config.num_input_sf_pairs}, torch::kInt16);
         auto topk_idx = slice_buffer(buffer, workspace.input.topk_idx.offset, {num_tokens, config.num_topk}, torch::kInt64);
         auto topk_weights = slice_buffer(buffer, workspace.input.topk_weights.offset, {num_tokens, config.num_topk}, torch::kFloat32);
 
         const bool separate_input = config.shared_w8a8 or config.m2_projected;
         auto shared_x = separate_input ? slice_acts(workspace.shared_l1_acts.data.offset, num_tokens, config.shared_hidden, false) : x;
-        auto shared_l1_acts_sf = separate_input ?
+        auto shared_l1_acts_sf = config.m2_bf16 ? torch::Tensor() : separate_input ?
             slice_buffer(buffer, workspace.shared_l1_acts.sf.offset, {num_tokens, config.shared_hidden / MX_SF_DIVISOR}, torch::kInt16) :
             (config.num_shared_experts > 0 ? x_sf : torch::Tensor());
         auto shared_l2_acts = config.num_shared_experts > 0 ? slice_acts(
             workspace.shared_l2_acts.data.offset, num_tokens, shared_intermediate_hidden, config.shared_l2_fp4()) : torch::Tensor();
         // Linear2 SFs are physical storage: [M-block, K-pair, M] with fixed BLOCK_M
-        auto shared_l2_acts_sf = config.num_shared_experts > 0 ? slice_buffer(buffer, workspace.shared_l2_acts.sf.offset,
+        auto shared_l2_acts_sf = config.m2_bf16 ? torch::Tensor() : config.num_shared_experts > 0 ? slice_buffer(buffer, workspace.shared_l2_acts.sf.offset,
             {config.num_padded_shared_rows * (shared_intermediate_hidden / MX_SF_DIVISOR)}, torch::kInt16) : torch::Tensor();
         auto l1_acts = slice_acts(workspace.routed.l1_acts.data.offset, num_ring_tokens, hidden, config.linear1_fp4);
-        auto l1_acts_sf = slice_buffer(buffer, workspace.routed.l1_acts.sf.offset, {num_ring_tokens, config.num_input_sf_pairs}, torch::kInt16);
+        auto l1_acts_sf = config.m2_bf16 ? torch::Tensor() : slice_buffer(buffer, workspace.routed.l1_acts.sf.offset, {num_ring_tokens, config.num_input_sf_pairs}, torch::kInt16);
         auto l2_acts = slice_acts(workspace.routed.l2_acts.data.offset, num_ring_tokens, intermediate_hidden, config.linear2_fp4);
-        auto l2_acts_sf = slice_buffer(buffer, workspace.routed.l2_acts.sf.offset,
+        auto l2_acts_sf = config.m2_bf16 ? torch::Tensor() : slice_buffer(buffer, workspace.routed.l2_acts.sf.offset,
             {num_ring_tokens * (intermediate_hidden / MX_SF_DIVISOR)}, torch::kInt16);
         auto expert_recv_count = slice_buffer(buffer, workspace.expert_recv_stats.offset,
             {config.num_ranks, config.num_experts / config.num_ranks}, torch::kInt32);
@@ -164,12 +171,22 @@ static layout::LinearWeights check_weights(const std::tuple<torch::Tensor, torch
     return {static_cast<const uint8_t*>(weights.data_ptr()), static_cast<const int16_t*>(weights_sf.data_ptr())};
 }
 
-static std::optional<torch::Tensor> fp8_fp4_mega_moe(
+static layout::LinearWeights check_bf16_weights(const torch::Tensor& w, const c10::Device& device,
+                                                 int64_t experts, int64_t n, int64_t k) {
+    const int64_t shape[]{experts, n / layout::BLOCK_N, layout::BLOCK_N, k};
+    const bool shared = experts == 0;
+    DJ_HOST_ASSERT(w.device() == device and w.scalar_type() == torch::kBFloat16 and w.is_contiguous());
+    DJ_HOST_ASSERT(w.sizes() == torch::IntArrayRef(shape + shared, 4 - shared));
+    return {static_cast<const uint8_t*>(w.data_ptr()), nullptr};
+}
+
+template <typename Weight>
+static std::optional<torch::Tensor> run_mega_moe(
     const torch::Tensor& y,
-    const std::tuple<torch::Tensor, torch::Tensor>& l1_weights_tuple,
-    const std::tuple<torch::Tensor, torch::Tensor>& l2_weights_tuple,
-    const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& shared_l1_weights_tuple_opt,
-    const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& shared_l2_weights_tuple_opt,
+    const Weight& l1_weights_tuple,
+    const Weight& l2_weights_tuple,
+    const std::optional<Weight>& shared_l1_weights_tuple_opt,
+    const std::optional<Weight>& shared_l2_weights_tuple_opt,
     const std::optional<torch::Tensor>& cumulative_local_expert_recv_stats,
     SymmBuffer& handle,
     const std::vector<int64_t>& sym_buffer_ptrs, const int& rank_idx,
@@ -233,15 +250,25 @@ static std::optional<torch::Tensor> fp8_fp4_mega_moe(
         DJ_HOST_ASSERT(cumulative_local_expert_recv_stats->device() == y.device());
     }
 
-    // Check transformed weights and scales
-    const auto l1 = check_weights(l1_weights_tuple, intermediate_hidden / (layout::BLOCK_N / 2), hidden, num_experts_per_rank, not workspace.config.routed_w8a8);
-    const auto l2 = check_weights(l2_weights_tuple, hidden / layout::BLOCK_N, intermediate_hidden, num_experts_per_rank, not workspace.config.routed_w8a8);
-    layout::LinearWeights shared_l1{}, shared_l2{};
-    if (num_shared_experts > 0) {
-        shared_l1 = check_weights(shared_l1_weights_tuple_opt.value(),
-                                  workspace.config.shared_intermediate_hidden / (layout::BLOCK_N / 2), workspace.config.shared_hidden, 0, workspace.config.shared_l1_fp4());
-        shared_l2 = check_weights(shared_l2_weights_tuple_opt.value(),
-                                  workspace.config.get_num_shared_linear2_n_blocks(), workspace.config.shared_intermediate_hidden, 0, workspace.config.shared_l1_fp4());
+    layout::LinearWeights l1{}, l2{}, shared_l1{}, shared_l2{};
+    if constexpr (std::is_same_v<Weight, torch::Tensor>) {
+        DJ_HOST_ASSERT(workspace.config.m2_bf16 and y.scalar_type() == torch::kBFloat16);
+        DJ_HOST_ASSERT(not low_latency.value_or(false) and not rms_weight and not activation_clamp_opt);
+        const auto h = workspace.config.shared_hidden;
+        l1 = check_bf16_weights(l1_weights_tuple, y.device(), num_experts_per_rank, 2 * intermediate_hidden, hidden);
+        l2 = check_bf16_weights(l2_weights_tuple, y.device(), num_experts_per_rank, hidden, intermediate_hidden);
+        shared_l1 = check_bf16_weights(shared_l1_weights_tuple_opt.value(), y.device(), 0, 2 * h, h);
+        shared_l2 = check_bf16_weights(shared_l2_weights_tuple_opt.value(), y.device(), 0, h, h);
+    } else {
+        DJ_HOST_ASSERT(not workspace.config.m2_bf16);
+        l1 = check_weights(l1_weights_tuple, intermediate_hidden / (layout::BLOCK_N / 2), hidden, num_experts_per_rank, not workspace.config.routed_w8a8);
+        l2 = check_weights(l2_weights_tuple, hidden / layout::BLOCK_N, intermediate_hidden, num_experts_per_rank, not workspace.config.routed_w8a8);
+        if (num_shared_experts > 0) {
+            shared_l1 = check_weights(shared_l1_weights_tuple_opt.value(),
+                                      workspace.config.shared_intermediate_hidden / (layout::BLOCK_N / 2), workspace.config.shared_hidden, 0, workspace.config.shared_l1_fp4());
+            shared_l2 = check_weights(shared_l2_weights_tuple_opt.value(),
+                                      workspace.config.get_num_shared_linear2_n_blocks(), workspace.config.shared_intermediate_hidden, 0, workspace.config.shared_l1_fp4());
+        }
     }
     // NOTES: All weights/SFs must be on the current device, like y and sym_buffer
     const auto activation_clamp = activation_clamp_opt.value_or(std::numeric_limits<float>::infinity());
@@ -517,7 +544,8 @@ static void register_apis(py::module_& m) {
           py::arg("num_ranks"), py::arg("num_experts"), py::arg("num_max_tokens_per_rank"), py::arg("num_topk"),
           py::arg("hidden"), py::arg("intermediate_hidden"), py::arg("mma_type"), py::arg("activation"),
           py::arg("num_shared_experts") = 0, py::arg("shared_w8a8") = false, py::arg("m2_projected") = false);
-    m.def("fp8_fp4_mega_moe", &fp8_fp4_mega_moe,
+    m.def("_m2_bf16_mega_moe", &run_mega_moe<torch::Tensor>);
+    m.def("fp8_fp4_mega_moe", &run_mega_moe<std::tuple<torch::Tensor, torch::Tensor>>,
           py::arg("y"), py::arg("l1_weights_tuple"), py::arg("l2_weights_tuple"),
           py::arg("shared_l1_weights_tuple_opt"), py::arg("shared_l2_weights_tuple_opt"),
           py::arg("cumulative_local_expert_recv_stats"), py::arg("sym_buffer"),

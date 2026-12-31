@@ -288,7 +288,8 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
                 fused_input_prepare: bool = False, activation: str | None = None,
                 situglu_betas: tuple[float, float] | None = None,
                 bf16_situglu: str = 'baseline',
-                cumulative_local_expert_recv_stats: torch.Tensor | None = None) -> torch.Tensor:
+                cumulative_local_expert_recv_stats: torch.Tensor | None = None,
+                bf16_aiv0_share: float = 0.0) -> torch.Tensor:
     """Project BF16 tokens, run routed and shared experts, and return BF16 [M,3072].
 
     down_projection is BF16 [3072,1536] in matmul order. Pass up_projection as
@@ -327,6 +328,8 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
     bounds and defaults to (10, 10). Use the same activation and parameters on every EP rank.
     For BF16 SiTUGLU, bf16_situglu selects 'baseline' (corrected division),
     'direct' (uncorrected division), or 'lookup' (FP32 factors indexed by BF16).
+    With 'lookup', bf16_aiv0_share moves 0, 1/4 or 1/2 of the source
+    reduction from AIV1 to AIV0 for 3840 to 8192 rows at capacity 32768.
     Non-default betas always use the baseline. Both fast paths are opt-in.
 
     To overlap shared input quantization with routed input preparation, pass a
@@ -347,6 +350,8 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
         raise ValueError(f'expected bf16_situglu in {bf16_modes}')
     if bf16_situglu != 'baseline' and (not sym_buffer.m2_bf16 or activation != 'situglu'):
         raise ValueError("bf16_situglu fast paths require BF16 weights and activation='situglu'")
+    if bf16_aiv0_share not in (0., 0.25, 0.5) or (bf16_aiv0_share and bf16_situglu != 'lookup'):
+        raise ValueError("bf16_aiv0_share must be 0, 0.25 or 0.5 and bf16_situglu='lookup' when nonzero")
     if situglu_betas is None:
         situglu_betas = (10.0, 10.0)
     elif activation != 'situglu':
@@ -426,7 +431,7 @@ def m2_mega_moe(x: torch.Tensor, topk_ids: torch.Tensor, gates: torch.Tensor,
             sym_buffer.handle.buffer_ptrs, sym_buffer.group.rank(), sym_buffer.num_max_tokens_per_rank,
             sym_buffer.num_experts, sym_buffer.num_topk, sym_buffer.hidden, sym_buffer.intermediate_hidden,
             sym_buffer.num_shared_experts, (1, 1, 32), activation, None, True, None, None, False,
-            sym_buffer.mma_type, False, *situglu_betas, True, bf16_modes.index(bf16_situglu))
+            sym_buffer.mma_type, False, *situglu_betas, True, bf16_modes.index(bf16_situglu), int(bf16_aiv0_share * 4))
     else:
         if fused_input_prepare:
             # Combine can reuse the BF16 down-projection storage once its quantization has finished.

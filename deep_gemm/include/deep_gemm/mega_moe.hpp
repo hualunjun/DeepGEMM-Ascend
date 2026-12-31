@@ -251,7 +251,7 @@ __aicore__ constexpr uint32_t final_reduce_stages() {
 
 // True once all output chunks are issued; when kPreloadStages > 0, preloads ready routes across UB stages
 template <const auto& kWorkspace, bool kRMSNorm, bool kFinalCombine = false, uint32_t kPreloadStages = 0,
-          bool kBatchRoutes = false, typename rmsnorm_type = bfloat16_t, typename slot_t = void>
+          bool kBatchRoutes = false, bool kBF16Import = false, typename rmsnorm_type = bfloat16_t, typename slot_t = void>
 __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
                                               uint32_t num_tokens, CombineReduceState<kWorkspace>& state,
                                               const ub_ptr<bfloat16_t>& ub_reduce_inputs, float rms_eps,
@@ -393,9 +393,9 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
         // The progress mask and resume index use logical rows. All GM traffic
         // keeps the original physical token IDs and Top-K slot order.
         const uint32_t logical = state.token_idx;
-        constexpr bool kCanImport = kBatchRoutes and kProjectedW4EP8<kWorkspace> and
-            kConfig.linear1_fp4 and kConfig.linear2_fp4 and kConfig.shared_w8a8 and
-            kConfig.num_max_tokens_per_rank == 32768;
+        constexpr bool kCanImport = (kBF16Import and kConfig.m2_bf16 and kConfig.num_max_tokens_per_rank == 32768) or
+            (kBatchRoutes and kProjectedW4EP8<kWorkspace> and kConfig.linear1_fp4 and kConfig.linear2_fp4 and
+             kConfig.shared_w8a8 and kConfig.num_max_tokens_per_rank == 32768);
         const uint32_t limit = kCanImport ? state.logical_end : num_tokens;
         const uint32_t token_idx = kCanImport and logical >= num_tokens ? logical - state.imported_row_offset : logical;
         const uint32_t next_token_idx = logical + kNumAIVs < limit ? logical + kNumAIVs : logical % kNumAIVs;
@@ -487,7 +487,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
 }
 
 template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, typename rmsnorm_type,
-          typename epilogue_fn_t = decltype([]() __aicore__ { return true; })>
+          bool kBF16Import = false, typename epilogue_fn_t = decltype([]() __aicore__ { return true; })>
 __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
                                                uint32_t num_tokens, uint32_t rank_idx, uint32_t aiv_idx,
                                                CombineReduceState<kWorkspace>& reduce, __gm__ rmsnorm_type* rms_weight,
@@ -520,7 +520,7 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
     struct { uint32_t tok = ~0u, valid = 0, pending = 0, meta[kConfig.num_topk]{}; } slots[kPreloadStages ? kPreloadStages : 1]{};
     comm::wait_until([&]() __aicore__ {
         const uint32_t prev_rem = reduce.num_remaining_tokens;
-        const bool reduce_done = advance_combine_reduce<kWorkspace, kRMSNorm, true, kPreloadStages, kBatchRoutes>(
+        const bool reduce_done = advance_combine_reduce<kWorkspace, kRMSNorm, true, kPreloadStages, kBatchRoutes, kBF16Import>(
             buffer, output, num_tokens, reduce, ub_reduce_inputs, rms_eps, rms_weight, ~0u, slots);
         if (poll_epilogue() and reduce_done)
             return true;
@@ -1400,7 +1400,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
 // In split mode AIV0 pulls tokens, AIV1 returns results, and both process Linear1.
 template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, bool kOverlapSharedDispatch, bool kSiTUGLU,
           bool kBalanceDecodeRows, bool kPeerReturn, bool kAiv0AllRoutedL1, bool kPairDecodeRows,
-          bool kShortW4A4Decode, bool kAiv0 = false, uint32_t kBF16SiTUGLU = 0, typename rmsnorm_type>
+          bool kShortW4A4Decode, bool kAiv0 = false, uint32_t kBF16SiTUGLU = 0, uint32_t kBF16Aiv0Quarters = 0, typename rmsnorm_type>
 __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
                                           uint32_t num_tokens, uint32_t rank_idx,
                                           CombineReduceState<kWorkspace>& reduce,
@@ -2001,7 +2001,7 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
         }
         // Return epilogue credits and submit sends before spending the remaining turn on reduction
         if (not kWeightPull and not kSplitEpilogue and not kLowLatency and pull_finished and epi.m_idx_in_block == 0)
-            advance_combine_reduce<kWorkspace, kRMSNorm>(buffer, output, num_tokens, reduce, ub_reduce_inputs, rms_eps, rms_weight, kOverlapSharedDispatch ? 1 : 2);
+            advance_combine_reduce<kWorkspace, kRMSNorm, false, 0, false, (kBF16Aiv0Quarters > 0 and kConfig.num_max_tokens_per_rank == 32768)>(buffer, output, num_tokens, reduce, ub_reduce_inputs, rms_eps, rms_weight, kOverlapSharedDispatch ? 1 : 2);
         if constexpr (kLowLatency) {
             const bool progressed = (pull.pool_block_idx != prev_pull_blk) or (pull.m_idx_in_block != prev_pull_m) or
                 (epi.num_completed_gemms != prev_epi_done) or (epi.m_idx_in_block != prev_epi_m) or
@@ -2022,7 +2022,7 @@ __aicore__ inline void aiv_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_
                                                  (rank_idx + step_idx) % kConfig.num_ranks, ub_offsets.ptr()),
                           ub_ready_sentinel.template ptr<uint32_t>(), 1, 8, kDataBlockBytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
     }
-    combine_reduce<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, 2 * core_idx + 1, reduce, rms_weight, rms_eps, [&]() __aicore__ {
+    combine_reduce<kWorkspace, kLowLatency, kRMSNorm, rmsnorm_type, (kBF16Aiv0Quarters > 0 and kConfig.num_max_tokens_per_rank == 32768)>(buffer, output, num_tokens, rank_idx, 2 * core_idx + 1, reduce, rms_weight, rms_eps, [&]() __aicore__ {
         if (epi.phase != sched::BlockPhase::kDone)
             advance_epilogue(true);
         return epi.phase == sched::BlockPhase::kDone;
@@ -2036,13 +2036,15 @@ template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
           bool kLinear1FP4 = false, bool kLinear2FP4 = false, bool kSharedW8A8 = false, bool kDirectRoutedFP4 = false,
           bool kOverlapSharedDispatch = false, bool kShortRoutedK = false, bool kRoutedW8A8 = false, bool kSiTUGLU = false, bool kM2Projected = false,
           bool kBalanceDecodeRows = false, bool kPeerReturn = false, bool kAiv0AllRoutedL1 = false, bool kPairDecodeRows = false,
-          bool kShortW4A4Decode = false, bool kM2BF16 = false, uint32_t kBF16SiTUGLU = 0>
+          bool kShortW4A4Decode = false, bool kM2BF16 = false, uint32_t kBF16SiTUGLU = 0,
+          uint32_t kBF16Aiv0Quarters = 0>
 __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ int32_t* cumulative_local_expert_recv_stats,
                                             const layout::Weights weights, uint32_t num_tokens, float activation_clamp, float gate_beta, float up_beta,
                                             layout::SymBuffer sym_buffer,
                                             __gm__ rmsnorm_type* rms_weight, float rms_eps) {
     static constexpr layout::Workspace kWorkspace{
         {kNumRanks, kNumExperts, kNumSharedExperts, kNumMaxTokensPerRank, kNumTopk, kHidden, kIntermediateHidden, kLinear1FP4, kLinear2FP4, kSharedW8A8, kRoutedW8A8, kM2Projected, kM2BF16}, kNumMaxProgressBlocks};
+    static_assert(kBF16Aiv0Quarters == 0 or (kBF16Aiv0Quarters <= 2 and kM2BF16 and kBF16SiTUGLU == 2));
     static_assert(kBF16SiTUGLU == 0 or (kBF16SiTUGLU <= 2 and kM2BF16 and kSiTUGLU));
     static_assert(not kM2BF16 or (kM2Projected and kNumRanks == 8 and not kLowLatency and not kRMSNorm and
         not kLinear1FP4 and not kLinear2FP4 and not kRoutedW8A8 and not kSharedW8A8 and
@@ -2132,6 +2134,24 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
             }
         }
     }
+    if constexpr (kBF16Aiv0Quarters > 0 and kNumMaxTokensPerRank == 32768) {
+        static_assert(kM2BF16 and kNumRanks == 8 and kNumAIVs == 64 and not kLowLatency and not kRMSNorm);
+        // Move complete 64-lane strides after dispatch. AIV0 can reduce
+        // while AIV1 continues returning BF16 expert outputs.
+        if (num_tokens >= 3840 and num_tokens <= 8192) {
+            const uint32_t moved = num_tokens * kBF16Aiv0Quarters / (4 * kNumAIVs);
+            const uint32_t span = moved * kNumAIVs;
+            if (subblock_idx == 0) {
+                reduce.num_remaining_tokens += moved;
+                reduce.logical_end += span;
+                const bool unpaired = num_tokens % kNumAIVs == aiv_idx + 1;
+                reduce.imported_row_offset = span - 1 + (unpaired ? kNumAIVs : 0);
+            } else {
+                reduce.num_remaining_tokens -= moved;
+                reduce.logical_end -= span;
+            }
+        }
+    }
     if constexpr (kRMSNorm) {
         notify<PIPE_V, PIPE_MTE2, kNumReduceStages>(kReduceInputsEmpty);
         notify<PIPE_MTE3, PIPE_V>(kOutputRowEmpty);
@@ -2162,13 +2182,13 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
                 notify<PIPE_MTE3, PIPE_MTE2, final_reduce_stages<kWorkspace, rmsnorm_type>()>(kReduceEmpty);
             asc_sync_inter_arrive(PIPE_MTE3, kCombinePushRetiredID);
         }
-        combine_reduce<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, aiv_idx, reduce, rms_weight, rms_eps);
+        combine_reduce<kWorkspace, kLowLatency, kRMSNorm, rmsnorm_type, (kBF16Aiv0Quarters > 0 and kNumMaxTokensPerRank == 32768)>(buffer, output, num_tokens, rank_idx, aiv_idx, reduce, rms_weight, rms_eps);
         if constexpr (kLowLatency)
             asc_sync_inter_wait(PIPE_V, kCombinePushRetiredID);
     } else {
         // AIV1: epilogue, communication, and early reduction
         aiv_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, kOverlapSharedDispatch, kSiTUGLU, kBalanceDecodeRows,
-                              kPeerReturn, kAiv0AllRoutedL1, kPairDecodeRows, kShortW4A4Decode, false, kBF16SiTUGLU>(
+                              kPeerReturn, kAiv0AllRoutedL1, kPairDecodeRows, kShortW4A4Decode, false, kBF16SiTUGLU, kBF16Aiv0Quarters>(
             buffer, output, num_tokens, rank_idx, reduce, activation_clamp, gate_beta, up_beta, core_idx, sym_buffer, rms_weight, rms_eps);
     }
     // Handoff read retirement without waiting for the final output stores.

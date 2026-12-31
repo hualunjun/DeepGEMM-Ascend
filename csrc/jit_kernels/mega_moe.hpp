@@ -23,6 +23,7 @@ struct MegaMoEArgs {
     float rms_eps;
     std::optional<bool> low_latency;
     uint32_t bf16_situglu_mode;  // 0: baseline, 1: direct, 2: lookup
+    uint32_t bf16_aiv0_quarters;
 };
 
 static void launch_mega_moe(const MegaMoEArgs& args) {
@@ -78,7 +79,7 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
 }}
 
 )",
@@ -88,7 +89,7 @@ static void __instantiate() {{
         args.y.scalar_type() == torch::kFloat32 ? "float" : "bfloat16_t",
         args.rms_weight != nullptr, config.linear1_fp4, config.linear2_fp4, config.shared_w8a8, direct_routed_fp4, overlap_shared_dispatch, short_routed_k, config.routed_w8a8, args.situglu, config.m2_projected,
         balance_decode_rows, peer_return, aiv0_all_routed_l1, pair_decode_rows, short_w4a4_decode, config.m2_bf16,
-        args.bf16_situglu_mode);
+        args.bf16_situglu_mode, args.bf16_aiv0_quarters);
     if (runtime->get_dry_run()) {
         jit->compile_without_load("mega_moe", code);
         return;

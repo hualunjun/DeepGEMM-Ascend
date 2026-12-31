@@ -201,13 +201,15 @@ static std::optional<torch::Tensor> run_mega_moe(
     const std::optional<float>& rms_eps,
     const std::optional<bool>& low_latency,
     const std::string& mma_type, bool shared_w8a8, float gate_beta, float up_beta, bool m2_projected,
-    uint32_t bf16_situglu_mode
+    uint32_t bf16_situglu_mode, uint32_t bf16_aiv0_quarters
 ) {
     // Config checks
     const auto [rm, rn, rk] = recipe;
     DJ_HOST_ASSERT(rm == 1 and rn == 1 and rk == 32);
     const bool situglu = activation == "situglu";
     DJ_HOST_ASSERT(bf16_situglu_mode == 0 or (bf16_situglu_mode <= 2 and situglu and mma_type == kM2Bf16));
+    DJ_HOST_ASSERT(bf16_aiv0_quarters == 0 or (bf16_aiv0_quarters <= 2 and bf16_situglu_mode == 2));
+    const bool default_betas = gate_beta == 10.0f and up_beta == 10.0f;
     DJ_HOST_ASSERT((activation == "swiglu" or situglu) and fast_math);
     if (situglu) {
         DJ_HOST_ASSERT(std::isfinite(gate_beta) and gate_beta > 0 and std::isfinite(up_beta) and up_beta > 0);
@@ -288,7 +290,8 @@ static std::optional<torch::Tensor> run_mega_moe(
         .rms_weight = rms_weight.has_value() ? rms_weight->data_ptr() : nullptr,
         .rms_eps = rms_eps.value_or(0.0f),
         .low_latency = low_latency,
-        .bf16_situglu_mode = gate_beta == 10.0f and up_beta == 10.0f ? bf16_situglu_mode : 0u,
+        .bf16_situglu_mode = default_betas ? bf16_situglu_mode : 0u,
+        .bf16_aiv0_quarters = default_betas ? bf16_aiv0_quarters : 0u,
     });
     if (m2_projected) {
         const auto shared_offset = workspace.combine_input.offset +
@@ -559,7 +562,7 @@ static void register_apis(py::module_& m) {
           py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none(),
           py::arg("mma_type") = "fp8xfp4", py::arg("shared_w8a8") = false,
           py::arg("gate_beta") = 10.0f, py::arg("up_beta") = 10.0f, py::arg("m2_projected") = false,
-          py::arg("bf16_situglu_mode") = 0);
+          py::arg("bf16_situglu_mode") = 0, py::arg("bf16_aiv0_quarters") = 0);
 }
 
 } // namespace deep_gemm::mega_moe

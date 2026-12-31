@@ -88,7 +88,7 @@ def measure(actual, reference):
 
 
 @torch.no_grad()
-def check_rounding(buf, cann, rank, bf16_situglu="baseline"):
+def check_rounding(buf, cann, rank, bf16_situglu="baseline", bf16_aiv0_share=0.):
     """Distinguish FP32 accumulation, premature BF16 rounding and early route weighting."""
     # Project to all ones. SiTUGLU for the two pairs below rounds to 1 and
     # 1.015625. Channel 2 adds 11 small terms across K tiles before activation.
@@ -118,7 +118,7 @@ def check_rounding(buf, cann, rank, bf16_situglu="baseline"):
     gates[1, 7], gates[2, 11] = 0.625, 1
     ids, gates = ids.npu(), gates.npu()
     outputs = {"dg": dg.m2_mega_moe(x, ids, gates, down, up.t().contiguous(), *rw, *sw, buf,
-                                    low_latency=False, bf16_situglu=bf16_situglu)}
+                                    low_latency=False, bf16_situglu=bf16_situglu, bf16_aiv0_share=bf16_aiv0_share)}
     if cann is not None:
         from cann_ops_transformer.ops import mega_moe
         outputs["cann"], _ = mega_moe(x, ids, gates, [raw[0]], [raw[1]], cann,
@@ -174,7 +174,7 @@ def run(args, buf, cann, rank):
                     stats = torch.zeros(LOCAL, dtype=torch.int32, device=x.device)
                     out = dg.m2_mega_moe(x, ids, g, down, up_nt, *rw, *sw, buf, low_latency=False,
                                          fused_input_prepare=args.direct_down, bf16_situglu=args.bf16_situglu,
-                                         cumulative_local_expert_recv_stats=stats)
+                                         bf16_aiv0_share=args.bf16_aiv0_share, cumulative_local_expert_recv_stats=stats)
                     outputs[stage] = out
                     tests = {"dg_ref": measure(out, ref)}
                     count_errors = int((stats.cpu() != expected).sum())
@@ -211,6 +211,7 @@ def main():
     parser.add_argument("--cases", nargs="+", default=["512", "uneven"])
     parser.add_argument("--capacity", type=int, default=4096)
     parser.add_argument("--bf16-situglu", choices=("baseline", "direct", "lookup"), default="baseline")
+    parser.add_argument("--bf16-aiv0-share", type=float, default=0.)
     parser.add_argument("--direct-down", action="store_true")
     parser.add_argument("--cann", action="store_true")
     parser.add_argument("--check-rounding", action="store_true", help="run an exact rounding probe before dense cases")
@@ -230,7 +231,7 @@ def main():
             from cann_ops_transformer.ops import get_symm_buffer_for_mega_moe
             cann = get_symm_buffer_for_mega_moe(dist.group.WORLD, E, args.capacity, K, H, H)
         if args.check_rounding:
-            check_rounding(buf, cann, dist.get_rank(), args.bf16_situglu)
+            check_rounding(buf, cann, dist.get_rank(), args.bf16_situglu, args.bf16_aiv0_share)
         run(args, buf, cann, dist.get_rank())
         dist.barrier()
     finally:
